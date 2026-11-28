@@ -144,10 +144,13 @@ void main() {
     test('FileJournalStorage persists mutations across app crash/process restarts', () async {
       final tempDir = await Directory.systemTemp.createTemp('journal_test_');
       final journalFile = File('${tempDir.path}/offline_queue.wal');
+      const testKey = 'unit_test_journal_key_not_for_prod_32b';
 
       try {
         // 1. First app run: create journal, enqueue mutations
-        final initialJournal = OfflineSyncJournal(file: journalFile);
+        final initialJournal = OfflineSyncJournal(
+          storage: EncryptedFileJournalStorage(journalFile, secretKey: testKey),
+        );
         expect(initialJournal.queueLength, 0);
 
         final now = DateTime.now();
@@ -169,7 +172,9 @@ void main() {
         expect(journalFile.existsSync(), isTrue);
 
         // 2. Simulate app kill/process restart: instantiate completely new journal with same file
-        final recoveredJournal = OfflineSyncJournal(file: journalFile);
+        final recoveredJournal = OfflineSyncJournal(
+          storage: EncryptedFileJournalStorage(journalFile, secretKey: testKey),
+        );
         expect(recoveredJournal.queueLength, 1);
         expect(recoveredJournal.pendingCount, 1);
 
@@ -185,7 +190,9 @@ void main() {
         recoveredJournal.markSynced('mut-crash-001');
         expect(recoveredJournal.syncedCount, 1);
 
-        final thirdRunJournal = OfflineSyncJournal(file: journalFile);
+        final thirdRunJournal = OfflineSyncJournal(
+          storage: EncryptedFileJournalStorage(journalFile, secretKey: testKey),
+        );
         expect(thirdRunJournal.syncedCount, 1);
         expect(thirdRunJournal.pendingCount, 0);
 

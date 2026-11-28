@@ -70,9 +70,6 @@ class FrsApiService {
       'Accept': 'application/json',
       'Content-Type': 'application/json',
     };
-    if (!kReleaseMode) {
-      headers['ngrok-skip-browser-warning'] = 'true';
-    }
     if (authToken != null && authToken!.isNotEmpty) {
       headers['Authorization'] = 'Bearer $authToken';
     }
@@ -104,7 +101,7 @@ class FrsApiService {
     try {
       final res = await _client.get(
         Uri.parse('$baseUrl/health/liveness'),
-        headers: {'Accept': 'application/json', 'ngrok-skip-browser-warning': 'true'},
+        headers: _headers(),
       ).timeout(const Duration(seconds: 4));
       if (res.statusCode == 200) return true;
       lastConnectionError = 'Liveness probe returned HTTP ${res.statusCode}: ${res.body}';
@@ -115,7 +112,7 @@ class FrsApiService {
     try {
       final resAlt = await _client.get(
         Uri.parse('$baseUrl/health/readiness'),
-        headers: {'Accept': 'application/json', 'ngrok-skip-browser-warning': 'true'},
+        headers: {'Accept': 'application/json'},
       ).timeout(const Duration(seconds: 4));
       if (resAlt.statusCode == 200) return true;
       lastConnectionError = 'Readiness probe returned HTTP ${resAlt.statusCode}: ${resAlt.body}';
@@ -218,8 +215,21 @@ class FrsApiService {
     return null;
   }
 
-  /// Clears active JWT session token and user profile context.
-  void logout() {
+  /// Revokes active server-side session token (best-effort) and clears local context.
+  Future<void> logout() async {
+    final token = authToken;
+    if (token != null && token.isNotEmpty) {
+      try {
+        await _client
+            .post(
+              Uri.parse('$baseUrl/auth/logout'),
+              headers: _headers(),
+            )
+            .timeout(const Duration(seconds: 3));
+      } catch (_) {
+        // Offline or unreachable backend: local session purge still proceeds.
+      }
+    }
     authToken = null;
     currentUserId = null;
     currentUserEmail = null;
@@ -282,7 +292,6 @@ class FrsApiService {
       request.headers['Authorization'] = 'Bearer $authToken';
     }
     request.headers['Accept'] = 'application/json';
-    request.headers['ngrok-skip-browser-warning'] = 'true';
     request.fields['frame_index'] = frameIndex.toString();
     request.files.add(
       http.MultipartFile.fromBytes(
@@ -458,7 +467,6 @@ class FrsApiService {
     final uri = Uri.parse('$baseUrl/demo/analyze');
     final request = http.MultipartRequest('POST', uri);
     request.headers['Accept'] = 'application/json';
-    request.headers['ngrok-skip-browser-warning'] = 'true';
     if (authToken != null && authToken!.isNotEmpty) {
       request.headers['Authorization'] = 'Bearer $authToken';
     }
@@ -565,7 +573,6 @@ class FrsApiService {
     final uri = Uri.parse('$baseUrl/enrollment/mobile/direct-enroll');
     final request = http.MultipartRequest('POST', uri);
     request.headers['Accept'] = 'application/json';
-    request.headers['ngrok-skip-browser-warning'] = 'true';
     if (authToken != null && authToken!.isNotEmpty) {
       request.headers['Authorization'] = 'Bearer $authToken';
     }
@@ -658,7 +665,6 @@ class FrsApiService {
     final uri = Uri.parse('$baseUrl/academic/students/$studentId/photo');
     final request = http.MultipartRequest('POST', uri);
     request.headers['Accept'] = 'application/json';
-    request.headers['ngrok-skip-browser-warning'] = 'true';
     if (authToken != null && authToken!.isNotEmpty) {
       request.headers['Authorization'] = 'Bearer $authToken';
     }

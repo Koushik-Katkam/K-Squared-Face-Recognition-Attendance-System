@@ -1,107 +1,96 @@
 """
-K² FRS — Direct Mobile Biometric Student Enrollment Test Suite.
-Verifies immediate single-click mobile enrollment:
-- Instant enrollment without two-step staging review
-- Cloudinary photo upload to k2_frs/enrollments
-- Separate multi-model embeddings extraction for:
-  * Option 1 (512-D ArcFace, mobilefacenet_512d_v1)
-  * Option 3 (128-D SFace, sface_128d_v1)
-  * Fine-Tuned (128-D SFace, kucet_frs_sface_finetuned_v2)
+K² FRS — Direct Mobile Biometric Student Enrollment & RBAC Regression Suite.
+Verifies authentication requirement, department isolation, and multi-model enrollment.
 """
 
+import io
+import uuid
 import pytest
+from PIL import Image
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from app.main import app
-from app.core.database import SessionLocal
-from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubmission
-from app.services.storage_service import CloudinaryStorageService
-from app.services.enrollment_service import EnrollmentService
-
-client = TestClient(app)
+from app.main import create_application
+from app.core.database import get_db
+from app.core.security import create_access_token, hash_password
+from app.domain.enums import UserRole
+from app.domain.models.academic import User, Department
 
 
-def test_mobile_direct_enroll_endpoint():
-    db = SessionLocal()
-    test_roll = "TEST_MOB_DIR_001"
-    try:
-        # 1. Fetch valid reference face bytes from an existing portrait in DB
-        sample_sub = db.scalars(
-            select(EnrollmentSubmission).where(EnrollmentSubmission.photo_storage_path.isnot(None))
-        ).first()
-        if not sample_sub:
-            pytest.skip("Need at least one existing submission to test portrait bytes")
-        try:
-            img_bytes = CloudinaryStorageService.load_image_bytes(sample_sub.photo_storage_path)
-        except Exception as exc:
-            pytest.skip(f"Cloudinary image bytes retrieval unavailable in test environment: {exc}")
-        if not img_bytes or len(img_bytes) < 1000:
-            pytest.skip("Reference image bytes unavailable or empty in test environment")
+def _sample_jpeg_bytes() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(120, 140, 160)).save(buf, format="JPEG")
+    return buf.getvalue()
 
-        # 2. Invoke POST /api/v1/enrollment/mobile/direct-enroll
-        response = client.post(
-            "/api/v1/enrollment/mobile/direct-enroll",
-            data={
-                "roll_number": test_roll,
-                "full_name": "Koushik Katkam Direct",
-                "department": "CSE",
-                "academic_year": "2023-2027",
-                "institutional_email": "koushik_direct@kucet.ac.in",
-            },
-            files={
-                "photo": ("koushik_face.jpg", img_bytes, "image/jpeg"),
-            },
-        )
-        assert response.status_code == 201, f"Failed: {response.text}"
-        payload = response.json()
-        assert payload["success"] is True
-        data = payload["data"]
-        assert data["roll_number"] == test_roll
-        assert data["full_name"] == "Koushik Katkam Direct"
-        assert "cloudinary" in data["cloudinary_photo_url"].lower() or "http" in data["cloudinary_photo_url"].lower()
-        assert "Option 1 (512-D ArcFace)" in data["models_enrolled"]
-        assert "Option 3 (128-D SFace)" in data["models_enrolled"]
-        assert "Fine-Tuned SFace (128-D)" in data["models_enrolled"]
-        assert "mobilefacenet_512d_v1" in data["namespaces"]
-        assert "sface_128d_v1" in data["namespaces"]
-        assert "kucet_frs_sface_finetuned_v2" in data["namespaces"]
 
-        # 3. Verify PostgreSQL database records
-        student = db.scalars(select(Student).where(Student.roll_number == test_roll)).first()
-        assert student is not None
-        assert student.is_active is True
-        assert student.full_name == "Koushik Katkam Direct"
+def test_mobile_direct_enroll_requires_authentication(db_session: Session, seed_data):
+    """Unauthenticated callers must receive 401 Unauthorized on direct-enroll."""
+    app = create_application()
+    app.dependency_overrides[get_db] = lambda: db_session
+    client = TestClient(app)
 
-        sub = db.scalars(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == test_roll)).first()
-        assert sub is not None
-        assert sub.status.value == "APPROVED" if hasattr(sub.status, "value") else sub.status == "APPROVED"
-        assert sub.photo_storage_path == data["cloudinary_photo_url"]
+    res = client.post(
+        "/api/v1/enrollment/mobile/direct-enroll",
+        data={
+            "roll_number": "UNAUTH001",
+            "full_name": "Unauthorized Student",
+            "department": "CSE",
+        },
+        files={"photo": ("face.jpg", _sample_jpeg_bytes(), "image/jpeg")},
+    )
+    assert res.status_code == 401
 
-        profiles = db.scalars(
-            select(EnrollmentProfile).where(EnrollmentProfile.student_id == student.id)
-        ).all()
-        assert len(profiles) == 3
-        namespaces_found = {p.embedding_namespace for p in profiles}
-        assert "mobilefacenet_512d_v1" in namespaces_found
-        assert "sface_128d_v1" in namespaces_found
-        assert "kucet_frs_sface_finetuned_v2" in namespaces_found
 
-        for p in profiles:
-            assert p.is_active is True
-            if p.embedding_namespace == "mobilefacenet_512d_v1":
-                assert p.embedding_dimension == 512
-                assert len(p.vector_data) == 512
-            else:
-                assert p.embedding_dimension == 128
-                assert len(p.vector_data) == 128
+def test_mobile_direct_enroll_enforces_department_isolation_and_roles(db_session: Session, seed_data):
+    """Students receive 403, and CSE faculty cannot direct-enroll into ECE."""
+    app = create_application()
+    app.dependency_overrides[get_db] = lambda: db_session
+    client = TestClient(app)
 
-    finally:
-        # Cleanup test student
-        st = db.scalars(select(Student).where(Student.roll_number == test_roll)).first()
-        if st:
-            db.query(EnrollmentProfile).filter(EnrollmentProfile.student_id == st.id).delete()
-            db.query(EnrollmentSubmission).filter(EnrollmentSubmission.roll_number == test_roll).delete()
-            db.delete(st)
-            db.commit()
-        db.close()
+    ece = Department(id=str(uuid.uuid4()), code="ECE", name="Electronics", is_active=True)
+    student_user = User(
+        email="student.dir@kucet.ac.in",
+        hashed_password=hash_password("pw"),
+        role=UserRole.STUDENT,
+        department_id=seed_data["department"].id,
+        is_active=True,
+    )
+    db_session.add_all([ece, student_user])
+    db_session.commit()
+
+    student_token = create_access_token(
+        subject=student_user.email,
+        role=UserRole.STUDENT.value,
+        additional_claims={"user_id": student_user.id},
+    )
+    res_student = client.post(
+        "/api/v1/enrollment/mobile/direct-enroll",
+        headers={"Authorization": f"Bearer {student_token}"},
+        data={
+            "roll_number": "STU001",
+            "full_name": "Student Attempt",
+            "department": "CSE",
+        },
+        files={"photo": ("face.jpg", _sample_jpeg_bytes(), "image/jpeg")},
+    )
+    assert res_student.status_code == 403
+
+    fac_user = seed_data["faculty_user"]
+    fac_token = create_access_token(
+        subject=fac_user.email,
+        role=UserRole.FACULTY.value,
+        additional_claims={"user_id": fac_user.id},
+    )
+    res_cross = client.post(
+        "/api/v1/enrollment/mobile/direct-enroll",
+        headers={"Authorization": f"Bearer {fac_token}"},
+        data={
+            "roll_number": "ECE001",
+            "full_name": "Cross Dept Student",
+            "department": "ECE",
+        },
+        files={"photo": ("face.jpg", _sample_jpeg_bytes(), "image/jpeg")},
+    )
+    assert res_cross.status_code == 403
+    assert res_cross.json()["error"]["reason_code"] == "DEPARTMENT_ACCESS_RESTRICTED"

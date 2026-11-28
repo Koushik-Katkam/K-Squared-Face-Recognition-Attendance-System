@@ -6,7 +6,12 @@ and the non-negotiable domain invariant displays (denominator N/A, biometric red
 """
 
 import os
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
 import subprocess
+import tempfile
+import threading
 import time
 import urllib.request
 import pytest
@@ -290,4 +295,154 @@ def test_e2e_governance_data_status_banner(admin_server, page: Page):
     content = page.content()
     # Must indicate either live postgres or offline preview mode cleanly
     assert "Live Control Plane Connected" in content or "Offline Preview Mode" in content
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, browser: Browser):
+    """
+    Executes true browser authentication through /login against a live local FastAPI backend
+    behind a same-origin /api/v1 reverse proxy without mocking browser localStorage tokens.
+    """
+    backend_port = _find_free_port()
+    proxy_port = _find_free_port()
+    _, db_path = tempfile.mkstemp(prefix="k2_pw_e2e_", suffix=".db")
+    backend_proc = None
+    proxy_server = None
+
+    try:
+        db_url = f"sqlite:///{db_path.replace(os.sep, '/')}"
+        env = os.environ.copy()
+        env["ENVIRONMENT"] = "test"
+        env["DATABASE_URL"] = db_url
+        env["SECRET_KEY"] = "playwright_local_e2e_secret_key_min_32_bytes_len"
+
+        # Seed isolated SQLite DB via Alembic/metadata + institutional seeder
+        seed_script = (
+            "from app.core.database import Base, build_engine; "
+            "from sqlalchemy.orm import sessionmaker; "
+            "import app.domain.models; "
+            "from app.seeds.kucet_seed import seed_kucet_institutional_data; "
+            f"eng = build_engine('{db_url}'); "
+            "Base.metadata.create_all(bind=eng); "
+            "S = sessionmaker(bind=eng); "
+            "db = S(); seed_kucet_institutional_data(db); db.commit(); db.close()"
+        )
+        backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        subprocess.run(
+            ["python", "-c", seed_script],
+            cwd=backend_dir,
+            env=env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+        backend_proc = subprocess.Popen(
+            [
+                "python", "-m", "uvicorn",
+                "app.main:create_application", "--factory",
+                "--host", "127.0.0.1", "--port", str(backend_port),
+            ],
+            cwd=backend_dir,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        # Wait for backend readiness (allow up to 30s for cold ONNX/OpenCV import under load)
+        backend_ready = False
+        for _ in range(120):
+            if backend_proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{backend_port}/api/v1/health/liveness", timeout=1.0) as resp:
+                    if resp.status == 200:
+                        backend_ready = True
+                        break
+            except Exception:
+                time.sleep(0.25)
+        assert backend_ready, "Live FastAPI backend failed to become ready for Playwright auth E2E"
+
+        # Same-origin proxy mirroring Caddy: /api/* & /health/* -> FastAPI, everything else -> Next.js
+        class SameOriginProxy(BaseHTTPRequestHandler):
+            def do_GET(self): self._forward()
+            def do_POST(self): self._forward()
+            def do_PATCH(self): self._forward()
+            def do_PUT(self): self._forward()
+            def do_DELETE(self): self._forward()
+            def do_OPTIONS(self): self._forward()
+            def log_message(self, fmt, *args): pass
+
+            def _forward(self):
+                target_port = backend_port if (self.path.startswith("/api/") or self.path.startswith("/health/")) else TEST_PORT
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length) if length > 0 else None
+                fwd_headers = {
+                    k: v for k, v in self.headers.items()
+                    if k.lower() not in ("host", "connection", "accept-encoding")
+                }
+                fwd_headers["Host"] = f"127.0.0.1:{target_port}"
+                conn = http.client.HTTPConnection("127.0.0.1", target_port, timeout=10)
+                try:
+                    conn.request(self.command, self.path, body=body, headers=fwd_headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    self.send_response(resp.status)
+                    for hk, hv in resp.getheaders():
+                        if hk.lower() not in ("transfer-encoding", "connection", "content-encoding"):
+                            self.send_header(hk, hv)
+                    self.end_headers()
+                    self.wfile.write(raw)
+                finally:
+                    conn.close()
+
+        proxy_server = ThreadingHTTPServer(("127.0.0.1", proxy_port), SameOriginProxy)
+        proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        proxy_base = f"http://127.0.0.1:{proxy_port}"
+        context = browser.new_context(viewport={"width": 1280, "height": 800})
+        real_page = context.new_page()
+
+        # 1. Invalid password test against real FastAPI backend
+        real_page.goto(f"{proxy_base}/login")
+        real_page.wait_for_load_state("networkidle")
+        real_page.locator('input[type="email"]').fill("principal.kucet@gmail.com")
+        real_page.locator('input[type="password"]').fill("WrongPassword123!")
+        real_page.locator('button[type="submit"]').click()
+        real_page.wait_for_selector("text=Invalid institutional credentials", timeout=8000)
+
+        # 2. Valid institutional login -> real JWT issued -> redirect to /
+        real_page.locator('input[type="password"]').fill("KucetFaculty@2026")
+        real_page.locator('button[type="submit"]').click()
+        real_page.wait_for_url(f"{proxy_base}/", timeout=10000)
+        token_in_storage = real_page.evaluate("window.localStorage.getItem('kucet_frs_auth_token')")
+        assert token_in_storage and len(token_in_storage.split(".")) == 3
+
+        # 3. Authenticated navigation loads real seeded students from FastAPI
+        real_page.goto(f"{proxy_base}/students")
+        real_page.wait_for_selector("text=Katkam Koushik", timeout=10000)
+        assert "00622501" in real_page.content()
+        context.close()
+    finally:
+        if proxy_server is not None:
+            proxy_server.shutdown()
+            proxy_server.server_close()
+        if backend_proc is not None:
+            backend_proc.terminate()
+            try:
+                backend_proc.wait(timeout=5.0)
+            except Exception:
+                backend_proc.kill()
+        if os.path.exists(db_path):
+            try:
+                os.remove(db_path)
+            except OSError:
+                pass
+
 

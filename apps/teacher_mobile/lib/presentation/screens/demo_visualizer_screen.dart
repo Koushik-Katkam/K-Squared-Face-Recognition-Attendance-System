@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
@@ -13,30 +12,8 @@ import 'class_pack_screen.dart';
 import 'student_enrollment_screen.dart';
 import 'model_manager_screen.dart';
 import 'developer_student_manager_screen.dart';
-
-enum OverlayDisplayMode {
-  clean,     // Clean focus: compact student name pill on matched, minimal ? dot on unknown
-  boxesOnly, // Colored bounding boxes only, zero text (100% face visibility)
-  rawPhoto,  // Clean raw photograph without overlays
-}
-
-class SweepFrame {
-  final Uint8List bytes;
-  final String name;
-  final Size? pixelSize;
-  DemoAnalysisResponse? analysis;
-  bool isAnalyzing;
-  String? error;
-
-  SweepFrame({
-    required this.bytes,
-    required this.name,
-    this.pixelSize,
-    this.analysis,
-    this.isAnalyzing = false,
-    this.error,
-  });
-}
+import 'demo_visualizer/face_boxes_painter.dart';
+import 'demo_visualizer/sweep_models.dart';
 
 class DemoVisualizerScreen extends ConsumerStatefulWidget {
   const DemoVisualizerScreen({super.key});
@@ -967,7 +944,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                               },
                               child: CustomPaint(
                                 size: Size(constraints.maxWidth, constraints.maxHeight),
-                                painter: _FaceBoxesPainter(
+                                painter: FaceBoxesPainter(
                                   detectedFaces: result.detectedFaces,
                                   selectedFaceIndex: _selectedFaceIndex,
                                   imageRect: imageRect,
@@ -1572,16 +1549,16 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
             ),
             const SizedBox(width: 8),
             if (_sweepFrames.length > 1) ...[
-              _MetricPill(label: 'Sweep Frames', count: _sweepFrames.length, color: AppTheme.primaryNavy),
+              MetricPill(label: 'Sweep Frames', count: _sweepFrames.length, color: AppTheme.primaryNavy),
               const SizedBox(width: 8),
             ],
-            _MetricPill(label: 'Faces in Frame', count: totalSightings, color: Colors.blueGrey),
+            MetricPill(label: 'Faces in Frame', count: totalSightings, color: Colors.blueGrey),
             const SizedBox(width: 8),
-            _MetricPill(label: 'Granted', count: granted.length, color: const Color(0xFF10B981)),
+            MetricPill(label: 'Granted', count: granted.length, color: const Color(0xFF10B981)),
             const SizedBox(width: 8),
-            _MetricPill(label: 'Absent', count: absent.length, color: Colors.orange.shade800),
+            MetricPill(label: 'Absent', count: absent.length, color: Colors.orange.shade800),
             const SizedBox(width: 8),
-            _MetricPill(label: 'Strangers', count: unknown.length, color: const Color(0xFFEF4444)),
+            MetricPill(label: 'Strangers', count: unknown.length, color: const Color(0xFFEF4444)),
           ],
         ),
       ),
@@ -1798,161 +1775,5 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         );
       },
     );
-  }
-}
-
-class _MetricPill extends StatelessWidget {
-  final String label;
-  final int count;
-  final Color color;
-
-  const _MetricPill({required this.label, required this.count, required this.color});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: color.withValues(alpha: 0.3)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text('$count', style: TextStyle(fontWeight: FontWeight.bold, color: color, fontSize: 12)),
-          const SizedBox(width: 4),
-          Text(label, style: TextStyle(fontSize: 10, color: color, fontWeight: FontWeight.w500)),
-        ],
-      ),
-    );
-  }
-}
-
-class _FaceBoxesPainter extends CustomPainter {
-  final List<DemoFaceBox> detectedFaces;
-  final int? selectedFaceIndex;
-  final Rect imageRect;
-  final OverlayDisplayMode displayMode;
-  final void Function(int) onFaceTap;
-
-  _FaceBoxesPainter({
-    required this.detectedFaces,
-    required this.selectedFaceIndex,
-    required this.imageRect,
-    required this.displayMode,
-    required this.onFaceTap,
-  });
-
-  Color _parseHex(String hex) {
-    try {
-      final clean = hex.replaceAll('#', '');
-      return Color(int.parse('FF$clean', radix: 16));
-    } catch (_) {
-      return Colors.blue;
-    }
-  }
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (displayMode == OverlayDisplayMode.rawPhoto) {
-      return; // 100% clean raw photo, zero overlays
-    }
-
-    for (final face in detectedFaces) {
-      final box = face.box;
-      final x1 = imageRect.left + box[0] * imageRect.width;
-      final y1 = imageRect.top + box[1] * imageRect.height;
-      final x2 = imageRect.left + box[2] * imageRect.width;
-      final y2 = imageRect.top + box[3] * imageRect.height;
-
-      final color = _parseHex(face.colorHex);
-      final isSelected = selectedFaceIndex == face.faceIndex;
-      final isMatched = face.attendanceGranted || face.status == 'MATCHED' || face.status == 'PRESENT' || face.badgeLabel == 'MATCHED';
-
-      // 1. Draw rounded bounding box
-      final paint = Paint()
-        ..color = isSelected ? Colors.white : color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = isSelected ? 3.5 : (isMatched ? 2.2 : 1.5);
-
-      final rect = Rect.fromLTRB(x1, y1, x2, y2);
-      canvas.drawRRect(RRect.fromRectAndRadius(rect, const Radius.circular(6)), paint);
-
-      // Selected face highlight ring
-      if (isSelected) {
-        final outerPaint = Paint()
-          ..color = color.withValues(alpha: 0.5)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 5.0;
-        canvas.drawRRect(RRect.fromRectAndRadius(rect.inflate(3), const Radius.circular(8)), outerPaint);
-      }
-
-      // If mode is boxesOnly, do NOT draw any text or badges
-      if (displayMode == OverlayDisplayMode.boxesOnly) {
-        continue;
-      }
-
-      // 2. Clean Overlay Mode (Minimal, uncluttered badges)
-      if (isMatched) {
-        // Draw compact student name pill (e.g. "Maneesh" or "Uma")
-        final firstName = (face.fullName ?? 'Student').trim().split(' ').first;
-        final labelText = firstName.length > 9 ? '${firstName.substring(0, 8)}..' : firstName;
-
-        final textSpan = TextSpan(
-          text: labelText,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 9.5,
-            fontWeight: FontWeight.bold,
-          ),
-        );
-        final textPainter = TextPainter(text: textSpan, textDirection: TextDirection.ltr);
-        textPainter.layout();
-
-        final pillW = textPainter.width + 10;
-        const pillH = 15.0;
-        final pillY = (y1 - 16).clamp(imageRect.top, imageRect.bottom - pillH);
-        final pillX = x1.clamp(imageRect.left, imageRect.right - pillW);
-        final pillRect = Rect.fromLTWH(pillX, pillY, pillW, pillH);
-
-        final bgPaint = Paint()..color = const Color(0xFF10B981).withValues(alpha: 0.95);
-        canvas.drawRRect(RRect.fromRectAndRadius(pillRect, const Radius.circular(4)), bgPaint);
-        textPainter.paint(canvas, Offset(pillX + 5, pillY + 1));
-      } else {
-        // Stranger / Unknown: Draw only a tiny circular tag in the corner
-        // NEVER draw a 250px wide sentence that blocks the faces!
-        const dotSize = 14.0;
-        final dotX = (x2 - dotSize + 2).clamp(imageRect.left, imageRect.right - dotSize);
-        final dotY = (y1 - 6).clamp(imageRect.top, imageRect.bottom - dotSize);
-        final dotRect = Rect.fromLTWH(dotX, dotY, dotSize, dotSize);
-
-        final dotPaint = Paint()..color = color.withValues(alpha: 0.85);
-        canvas.drawCircle(dotRect.center, dotSize / 2, dotPaint);
-
-        final textSpan = const TextSpan(
-          text: '?',
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 8.5,
-            fontWeight: FontWeight.bold,
-          ),
-        );
-        final textPainter = TextPainter(text: textSpan, textDirection: TextDirection.ltr);
-        textPainter.layout();
-        textPainter.paint(
-          canvas,
-          Offset(dotRect.center.dx - textPainter.width / 2, dotRect.center.dy - textPainter.height / 2),
-        );
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _FaceBoxesPainter oldDelegate) {
-    return oldDelegate.detectedFaces != detectedFaces ||
-        oldDelegate.selectedFaceIndex != selectedFaceIndex ||
-        oldDelegate.imageRect != imageRect ||
-        oldDelegate.displayMode != displayMode;
   }
 }

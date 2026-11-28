@@ -385,7 +385,8 @@ void main() {
     test('P0: syncOfflineJournal restores candidates from mutation payload across restart/kill', () async {
       final tempDir = await Directory.systemTemp.createTemp('session_journal_restart_');
       final journalFile = File('${tempDir.path}/offline_queue.enc');
-      final storage1 = EncryptedFileJournalStorage(journalFile);
+      const testKey = 'unit_test_session_journal_key_32b';
+      final storage1 = EncryptedFileJournalStorage(journalFile, secretKey: testKey);
 
       final failingApi = MockServerOfflineCommitFailureApiService();
 
@@ -416,7 +417,7 @@ void main() {
 
         // 2. Simulate complete app restart / memory wipe: fresh container with EMPTY in-memory session state
         // and new OfflineSyncJournal reading from the encrypted journal file
-        final storage2 = EncryptedFileJournalStorage(journalFile);
+        final storage2 = EncryptedFileJournalStorage(journalFile, secretKey: testKey);
         final recordingApi = MockRecordingCommitApiService();
         final container2 = ProviderContainer(
           overrides: [

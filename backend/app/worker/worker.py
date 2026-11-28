@@ -3,9 +3,11 @@ K² FRS — Deterministic Vision Orchestration State Machine & Worker Processor.
 Processes queued frames, enforces per-face evidence routing, and prepares candidate proposals.
 """
 
+from datetime import datetime, timezone
 import io
 import logging
 import os
+import time
 from typing import Dict, List
 import numpy as np
 import cv2
@@ -13,15 +15,17 @@ from PIL import Image
 
 logger = logging.getLogger("app.worker")
 from sqlalchemy import select, func
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import selectinload, Session
 from app.domain.enums import EvidenceState, SessionState
 from app.domain.models.session import AttendanceSession, RosterSnapshot
-from app.domain.models.capture import Frame, FaceEvidence
+from app.domain.models.capture import CaptureBatch, Frame, FaceEvidence
 from app.domain.models.student import EnrollmentProfile
-from app.domain.models.job import VisionJob
+from app.domain.models.job import VisionJob, WorkerHeartbeat
 from app.domain.models.model_registry import PolicyVersion
 from app.services.queue_service import QueueService
 from app.services.storage_service import CloudinaryStorageService
+from app.core.telemetry import flush_langfuse, shutdown_langfuse, trace_attributes, trace_observation
 from app.worker.preprocessor import Preprocessor
 from app.worker.adapters.detector_adapter import DetectorAdapter
 from app.worker.adapters.recognizer_adapter import RecognizerAdapter
@@ -35,6 +39,44 @@ class VisionWorker:
         self.detector = DetectorAdapter()
         self.recognizer = RecognizerAdapter()
         self.pad = PadAdapter()
+        self.models_verified = bool(
+            getattr(self.detector, "_detector", None) is not None
+            and (
+                getattr(self.recognizer, "_recognizer", None) is not None
+                or getattr(self.recognizer, "_ort_session", None) is not None
+            )
+        )
+
+    def record_heartbeat(
+        self,
+        db: Session,
+        status: str = "ACTIVE",
+        processed_delta: int = 0,
+    ) -> WorkerHeartbeat:
+        """Upserts persistent worker heartbeat telemetry for honest readiness and metrics."""
+        hb = db.get(WorkerHeartbeat, self.worker_id)
+        now = datetime.now(timezone.utc)
+        if not hb:
+            hb = WorkerHeartbeat(
+                worker_id=self.worker_id,
+                status=status,
+                last_heartbeat_at=now,
+                models_verified=self.models_verified,
+                detector_hash=getattr(self.detector, "MODEL_HASH", None),
+                recognizer_hash=getattr(self.recognizer, "model_hash", None),
+                processed_jobs_count=max(0, processed_delta),
+            )
+            db.add(hb)
+        else:
+            hb.status = status
+            hb.last_heartbeat_at = now
+            hb.models_verified = self.models_verified
+            hb.detector_hash = getattr(self.detector, "MODEL_HASH", None)
+            hb.recognizer_hash = getattr(self.recognizer, "model_hash", None)
+            if processed_delta > 0:
+                hb.processed_jobs_count += processed_delta
+        db.flush()
+        return hb
 
     def process_batch(self, db: Session, limit: int = 5) -> int:
         """Claims and executes a bounded batch of queued vision jobs."""
@@ -104,116 +146,247 @@ class VisionWorker:
                 f"Frame image not found at storage path: {frame.storage_path}. Error: {e}"
             )
 
-        # 3. Detect faces
-        detections = self.detector.detect_faces(image)
+        with trace_observation(
+            "process-classroom-frame",
+            as_type="span",
+            input={
+                "job_id": job.id,
+                "frame_id": frame.id,
+                "eligible_roster_count": len(eligible_student_ids),
+                "enrolled_profiles_count": len(roster_gallery),
+                "frame_width": image.width,
+                "frame_height": image.height,
+                "match_threshold": match_thresh,
+                "margin_threshold": margin_thresh,
+                "pad_mandatory": pad_mandatory,
+            },
+            metadata={
+                "worker_id": self.worker_id,
+                "recognizer_namespace": self.recognizer.namespace,
+                "embedding_dim": self.recognizer.embedding_dim,
+            },
+        ) as root_obs:
+            with trace_attributes(
+                session_id=str(job.session_id),
+                tags=["vision-worker", f"model:{self.recognizer.namespace}"],
+            ):
+                # 3. Detect faces
+                t_det_start = time.perf_counter()
+                with trace_observation(
+                    "detect-faces",
+                    as_type="span",
+                    model=getattr(self.detector, "DEFAULT_FILENAME", "face_detection_yunet_2023mar.onnx"),
+                    model_parameters={"img_width": image.width, "img_height": image.height},
+                    input={"frame_width": image.width, "frame_height": image.height},
+                ) as det_obs:
+                    detections = self.detector.detect_faces(image)
+                    det_ms = round((time.perf_counter() - t_det_start) * 1000.0, 2)
+                    avg_det_conf = (
+                        round(sum(float(d.score) for d in detections) / len(detections), 4)
+                        if detections
+                        else 0.0
+                    )
+                    det_obs.update(
+                        output={
+                            "detection_count": len(detections),
+                            "avg_detection_score": avg_det_conf,
+                            "latency_ms": det_ms,
+                        }
+                    )
 
-        for det in detections:
-            # 4. Extract face crop
-            crop = Preprocessor.extract_face_crop(image, det.box)
+                usable_items: List[Dict[str, object]] = []
+                rejected_reasons: Dict[str, int] = {}
+                align_fallbacks = 0
+                matched_scores: List[float] = []
+                state_counts: Dict[str, int] = {}
+                pad_counts: Dict[str, int] = {"PASS": 0, "FAIL": 0, "UNCERTAIN": 0, "ERROR": 0}
 
-            # 5. Assess quality
-            quality = self.recognizer.assess_quality(crop, min_variance=50.0, min_size=min_size)
+                with trace_observation(
+                    "evaluate-face-quality",
+                    as_type="guardrail",
+                    input={"faces_detected": len(detections), "min_variance": 50.0, "min_size_px": min_size},
+                ) as q_obs:
+                    for det in detections:
+                        crop = Preprocessor.extract_face_crop(image, det.box)
+                        quality = self.recognizer.assess_quality(crop, min_variance=50.0, min_size=min_size)
+                        if not quality.is_usable:
+                            rejected_reasons[quality.reason_code] = rejected_reasons.get(quality.reason_code, 0) + 1
+                            state_counts[EvidenceState.INSUFFICIENT_EVIDENCE.value] = (
+                                state_counts.get(EvidenceState.INSUFFICIENT_EVIDENCE.value, 0) + 1
+                            )
+                            db.add(
+                                FaceEvidence(
+                                    frame_id=frame.id,
+                                    box_x1=det.box[0],
+                                    box_y1=det.box[1],
+                                    box_x2=det.box[2],
+                                    box_y2=det.box[3],
+                                    detection_score=det.score,
+                                    quality_score=quality.score,
+                                    quality_reason=quality.reason_code,
+                                    evidence_state=EvidenceState.INSUFFICIENT_EVIDENCE,
+                                    reason_code=quality.reason_code,
+                                    model_artifact_hash=det.detector_model_hash,
+                                )
+                            )
+                        else:
+                            usable_items.append({"det": det, "crop": crop, "quality": quality})
+                    q_obs.update(
+                        output={
+                            "usable_faces": len(usable_items),
+                            "rejected_faces": len(detections) - len(usable_items),
+                            "rejection_reasons": rejected_reasons,
+                        }
+                    )
 
-            if not quality.is_usable:
-                # Poor quality face -> route to INSUFFICIENT_EVIDENCE (Never absent)
-                evidence = FaceEvidence(
-                    frame_id=frame.id,
-                    box_x1=det.box[0],
-                    box_y1=det.box[1],
-                    box_x2=det.box[2],
-                    box_y2=det.box[3],
-                    detection_score=det.score,
-                    quality_score=quality.score,
-                    quality_reason=quality.reason_code,
-                    evidence_state=EvidenceState.INSUFFICIENT_EVIDENCE,
-                    reason_code=quality.reason_code,
-                    model_artifact_hash=det.detector_model_hash,
+                usable_faces = len(usable_items)
+                if usable_items:
+                    with trace_observation(
+                        "extract-face-embeddings",
+                        as_type="embedding",
+                        model=self.recognizer.namespace,
+                        model_parameters={"embedding_dim": self.recognizer.embedding_dim},
+                        usage_details={"faces": usable_faces},
+                        input={"usable_faces": usable_faces},
+                    ) as emb_obs:
+                        cv_img = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+                        for item in usable_items:
+                            det = item["det"]
+                            crop = item["crop"]
+                            if det.raw_face is not None:
+                                try:
+                                    item["emb"] = self.recognizer.align_and_compute_embedding(cv_img, det.raw_face)
+                                except (cv2.error, ValueError, RuntimeError) as align_exc:
+                                    align_fallbacks += 1
+                                    logger.warning(
+                                        "5-landmark alignment failed for frame %s; falling back to bbox crop: %s",
+                                        frame.id,
+                                        align_exc,
+                                    )
+                                    item["emb"] = self.recognizer.compute_embedding(crop)
+                            else:
+                                item["emb"] = self.recognizer.compute_embedding(crop)
+                        emb_obs.update(output={"extracted_count": usable_faces, "alignment_fallbacks": align_fallbacks})
+
+                    with trace_observation(
+                        "search-enrolled-roster",
+                        as_type="retriever",
+                        input={
+                            "query_count": usable_faces,
+                            "gallery_size": len(roster_gallery),
+                            "match_threshold": match_thresh,
+                            "margin_threshold": margin_thresh,
+                        },
+                    ) as ret_obs:
+                        for item in usable_items:
+                            det = item["det"]
+                            emb = item["emb"]
+                            face_w = int(round((det.box[2] - det.box[0]) * image.width)) if len(det.box) >= 4 else 0
+                            eff_match_thresh = (match_thresh + 0.02) if (0 < face_w < 50) else match_thresh
+                            candidate = self.recognizer.search_exact_roster(
+                                query_vector=emb.vector,
+                                enrolled_profiles=roster_gallery,
+                                match_threshold=eff_match_thresh,
+                                margin_threshold=margin_thresh,
+                            )
+                            item["candidate"] = candidate
+                            if candidate.is_matched:
+                                matched_scores.append(float(candidate.similarity_score))
+                        mean_sim = round(sum(matched_scores) / len(matched_scores), 4) if matched_scores else 0.0
+                        ret_obs.update(output={"candidate_matches": len(matched_scores), "mean_matched_similarity": mean_sim})
+
+                    with trace_observation(
+                        "verify-face-liveness",
+                        as_type="guardrail",
+                        input={"mandatory": pad_mandatory, "threshold": pad_thresh, "faces_checked": usable_faces},
+                    ) as pad_obs:
+                        for item in usable_items:
+                            det = item["det"]
+                            crop = item["crop"]
+                            quality = item["quality"]
+                            emb = item["emb"]
+                            candidate = item["candidate"]
+
+                            sec = self.pad.verify_liveness(crop, mandatory=pad_mandatory, threshold=pad_thresh)
+                            if sec.status in pad_counts:
+                                pad_counts[sec.status] += 1
+                            else:
+                                pad_counts["PASS"] += 1
+
+                            if sec.status in ["FAIL", "UNCERTAIN", "ERROR"]:
+                                pad_state = (
+                                    EvidenceState.SECURITY_FAIL if sec.status == "FAIL"
+                                    else (EvidenceState.SECURITY_UNCERTAIN if sec.status == "UNCERTAIN" else EvidenceState.PIPELINE_ERROR)
+                                )
+                                state_counts[pad_state.value] = state_counts.get(pad_state.value, 0) + 1
+                                db.add(
+                                    FaceEvidence(
+                                        frame_id=frame.id,
+                                        box_x1=det.box[0],
+                                        box_y1=det.box[1],
+                                        box_x2=det.box[2],
+                                        box_y2=det.box[3],
+                                        detection_score=det.score,
+                                        quality_score=quality.score,
+                                        quality_reason=quality.reason_code,
+                                        candidate_student_id=candidate.student_id if candidate.is_matched else None,
+                                        similarity_score=candidate.similarity_score,
+                                        score_margin=candidate.margin_to_second,
+                                        evidence_state=pad_state,
+                                        reason_code=sec.reason_code or f"PAD_{sec.status}",
+                                        model_artifact_hash=emb.recognizer_model_hash,
+                                    )
+                                )
+                                continue
+
+                            if candidate.is_matched:
+                                state = EvidenceState.CANDIDATE
+                            elif candidate.reason_code == "AMBIGUOUS_LOOKALIKE_CONFLICT":
+                                state = EvidenceState.REVIEW
+                            else:
+                                state = EvidenceState.UNKNOWN
+                            state_counts[state.value] = state_counts.get(state.value, 0) + 1
+
+                            db.add(
+                                FaceEvidence(
+                                    frame_id=frame.id,
+                                    box_x1=det.box[0],
+                                    box_y1=det.box[1],
+                                    box_x2=det.box[2],
+                                    box_y2=det.box[3],
+                                    detection_score=det.score,
+                                    quality_score=quality.score,
+                                    quality_reason=quality.reason_code,
+                                    candidate_student_id=candidate.student_id if (candidate.is_matched or state == EvidenceState.REVIEW) else None,
+                                    similarity_score=candidate.similarity_score,
+                                    score_margin=candidate.margin_to_second,
+                                    evidence_state=state,
+                                    reason_code=candidate.reason_code,
+                                    model_artifact_hash=emb.recognizer_model_hash,
+                                )
+                            )
+                        pad_obs.update(output={"counts": pad_counts})
+
+                root_obs.update(
+                    output={
+                        "detections": len(detections),
+                        "usable_faces": usable_faces,
+                        "state_counts": state_counts,
+                    }
                 )
-                db.add(evidence)
-                continue
-
-            # 6. Extract embedding (P0-E: 5-landmark aligned SFace embedding)
-            if det.raw_face is not None:
-                try:
-                    cv_img = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
-                    emb = self.recognizer.align_and_compute_embedding(cv_img, det.raw_face)
-                except Exception:
-                    emb = self.recognizer.compute_embedding(crop)
-            else:
-                emb = self.recognizer.compute_embedding(crop)
-
-            # BIO-03: Resolution-adaptive cosine thresholding for small/distant faces (< 50px)
-            face_w = int(round((det.box[2] - det.box[0]) * image.width)) if len(det.box) >= 4 else 0
-            eff_match_thresh = (match_thresh + 0.02) if (0 < face_w < 50) else match_thresh
-
-            # 7. Exact roster 1:N search
-            candidate = self.recognizer.search_exact_roster(
-                query_vector=emb.vector,
-                enrolled_profiles=roster_gallery,
-                match_threshold=eff_match_thresh,
-                margin_threshold=margin_thresh,
-            )
-
-            # 8. Active PAD liveness security gate (Fail-Closed)
-            sec = self.pad.verify_liveness(crop, mandatory=pad_mandatory, threshold=pad_thresh)
-            if sec.status in ["FAIL", "UNCERTAIN", "ERROR"]:
-                pad_state = (
-                    EvidenceState.SECURITY_FAIL if sec.status == "FAIL"
-                    else (EvidenceState.SECURITY_UNCERTAIN if sec.status == "UNCERTAIN" else EvidenceState.PIPELINE_ERROR)
-                )
-                evidence = FaceEvidence(
-                    frame_id=frame.id,
-                    box_x1=det.box[0],
-                    box_y1=det.box[1],
-                    box_x2=det.box[2],
-                    box_y2=det.box[3],
-                    detection_score=det.score,
-                    quality_score=quality.score,
-                    quality_reason=quality.reason_code,
-                    candidate_student_id=candidate.student_id if candidate.is_matched else None,
-                    similarity_score=candidate.similarity_score,
-                    score_margin=candidate.margin_to_second,
-                    evidence_state=pad_state,
-                    reason_code=sec.reason_code or f"PAD_{sec.status}",
-                    model_artifact_hash=emb.recognizer_model_hash,
-                )
-                db.add(evidence)
-                continue
-
-            # 9. Classify evidence state
-            if candidate.is_matched:
-                state = EvidenceState.CANDIDATE
-            elif candidate.reason_code == "AMBIGUOUS_LOOKALIKE_CONFLICT":
-                state = EvidenceState.REVIEW
-            else:
-                state = EvidenceState.UNKNOWN
-
-            evidence = FaceEvidence(
-                frame_id=frame.id,
-                box_x1=det.box[0],
-                box_y1=det.box[1],
-                box_x2=det.box[2],
-                box_y2=det.box[3],
-                detection_score=det.score,
-                quality_score=quality.score,
-                quality_reason=quality.reason_code,
-                candidate_student_id=candidate.student_id if (candidate.is_matched or state == EvidenceState.REVIEW) else None,
-                similarity_score=candidate.similarity_score,
-                score_margin=candidate.margin_to_second,
-                evidence_state=state,
-                reason_code=candidate.reason_code,
-                model_artifact_hash=emb.recognizer_model_hash,
-            )
-            db.add(evidence)
 
         # 10. Update frame and session status
         frame.status = "PROCESSED"
 
         # R14: Verify batch completion: check if other sweep frames remain pending for this session
-        pending_frames_stmt = select(func.count(Frame.id)).where(
-            Frame.session_id == session.id,
-            Frame.id != frame.id,
-            Frame.status.in_(["QUEUED", "PROCESSING", "PENDING"]),
+        pending_frames_stmt = (
+            select(func.count(Frame.id))
+            .join(CaptureBatch, CaptureBatch.id == Frame.batch_id)
+            .where(
+                CaptureBatch.session_id == session.id,
+                Frame.id != frame.id,
+                Frame.status.in_(["QUEUED", "PROCESSING", "PENDING"]),
+            )
         )
         remaining_pending = db.execute(pending_frames_stmt).scalar() or 0
 
@@ -262,9 +435,44 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
 
     logger.info(f"Vision Worker [{worker_id}] initialized. Listening for queued capture frames...")
 
+    last_purge_ts = 0.0
+    purge_interval_sec = float(os.getenv("RETENTION_PURGE_INTERVAL_SECONDS", "3600"))
+    retention_days = int(os.getenv("RAW_FRAME_RETENTION_DAYS", "7"))
+
     while running:
         db = SessionLocal()
         try:
+            worker.record_heartbeat(db, status="ACTIVE")
+            db.commit()
+
+            now_mono = time.monotonic()
+            if now_mono - last_purge_ts >= purge_interval_sec:
+                try:
+                    from app.services.governance_service import GovernanceService
+                    from app.schemas.governance import PurgeRequest
+                    from app.domain.enums import UserRole
+                    from app.domain.models.academic import User
+
+                    sys_admin = db.execute(
+                        select(User).where(User.role.in_([UserRole.SUPER_ADMIN, UserRole.DEVELOPER]))
+                    ).scalars().first()
+                    if sys_admin is not None:
+                        purge_res = GovernanceService.purge_raw_frames(
+                            db=db,
+                            request=PurgeRequest(retention_days=retention_days),
+                            user=sys_admin,
+                            correlation_id=f"worker-purge-{uuid.uuid4().hex[:8]}",
+                        )
+                        db.commit()
+                        if purge_res.purged_frames_count > 0:
+                            logger.info(
+                                f"Scheduled retention purge removed {purge_res.purged_frames_count} expired frames ({purge_res.freed_bytes} bytes)."
+                            )
+                except Exception as purge_exc:
+                    db.rollback()
+                    logger.warning(f"Scheduled retention purge skipped/failed: {purge_exc}")
+                last_purge_ts = now_mono
+
             claimed_jobs = QueueService.claim_jobs(db, worker_id=worker_id, limit=5)
             if claimed_jobs:
                 db.commit()
@@ -274,6 +482,7 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                     logger.info(f"Processing vision job {job.id} (type={job.job_type.value}, frame={job.frame_id})...")
                     try:
                         worker.process_job(db, job)
+                        worker.record_heartbeat(db, status="ACTIVE", processed_delta=1)
                         db.commit()
                         logger.info(f"Job {job.id} SUCCEEDED.")
                     except Exception as exc:
@@ -281,8 +490,8 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                         logger.error(f"Job {job.id} FAILED: {exc}")
                         QueueService.record_job_failure(db, job.id, str(exc), retryable=True)
                         db.commit()
+                flush_langfuse()
             else:
-                db.close()
                 time.sleep(poll_interval_seconds)
         except Exception as exc:
             db.rollback()
@@ -291,9 +500,21 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
         finally:
             try:
                 db.close()
-            except Exception:
-                pass
+            except SQLAlchemyError as close_exc:
+                logger.debug("Worker DB session close error: %s", close_exc)
 
+    # Mark worker stopped cleanly on shutdown
+    stop_db = SessionLocal()
+    try:
+        worker.record_heartbeat(stop_db, status="STOPPED")
+        stop_db.commit()
+    except SQLAlchemyError as stop_exc:
+        stop_db.rollback()
+        logger.warning("Failed to record worker shutdown heartbeat: %s", stop_exc)
+    finally:
+        stop_db.close()
+
+    shutdown_langfuse()
     logger.info(f"Vision Worker [{worker_id}] stopped cleanly.")
 
 

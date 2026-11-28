@@ -9,7 +9,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_correlation_id, get_optional_current_user
+from app.api.dependencies import get_correlation_id, get_optional_current_user, require_roles
 from app.core.database import get_db
 from app.core.errors import PermissionDeniedError
 from app.domain.enums import UserRole
@@ -49,6 +49,7 @@ def get_available_demo_models(
 @router.post("/models/select", response_model=ResponseEnvelope[DemoModelsResponse])
 def select_active_demo_model(
     payload: DemoSelectModelRequest,
+    _admin_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """
@@ -93,7 +94,7 @@ def list_demo_students(
 
 
 @router.post("/analyze", response_model=ResponseEnvelope[DemoAnalysisResponse])
-async def analyze_demo_image(
+def analyze_demo_image(
     file: UploadFile = File(...),
     match_threshold: float = Form(0.363),
     margin_threshold: float = Form(0.10),
@@ -113,7 +114,8 @@ async def analyze_demo_image(
     - Enforces bipartite mutual exclusivity to eliminate duplicate identity collisions.
     - Sanitizes reference photographs and full names for unauthenticated callers (SEC-02).
     """
-    file_bytes = await file.read()
+    from app.services.ingress_service import read_upload_bounded
+    file_bytes = read_upload_bounded(file.file)
     if not file_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

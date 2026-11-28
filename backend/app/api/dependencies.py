@@ -3,11 +3,13 @@ K² FRS — FastAPI Security & Route Dependencies.
 Enforces scoped authentication, server-side RBAC, and request correlation tracing.
 """
 
+import logging
 import uuid
 from typing import List, Optional
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db
@@ -16,6 +18,7 @@ from app.core.security import decode_access_token, verify_token
 from app.domain.enums import UserRole
 from app.domain.models.academic import User, Faculty
 
+logger = logging.getLogger(__name__)
 security_scheme = HTTPBearer(auto_error=False)
 
 
@@ -43,6 +46,12 @@ def get_current_user(
             reason_code="SESSION_TOKEN_REQUIRED",
         )
 
+    if payload.get("purpose") == "sse_ticket":
+        raise AuthenticationError(
+            "Single-purpose SSE tickets cannot be used as general API Bearer tokens.",
+            reason_code="INVALID_TOKEN_PURPOSE",
+        )
+
     user_id = payload.get("user_id") or payload.get("sub")
     email = payload.get("email")
 
@@ -56,8 +65,13 @@ def get_current_user(
         raise AuthenticationError("User is inactive or not found", reason_code="USER_NOT_ACTIVE")
 
     token_ver = payload.get("token_version")
-    if token_ver is not None and token_ver != user.token_version:
+    if token_ver is None or token_ver != user.token_version:
         raise AuthenticationError("Session has been revoked or expired. Please log in again.", reason_code="TOKEN_REVOKED")
+
+    payload_role = payload.get("role")
+    user_role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
+    if payload_role and payload_role != user_role_val:
+        raise AuthenticationError("User role permissions changed. Please re-authenticate.", reason_code="ROLE_CHANGED")
 
     return user
 
@@ -71,24 +85,31 @@ def get_optional_current_user(
         return None
     try:
         payload = verify_token(auth.credentials)
+        if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
+            return None
+        if payload.get("purpose") == "sse_ticket":
+            return None
+
         user_id = payload.get("user_id") or payload.get("sub")
         email = payload.get("email")
-        firebase_uid = payload.get("firebase", {}).get("uid") if isinstance(payload.get("firebase"), dict) else None
 
         user = None
         if user_id:
             user = db.get(User, user_id)
-        if not user and firebase_uid:
-            user = db.execute(select(User).where(User.firebase_uid == firebase_uid)).scalar_one_or_none()
         if not user and email:
             user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
 
         if user and user.is_active:
             token_ver = payload.get("token_version")
-            if token_ver is not None and token_ver != user.token_version:
+            if token_ver is None or token_ver != user.token_version:
+                return None
+            payload_role = payload.get("role")
+            user_role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
+            if payload_role and payload_role != user_role_val:
                 return None
             return user
-    except Exception:
+    except (AuthenticationError, SQLAlchemyError, ValueError) as exc:
+        logger.debug("Optional bearer auth rejected: %s", exc)
         return None
     return None
 

@@ -46,7 +46,7 @@ jobs:
       - name: Audit Admin Console Dependencies
         run: |
           cd apps/admin_console
-          npm audit --audit-level=high || echo "::warning::High-level npm advisories detected in admin console."
+          npm audit --audit-level=high
 
       - name: Setup Python
         uses: actions/setup-python@v7

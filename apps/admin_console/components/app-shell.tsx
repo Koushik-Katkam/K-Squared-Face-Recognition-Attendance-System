@@ -5,7 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { AdminSidebar } from "@/components/sidebar";
 import { AdminHeader } from "@/components/header";
 import { ThemeToggle } from "@/components/theme-toggle";
-import { getStoredUser } from "@/lib/api";
+import { getAuthToken, getStoredUser } from "@/lib/api";
 import { getStoredAdminToken } from "@/lib/session";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -22,15 +22,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     pathname.startsWith("/student/");
 
   useEffect(() => {
-    const user = getStoredUser();
-    const token = getStoredAdminToken();
-    const authed = !!(user || token);
-    setIsAuth(authed);
+    const checkAuth = () => {
+      const user = getStoredUser();
+      const token = getAuthToken() || getStoredAdminToken();
+      const authed = !!(token && user);
+      setIsAuth(authed);
 
-    // If an unauthenticated visitor visits the root or any protected administrative route, redirect to /enroll
-    if (!authed && !isPublicRoute) {
-      router.replace("/enroll");
-    }
+      if (!authed && !isPublicRoute) {
+        router.replace("/enroll");
+      }
+    };
+    checkAuth();
+    window.addEventListener("frs:admin:logout", checkAuth);
+    return () => window.removeEventListener("frs:admin:logout", checkAuth);
   }, [pathname, isPublicRoute, router]);
 
   // Public views (Enrollment, Login, Student Portal): render clean page without administrative shell

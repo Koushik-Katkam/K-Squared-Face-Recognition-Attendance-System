@@ -313,7 +313,12 @@ class OnDeviceVisionService {
           }
         }
       } else if (cropImage != null && gallery.isNotEmpty) {
-        // Fallback only if ONNX runtime cannot load (e.g. headless test)
+        if (kReleaseMode) {
+          throw StateError(
+            'ONNXRuntime neural session unavailable for $modelId; pixel fallback is disabled in production builds.',
+          );
+        }
+        // Headless unit-test fallback only when native FFI ONNXRuntime is absent in debug/test runs
         final cropThumb = _computeLuminanceVector(cropImage, 16);
         for (final g in gallery) {
           final pBase64 = g['portrait_base64'] as String?;

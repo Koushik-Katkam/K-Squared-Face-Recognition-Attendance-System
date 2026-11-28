@@ -632,12 +632,12 @@ class AcademicService:
         correlation_id: str,
     ) -> Student:
         """
-        Absolute developer permission to rewrite student names, roll numbers, emails,
-        and database details. Restricted exclusively to koushikkatkam@gmail.com / DEVELOPER.
+        Privileged institutional permission to update student names, roll numbers, emails,
+        and database details. Restricted strictly to DEVELOPER / SUPER_ADMIN roles.
         """
-        if user.email != "koushikkatkam@gmail.com" and user.role != UserRole.DEVELOPER:
+        if user.role not in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN):
             raise PermissionDeniedError(
-                message="Absolute student database modifications are restricted exclusively to koushikkatkam@gmail.com.",
+                message="Student database modifications require DEVELOPER or SUPER_ADMIN role.",
                 reason_code="DEVELOPER_PRIVILEGE_REQUIRED",
             )
 
@@ -729,11 +729,11 @@ class AcademicService:
     ) -> dict:
         """
         Deletes all biometric face embeddings and portraits from the database for a student.
-        Restricted exclusively to koushikkatkam@gmail.com / DEVELOPER.
+        Restricted strictly to DEVELOPER / SUPER_ADMIN roles.
         """
-        if user.email != "koushikkatkam@gmail.com" and user.role != UserRole.DEVELOPER:
+        if user.role not in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN):
             raise PermissionDeniedError(
-                message="Deleting student photos from the database is restricted exclusively to koushikkatkam@gmail.com.",
+                message="Deleting student biometric photos requires DEVELOPER or SUPER_ADMIN role.",
                 reason_code="DEVELOPER_PRIVILEGE_REQUIRED",
             )
 
@@ -787,13 +787,13 @@ class AcademicService:
         correlation_id: str,
     ) -> dict:
         """
-        Absolute developer permission to upload/change any student's portrait photo
+        Privileged permission to upload/replace a student's portrait photo
         and recompute embeddings for Option 1, Option 3, and Fine-Tuned models.
-        Restricted exclusively to koushikkatkam@gmail.com / DEVELOPER.
+        Restricted strictly to DEVELOPER / SUPER_ADMIN roles.
         """
-        if user.email != "koushikkatkam@gmail.com" and user.role != UserRole.DEVELOPER:
+        if user.role not in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN):
             raise PermissionDeniedError(
-                message="Updating student photos in the database is restricted exclusively to koushikkatkam@gmail.com.",
+                message="Updating student photos requires DEVELOPER or SUPER_ADMIN role.",
                 reason_code="DEVELOPER_PRIVILEGE_REQUIRED",
             )
 
@@ -860,11 +860,11 @@ class AcademicService:
     ) -> dict:
         """
         Deletes a student record, face templates, and submissions completely from the database.
-        Restricted exclusively to koushikkatkam@gmail.com / DEVELOPER.
+        Restricted strictly to DEVELOPER / SUPER_ADMIN roles.
         """
-        if user.email != "koushikkatkam@gmail.com" and user.role != UserRole.DEVELOPER:
+        if user.role not in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN):
             raise PermissionDeniedError(
-                message="Deleting students from the database is restricted exclusively to koushikkatkam@gmail.com.",
+                message="Deleting student records requires DEVELOPER or SUPER_ADMIN role.",
                 reason_code="DEVELOPER_PRIVILEGE_REQUIRED",
             )
 

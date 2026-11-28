@@ -21,9 +21,10 @@
         -Server
     }
 
-    # 2. API Control Plane Ingress Route
+    # 2. API Control Plane Ingress Route (flush_interval -1 disables buffering for SSE)
     handle /api/* {
         reverse_proxy backend-api:8000 {
+            flush_interval -1
             header_up Host {host}
             header_up X-Real-IP {remote_host}
             header_up X-Forwarded-For {remote_host}
@@ -40,13 +41,7 @@
         }
     }
 
-    # 4. OpenAPI Documentation
-    handle /docs* {
-        reverse_proxy backend-api:8000
-    }
-    handle /openapi.json {
-        reverse_proxy backend-api:8000
-    }
+    # 4. OpenAPI docs are disabled in production (INF-02)
 
     # 5. Admin Console Frontend & SSR BFF
     handle {

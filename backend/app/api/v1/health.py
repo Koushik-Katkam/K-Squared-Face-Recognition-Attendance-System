@@ -1,22 +1,197 @@
 """
 K² FRS — Health, Liveness, and Readiness Endpoints.
-Explicitly separates process liveness from operational readiness.
-Exposes standard Prometheus metrics format for scrapers and dashboards.
+Explicitly separates lightweight process liveness from truthful operational readiness,
+caching startup ONNX model checksum verification and observing live worker heartbeats.
 """
 
+from datetime import datetime, timedelta, timezone
+import hashlib
+import logging
+import os
+from pathlib import Path
+import threading
 import time
-from fastapi import APIRouter, Depends, status, Response
+from typing import Any, Dict, Optional, Tuple
+
+from fastapi import APIRouter, Depends, Response, status
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import select, func, text
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+
 from app.core.config import settings
 from app.core.database import get_db
+from app.domain.enums import JobState
+from app.domain.models.job import VisionJob, WorkerHeartbeat
 from app.domain.models.model_registry import ModelArtifact
+from app.domain.models.outbox import OutboxEvent
 from app.schemas.common import ResponseEnvelope
+from app.services.event_broadcaster import broadcaster
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/health", tags=["Health & Observability"])
 
 _START_TIME = time.time()
+_HEARTBEAT_STALE_SECONDS = 45
+_CACHE_LOCK = threading.Lock()
+_CACHED_MODEL_STATE: Optional[Tuple[Tuple[str, Optional[float], Optional[int], str, Optional[float], Optional[int]], Dict[str, Any]]] = None
+
+
+def reset_health_model_cache() -> None:
+    """Resets cached model verification state (primarily for deterministic testing)."""
+    global _CACHED_MODEL_STATE
+    with _CACHE_LOCK:
+        _CACHED_MODEL_STATE = None
+
+
+def _compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_model_file(candidates: list[Path]) -> Optional[Path]:
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _verify_models_cached() -> Dict[str, Any]:
+    """
+    Verifies detector & recognizer ONNX files and SHA-256 digests once per file mtime/size,
+    eliminating repeated 37 MB ONNX model reloads on /readiness probes (PERF-06).
+    """
+    global _CACHED_MODEL_STATE
+    from app.worker.adapters.detector_adapter import DetectorAdapter
+    from app.worker.adapters.recognizer_adapter import RecognizerAdapter
+
+    backend_root = Path(__file__).resolve().parent.parent.parent.parent
+    det_path = _resolve_model_file([
+        Path("backend/models") / DetectorAdapter.DEFAULT_FILENAME,
+        Path("models") / DetectorAdapter.DEFAULT_FILENAME,
+        backend_root / "models" / DetectorAdapter.DEFAULT_FILENAME,
+        Path("/app/models") / DetectorAdapter.DEFAULT_FILENAME,
+    ])
+
+    use_finetuned = (os.getenv("USE_FINETUNED_MODEL") == "1") or bool(settings.USE_FINETUNED_MODEL)
+    rec_primary = RecognizerAdapter.FINETUNED_FILENAME if use_finetuned else RecognizerAdapter.DEFAULT_FILENAME
+    rec_path = _resolve_model_file([
+        Path("backend/models") / rec_primary,
+        Path("models") / rec_primary,
+        backend_root / "models" / rec_primary,
+        Path("/app/models") / rec_primary,
+        Path("backend/models") / RecognizerAdapter.DEFAULT_FILENAME,
+        Path("models") / RecognizerAdapter.DEFAULT_FILENAME,
+        backend_root / "models" / RecognizerAdapter.DEFAULT_FILENAME,
+        Path("/app/models") / RecognizerAdapter.DEFAULT_FILENAME,
+    ])
+
+    det_stat = det_path.stat() if det_path and det_path.is_file() else None
+    rec_stat = rec_path.stat() if rec_path and rec_path.is_file() else None
+    cache_key = (
+        det_path.name if det_path else "",
+        det_stat.st_mtime if det_stat else None,
+        det_stat.st_size if det_stat else None,
+        rec_path.name if rec_path else "",
+        rec_stat.st_mtime if rec_stat else None,
+        rec_stat.st_size if rec_stat else None,
+    )
+
+    with _CACHE_LOCK:
+        if _CACHED_MODEL_STATE is not None and _CACHED_MODEL_STATE[0] == cache_key:
+            return dict(_CACHED_MODEL_STATE[1])
+
+        result: Dict[str, Any] = {
+            "yunet_verified": False,
+            "sface_verified": False,
+            "runtime_ready": False,
+            "recognizer_artifact": rec_path.name if rec_path else None,
+            "recognizer_namespace": None,
+            "is_finetuned": bool(rec_path and "finetuned" in rec_path.name.lower()),
+            "error": None,
+        }
+
+        if not det_path or not det_path.is_file():
+            result["error"] = "Detector ONNX artifact unavailable"
+            _CACHED_MODEL_STATE = (cache_key, dict(result))
+            return result
+
+        if not rec_path or not rec_path.is_file():
+            result["error"] = "Recognizer ONNX artifact unavailable"
+            _CACHED_MODEL_STATE = (cache_key, dict(result))
+            return result
+
+        det_sha = _compute_file_sha256(det_path)
+        rec_sha = _compute_file_sha256(rec_path)
+
+        result["yunet_verified"] = (det_sha == DetectorAdapter.MODEL_HASH)
+        result["sface_verified"] = (rec_sha in RecognizerAdapter.APPROVED_HASHES)
+        if result["sface_verified"]:
+            result["recognizer_namespace"] = RecognizerAdapter.APPROVED_HASHES[rec_sha]
+
+        if not result["yunet_verified"]:
+            result["error"] = "Detector SHA-256 verification failed"
+        elif not result["sface_verified"]:
+            result["error"] = "Recognizer SHA-256 verification failed"
+
+        result["runtime_ready"] = bool(result["yunet_verified"] and result["sface_verified"])
+        _CACHED_MODEL_STATE = (cache_key, dict(result))
+        return result
+
+
+def _check_storage_ready() -> Tuple[bool, str]:
+    """Verifies configured Cloudinary credentials or writable local shared frame storage."""
+    if (
+        (settings.CLOUDINARY_CLOUD_NAME or os.getenv("CLOUDINARY_CLOUD_NAME"))
+        and (settings.CLOUDINARY_API_KEY or os.getenv("CLOUDINARY_API_KEY"))
+        and (settings.CLOUDINARY_API_SECRET or os.getenv("CLOUDINARY_API_SECRET"))
+    ):
+        return True, "CLOUDINARY_CONFIGURED"
+
+    if settings.ENVIRONMENT in ("production", "staging") and settings.IMAGE_STORAGE_PROVIDER == "cloudinary":
+        return False, "CLOUDINARY_UNCONFIGURED"
+
+    try:
+        storage_path = Path(settings.STORAGE_DIR)
+        storage_path.mkdir(parents=True, exist_ok=True)
+        probe_file = storage_path / ".readiness_probe"
+        probe_file.write_text("ok", encoding="utf-8")
+        probe_file.unlink(missing_ok=True)
+        return True, "LOCAL_STORAGE_WRITABLE"
+    except OSError as exc:
+        logger.error("Storage readiness probe failed: %s", exc)
+        return False, "STORAGE_UNAVAILABLE"
+
+
+def _query_worker_status(db: Session) -> Dict[str, Any]:
+    """Queries persistent worker heartbeat table and detects missing or stale workers."""
+    try:
+        latest = db.execute(
+            select(WorkerHeartbeat).order_by(WorkerHeartbeat.last_heartbeat_at.desc()).limit(1)
+        ).scalar_one_or_none()
+        if not latest:
+            return {"status": "MISSING", "alive": False, "stale": True, "models_verified": False}
+
+        hb_time = latest.last_heartbeat_at
+        if hb_time.tzinfo is None:
+            hb_time = hb_time.replace(tzinfo=timezone.utc)
+        age_seconds = (datetime.now(timezone.utc) - hb_time).total_seconds()
+        is_stale = age_seconds > _HEARTBEAT_STALE_SECONDS
+        is_alive = (latest.status == "ACTIVE") and not is_stale and bool(latest.models_verified)
+        return {
+            "status": "ACTIVE" if is_alive else ("STALE" if is_stale else latest.status),
+            "alive": is_alive,
+            "stale": is_stale,
+            "age_seconds": round(max(0.0, age_seconds), 2),
+            "models_verified": bool(latest.models_verified),
+        }
+    except SQLAlchemyError as exc:
+        logger.warning("Worker heartbeat table probe failed: %s", exc)
+        return {"status": "UNAVAILABLE", "alive": False, "stale": True, "models_verified": False}
 
 
 @router.get("/liveness", response_model=ResponseEnvelope[dict])
@@ -31,24 +206,37 @@ def liveness_probe():
 @router.get("/readiness", response_model=ResponseEnvelope[dict])
 def readiness_probe(db: Session = Depends(get_db)):
     """
-    Readiness verification:
-    1. Verifies database connectivity.
-    2. Verifies authoritative transaction capability.
+    Truthful readiness probe:
+    Verifies database connectivity, approved model registry rows, cached ONNX model hashes,
+    storage availability, and active worker heartbeats. Fails closed with HTTP 503.
     """
     try:
         db.execute(text("SELECT 1"))
         db_ready = True
-    except Exception:
+    except SQLAlchemyError as exc:
+        logger.error("Database connectivity readiness failure: %s", exc)
         db_ready = False
 
     if not db_ready:
+        payload = ResponseEnvelope(
+            data={
+                "status": "DEGRADED",
+                "api_status": "READY",
+                "database": "DISCONNECTED",
+                "worker_queue": "UNAVAILABLE",
+                "storage": "UNKNOWN",
+                "model_registry": {"detector_approved": False, "recognizer_approved": False},
+                "models_runtime": {"runtime_ready": False},
+            },
+            correlation_id="readiness-check",
+        )
         return Response(
-            content='{"success": false, "error": "Database not ready"}',
+            content=payload.model_dump_json(),
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             media_type="application/json",
         )
 
-    # Dynamic model registry probe: check for approved detector and recognizer artifacts
+    # Fail closed on ModelArtifact registry query failure (never default to True)
     detector_approved = False
     recognizer_approved = False
     try:
@@ -58,7 +246,7 @@ def readiness_probe(db: Session = Depends(get_db)):
                 ModelArtifact.approval_status == "APPROVED",
             )
         ).scalar() or 0
-        detector_approved = (det_cnt > 0)
+        detector_approved = det_cnt > 0
 
         rec_cnt = db.execute(
             select(func.count(ModelArtifact.id)).where(
@@ -66,41 +254,35 @@ def readiness_probe(db: Session = Depends(get_db)):
                 ModelArtifact.approval_status == "APPROVED",
             )
         ).scalar() or 0
-        recognizer_approved = (rec_cnt > 0)
-    except Exception:
-        # Fallback to True if model registry table is not yet migrated
-        detector_approved = True
-        recognizer_approved = True
+        recognizer_approved = rec_cnt > 0
+    except SQLAlchemyError as exc:
+        logger.error("Model registry DB check failed (failing closed): %s", exc)
+        detector_approved = False
+        recognizer_approved = False
 
-    # P0-H & Strict Mode: Physical model files and ONNX runtime initialization verification
-    models_verified = {
-        "yunet_loaded": False,
-        "sface_loaded": False,
-        "runtime_ready": False,
-        "error": None,
-    }
-    try:
-        from app.worker.adapters.detector_adapter import DetectorAdapter
-        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
-        det = DetectorAdapter(strict_mode=True)
-        rec = RecognizerAdapter(strict_mode=True)
-        models_verified["yunet_loaded"] = (det._detector is not None)
-        models_verified["sface_loaded"] = (rec._recognizer is not None)
-        models_verified["recognizer_artifact"] = rec.model_path.name
-        models_verified["recognizer_namespace"] = rec.namespace
-        models_verified["is_finetuned"] = "finetuned" in rec.model_path.name.lower()
-        models_verified["runtime_ready"] = bool(models_verified["yunet_loaded"] and models_verified["sface_loaded"])
-    except Exception as exc:
-        models_verified["error"] = str(exc)
-        models_verified["runtime_ready"] = False
+    models_verified = _verify_models_cached()
+    worker_state = _query_worker_status(db)
+    storage_ok, storage_mode = _check_storage_ready()
 
-    is_system_ready = bool(db_ready and (models_verified["runtime_ready"] or settings.ENVIRONMENT not in ["production", "staging"]))
+    strict_prod = settings.ENVIRONMENT in ("production", "staging")
+    is_system_ready = bool(
+        db_ready
+        and models_verified["runtime_ready"]
+        and storage_ok
+        and (
+            (worker_state["alive"] and detector_approved and recognizer_approved)
+            if strict_prod
+            else True
+        )
+    )
 
     data = {
         "status": "READY" if is_system_ready else "DEGRADED",
         "api_status": "READY",
-        "database": "CONNECTED" if db_ready else "DISCONNECTED",
-        "worker_queue": "ACTIVE" if db_ready else "DISCONNECTED",
+        "database": "CONNECTED",
+        "worker_queue": worker_state["status"],
+        "worker_heartbeat": worker_state,
+        "storage": storage_mode,
         "model_registry": {
             "detector_approved": detector_approved,
             "recognizer_approved": recognizer_approved,
@@ -108,7 +290,7 @@ def readiness_probe(db: Session = Depends(get_db)):
         "models_runtime": models_verified,
     }
 
-    if not is_system_ready and settings.ENVIRONMENT in ["production", "staging"]:
+    if not is_system_ready:
         return Response(
             content=ResponseEnvelope(data=data, correlation_id="readiness-check").model_dump_json(),
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -123,29 +305,75 @@ def readiness_probe(db: Session = Depends(get_db)):
 
 @router.get("/metrics", response_class=PlainTextResponse)
 def prometheus_metrics(db: Session = Depends(get_db)):
-    """
-    Prometheus metrics exposition endpoint (Checklist Section 33).
-    Format conforms to OpenMetrics / Prometheus plain text standards.
-    """
+    """Real Prometheus metrics observed directly from PostgreSQL state, heartbeats, and outbox queue."""
     uptime = time.time() - _START_TIME
+
+    db_status = 0
+    worker_status = 0
+    registry_status = 0
+    pending_jobs = 0
+    pending_outbox = 0
 
     try:
         db.execute(text("SELECT 1"))
         db_status = 1
-    except Exception:
-        db_status = 0
+
+        worker_state = _query_worker_status(db)
+        worker_status = 1 if worker_state["alive"] else 0
+
+        det_cnt = db.execute(
+            select(func.count(ModelArtifact.id)).where(
+                ModelArtifact.task == "DETECTION",
+                ModelArtifact.approval_status == "APPROVED",
+            )
+        ).scalar() or 0
+        rec_cnt = db.execute(
+            select(func.count(ModelArtifact.id)).where(
+                ModelArtifact.task == "RECOGNITION",
+                ModelArtifact.approval_status == "APPROVED",
+            )
+        ).scalar() or 0
+        models_ok = _verify_models_cached()["runtime_ready"]
+        registry_status = 1 if (det_cnt > 0 and rec_cnt > 0 and models_ok) else 0
+
+        pending_jobs = db.execute(
+            select(func.count(VisionJob.id)).where(
+                VisionJob.status.in_([JobState.PENDING, JobState.LEASED, JobState.RUNNING])
+            )
+        ).scalar() or 0
+        pending_outbox = db.execute(
+            select(func.count(OutboxEvent.id)).where(OutboxEvent.is_published == False)
+        ).scalar() or 0
+    except SQLAlchemyError as exc:
+        logger.warning("Prometheus metrics DB observation error: %s", exc)
+
+    storage_ok, _ = _check_storage_ready()
+    storage_status = 1 if storage_ok else 0
 
     lines = [
         "# HELP frs_uptime_seconds Total seconds elapsed since control plane process start.",
         "# TYPE frs_uptime_seconds gauge",
         f"frs_uptime_seconds {uptime:.2f}",
         "",
-        "# HELP frs_service_status Binary indicator for service components (1 = healthy, 0 = unhealthy).",
+        "# HELP frs_service_status Observed indicator for service components (1 = healthy, 0 = unhealthy).",
         "# TYPE frs_service_status gauge",
         'frs_service_status{component="control_plane"} 1',
         f'frs_service_status{{component="database"}} {db_status}',
-        'frs_service_status{component="worker_queue"} 1',
-        'frs_service_status{component="model_registry"} 1',
+        f'frs_service_status{{component="worker_queue"}} {worker_status}',
+        f'frs_service_status{{component="model_registry"}} {registry_status}',
+        f'frs_service_status{{component="storage"}} {storage_status}',
+        "",
+        "# HELP frs_vision_queue_pending_jobs Current count of pending/active jobs in vision_jobs.",
+        "# TYPE frs_vision_queue_pending_jobs gauge",
+        f"frs_vision_queue_pending_jobs {pending_jobs}",
+        "",
+        "# HELP frs_outbox_pending_events Current unpublished events awaiting relay dispatch.",
+        "# TYPE frs_outbox_pending_events gauge",
+        f"frs_outbox_pending_events {pending_outbox}",
+        "",
+        "# HELP frs_active_sse_subscribers Connected real-time SSE subscribers.",
+        "# TYPE frs_active_sse_subscribers gauge",
+        f"frs_active_sse_subscribers {broadcaster.subscriber_count}",
         "",
         "# HELP frs_planned_units_invariant_verified Mathematical invariant enforcement status.",
         "# TYPE frs_planned_units_invariant_verified gauge",

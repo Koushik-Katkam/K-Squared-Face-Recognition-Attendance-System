@@ -1,26 +1,51 @@
 """
 K² FRS — Image Ingress Validation, Metadata Stripping & Storage Service.
-Rejects malformed uploads, decompression hazards, and enforces EXIF/GPS privacy stripping.
+Rejects malformed uploads, decompression bombs, unbounded streams, and strips EXIF/GPS metadata.
 """
 
 import hashlib
 import io
-import os
+import logging
 from pathlib import Path
-import tempfile
-from PIL import Image, ImageOps
-from sqlalchemy import select, and_
+from typing import BinaryIO
+from fastapi import HTTPException, status
+from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy.orm import Session
 from app.core.config import settings
-from app.core.errors import IngressValidationError, ResourceNotFoundError
+from app.core.errors import IngressValidationError
 from app.domain.enums import JobState, JobType, SessionState
 from app.domain.models.session import AttendanceSession
 from app.domain.models.capture import CaptureBatch, Frame
 from app.domain.models.job import VisionJob
 from app.services.storage_service import CloudinaryStorageService
 
-# Allow high-resolution smartphone imagery without decompression bomb rejections
-Image.MAX_IMAGE_PIXELS = None
+logger = logging.getLogger(__name__)
+
+# Protect server memory from billion-pixel ZIP/PNG decompression bombs (~40 MP ceiling)
+MAX_SAFE_IMAGE_PIXELS = 40_000_000
+Image.MAX_IMAGE_PIXELS = MAX_SAFE_IMAGE_PIXELS
+
+
+def read_upload_bounded(file_obj: BinaryIO, max_bytes: int | None = None, chunk_size: int = 65536) -> bytes:
+    """
+    Reads an uploaded file stream in bounded chunks so chunked requests without Content-Length
+    cannot exhaust server RAM before payload limits are enforced (SEC-06).
+    """
+    limit = max_bytes if max_bytes is not None else (settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024)
+    chunks: list[bytes] = []
+    total_read = 0
+    while True:
+        chunk = file_obj.read(chunk_size)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if total_read > limit:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Uploaded file exceeds maximum allowed size of {limit} bytes.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 class IngressService:
@@ -45,10 +70,14 @@ class IngressService:
         """
         Validates, sanitizes, hashes, and stores an incoming classroom photo frame.
         """
-        storage_dir = cls.get_storage_dir()
+        cls.get_storage_dir()
 
-        # 1. Size check
         max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+        if not raw_bytes:
+            raise IngressValidationError(
+                message="Zero-byte image payload rejected.",
+                reason_code="EMPTY_PAYLOAD",
+            )
         if len(raw_bytes) > max_bytes:
             raise IngressValidationError(
                 message=f"Uploaded image exceeds maximum allowed limit of {settings.MAX_UPLOAD_SIZE_MB}MB.",
@@ -56,58 +85,68 @@ class IngressService:
                 details={"size_bytes": len(raw_bytes), "max_allowed": max_bytes},
             )
 
-        # 2. Decode and format verification
+        # Decode, format check, and decompression bomb verification
         try:
+            Image.MAX_IMAGE_PIXELS = MAX_SAFE_IMAGE_PIXELS
+            probe_img = Image.open(io.BytesIO(raw_bytes))
+            fmt = (probe_img.format or "").upper()
+            if fmt not in ("JPEG", "JPG", "PNG"):
+                raise IngressValidationError(
+                    message=f"Unsupported image format '{fmt}'. Allowed formats: JPEG, PNG.",
+                    reason_code="UNSUPPORTED_FORMAT",
+                )
+            w_raw, h_raw = probe_img.size
+            if w_raw <= 0 or h_raw <= 0 or (w_raw * h_raw) > MAX_SAFE_IMAGE_PIXELS:
+                raise IngressValidationError(
+                    message=f"Image dimensions ({w_raw}x{h_raw}) exceed safe pixel limit ({MAX_SAFE_IMAGE_PIXELS} pixels).",
+                    reason_code="DECOMPRESSION_BOMB_REJECTED",
+                )
+            probe_img.verify()
             image = Image.open(io.BytesIO(raw_bytes))
-            image.verify()  # Verifies file integrity
-            # Reopen after verify()
-            image = Image.open(io.BytesIO(raw_bytes))
-        except Exception as e:
+            image.load()
+        except IngressValidationError:
+            raise
+        except Image.DecompressionBombError as bomb_exc:
+            raise IngressValidationError(
+                message="Image exceeds safe pixel decompression threshold.",
+                reason_code="DECOMPRESSION_BOMB_REJECTED",
+                details={"error": str(bomb_exc)},
+            ) from bomb_exc
+        except (UnidentifiedImageError, OSError, ValueError, EOFError) as decode_exc:
             raise IngressValidationError(
                 message="File is corrupted or not a valid decodeable image.",
                 reason_code="DECODE_FAILED",
-                details={"error": str(e)},
-            )
-
-        fmt = (image.format or "").upper()
-        if fmt not in ["JPEG", "JPG", "PNG"]:
-            raise IngressValidationError(
-                message=f"Unsupported image format '{fmt}'. Allowed formats: JPEG, PNG.",
-                reason_code="UNSUPPORTED_FORMAT",
-            )
+                details={"error": str(decode_exc)},
+            ) from decode_exc
 
         width, height = image.size
-        # Auto-rescale high-resolution smartphone imagery down to max 2560px for safe processing
         MAX_DIMENSION = 2560
         if width > MAX_DIMENSION or height > MAX_DIMENSION:
             image.thumbnail((MAX_DIMENSION, MAX_DIMENSION), Image.Resampling.LANCZOS)
             width, height = image.size
 
-        # 3. Strip EXIF & normalize orientation
         try:
-            image = ImageOps.exif_transpose(image)
-        except Exception:
-            pass  # If no orientation tag, continue
+            transposed = ImageOps.exif_transpose(image)
+            if transposed is not None:
+                image = transposed
+        except (OSError, ValueError, KeyError) as exif_exc:
+            logger.debug("EXIF transpose skipped for frame_index=%s: %s", frame_index, exif_exc)
 
         if image.mode != "RGB":
             image = image.convert("RGB")
 
-        # Save to buffer without EXIF metadata
         clean_buffer = io.BytesIO()
         image.save(clean_buffer, format="JPEG", quality=95)
         clean_bytes = clean_buffer.getvalue()
 
-        # 4. Cryptographic SHA-256 hash
         content_hash = hashlib.sha256(clean_bytes).hexdigest()
 
-        # 5. Save to Cloudinary object storage (with local fallback)
         frame_url = CloudinaryStorageService.upload_classroom_frame(
             file_bytes=clean_bytes,
             session_id=session_id,
             frame_index=frame_index,
         )
 
-        # 6. Ensure batch exists (session-scoped to avoid cross-session primary key collisions)
         scoped_batch_id = batch_id if session_id in batch_id else f"{batch_id}_{session_id[:12]}"
         batch = db.get(CaptureBatch, scoped_batch_id)
         if not batch:
@@ -115,7 +154,6 @@ class IngressService:
             db.add(batch)
             db.flush()
 
-        # 7. Record Frame entity
         frame = Frame(
             batch_id=batch.id,
             frame_index=frame_index,
@@ -129,7 +167,6 @@ class IngressService:
         db.add(frame)
         db.flush()
 
-        # 8. Enqueue Vision Job in PostgreSQL queue
         job = VisionJob(
             job_type=JobType.FRAME_DETECTION,
             frame_id=frame.id,
@@ -140,7 +177,6 @@ class IngressService:
         )
         db.add(job)
 
-        # Update session state to CAPTURING
         session = db.get(AttendanceSession, session_id)
         if session and session.state == SessionState.ROSTER_FROZEN:
             session.state = SessionState.CAPTURING

@@ -2,6 +2,8 @@ import React from "react";
 import { GitMerge, Users, ShieldAlert, Database, Plus, CheckCircle2 } from "lucide-react";
 import { getAuthorizedGroups, AuthorizedClassGroupItem } from "@/lib/api";
 
+export const dynamic = "force-dynamic";
+
 export default async function JointClassGroupsPage() {
   const serverGroups = await getAuthorizedGroups();
   const isLive = serverGroups !== null;

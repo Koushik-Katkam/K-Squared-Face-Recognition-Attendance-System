@@ -6,6 +6,7 @@ and fail-closed mathematical inference.
 """
 
 import hashlib
+import logging
 import os
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -13,6 +14,8 @@ from PIL import Image
 import numpy as np
 import cv2
 from app.worker.contracts import EmbeddingResult, RetrievalCandidate, QualityResult
+
+logger = logging.getLogger(__name__)
 
 
 class RecognizerAdapter:
@@ -60,7 +63,8 @@ class RecognizerAdapter:
         try:
             from app.core.config import settings
             use_finetuned = (os.getenv("USE_FINETUNED_MODEL") == "1") or getattr(settings, "USE_FINETUNED_MODEL", False)
-        except Exception:
+        except (ImportError, AttributeError) as cfg_exc:
+            logger.debug("Config import fallback to USE_FINETUNED_MODEL env var: %s", cfg_exc)
             use_finetuned = os.getenv("USE_FINETUNED_MODEL", "0") == "1"
         preferred_filename = (
             self.FINETUNED_FILENAME
@@ -113,10 +117,17 @@ class RecognizerAdapter:
 
         try:
             import onnxruntime as ort
-            self._ort_session = ort.InferenceSession(str(resolved), providers=["CPUExecutionProvider"])
+            sess_opts = ort.SessionOptions()
+            sess_opts.log_severity_level = 3
+            self._ort_session = ort.InferenceSession(
+                str(resolved),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
             self._ort_input = self._ort_session.get_inputs()[0].name
             self._ort_output = self._ort_session.get_outputs()[0].name
-        except Exception:
+        except (ImportError, OSError, RuntimeError) as ort_exc:
+            logger.warning("ONNXRuntime session unavailable for %s (will fall back to cv2 if available): %s", resolved.name, ort_exc)
             self._ort_session = None
 
         try:
@@ -259,7 +270,7 @@ class RecognizerAdapter:
         margin_threshold: float = 0.10,
     ) -> RetrievalCandidate:
         """
-        Exact 1:N linear search across enrolled roster gallery.
+        Vectorized exact 1:N cosine retrieval across the enrolled roster gallery.
         Evaluates top-1 match score, top-2 score margin, and open-set ambiguity.
         """
         if not enrolled_profiles:
@@ -271,16 +282,41 @@ class RecognizerAdapter:
                 reason_code="GALLERY_EMPTY_NO_ENROLLED_PROFILES",
             )
 
-        scores: List[Tuple[str, float]] = []
-        for s_id, ref_vec in enrolled_profiles.items():
-            sim = self.cosine_similarity(query_vector, ref_vec)
-            scores.append((s_id, sim))
+        q = np.asarray(query_vector, dtype=np.float32)
+        q_norm = float(np.linalg.norm(q))
+        if q_norm == 0.0:
+            first_id = next(iter(enrolled_profiles.keys()))
+            return RetrievalCandidate(
+                student_id=first_id,
+                similarity_score=0.0,
+                margin_to_second=0.0,
+                is_matched=False,
+                reason_code="BELOW_MATCH_THRESHOLD",
+            )
+        q_unit = q / q_norm
 
-        # Sort descending by similarity
-        scores.sort(key=lambda x: x[1], reverse=True)
+        student_ids = list(enrolled_profiles.keys())
+        gallery_mat = np.asarray([enrolled_profiles[s_id] for s_id in student_ids], dtype=np.float32)
+        norms = np.linalg.norm(gallery_mat, axis=1, keepdims=True)
+        safe_norms = np.where(norms > 0.0, norms, 1.0)
+        sims = (gallery_mat / safe_norms) @ q_unit
+        sims = np.where(norms.ravel() > 0.0, sims, 0.0)
 
-        top1_id, top1_sim = scores[0]
-        top2_sim = scores[1][1] if len(scores) > 1 else 0.0
+        n = len(student_ids)
+        if n == 1:
+            top1_idx = 0
+            top1_sim = float(sims[0])
+            top2_sim = 0.0
+        else:
+            # Linear-time partial selection of top-2 matches, sorted descending
+            top2_indices = np.argpartition(sims, -2)[-2:]
+            sorted_top2 = top2_indices[np.argsort(-sims[top2_indices], kind="stable")]
+            top1_idx = int(sorted_top2[0])
+            top2_idx = int(sorted_top2[1])
+            top1_sim = float(sims[top1_idx])
+            top2_sim = float(sims[top2_idx])
+
+        top1_id = student_ids[top1_idx]
         margin = top1_sim - top2_sim
 
         if top1_sim < match_threshold:
@@ -292,7 +328,7 @@ class RecognizerAdapter:
                 reason_code="BELOW_MATCH_THRESHOLD",
             )
 
-        if len(scores) > 1 and margin < margin_threshold:
+        if n > 1 and margin < margin_threshold:
             return RetrievalCandidate(
                 student_id=top1_id,
                 similarity_score=round(top1_sim, 4),

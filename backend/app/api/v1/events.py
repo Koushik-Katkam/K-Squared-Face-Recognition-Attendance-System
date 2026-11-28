@@ -1,43 +1,71 @@
 """
 K² FRS — Real-Time Server-Sent Events (SSE) Route.
-Provides authenticated, department-isolated live event streams with reconnect replay.
+Provides authenticated, department-isolated live event streams without holding open DB sessions,
+and issues short-lived single-purpose SSE tickets to avoid long-lived tokens in URL logs.
 """
 
 import asyncio
-from typing import Optional, Set
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from contextlib import contextmanager
+from datetime import timedelta
+import logging
+from typing import Iterator, Optional, Set
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_db, security_scheme
+from app.api.dependencies import get_correlation_id, get_current_user, get_db, security_scheme
 from app.core.errors import AuthenticationError
-from app.core.security import verify_token
+from app.core.security import create_access_token, verify_token
 from app.domain.models.academic import User
+from app.schemas.common import ResponseEnvelope
 from app.services.event_broadcaster import broadcaster, validate_channel_subscription
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/events", tags=["events"])
 
 
-def get_sse_current_user(
-    auth: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
-    token: Optional[str] = Query(None, alias="token"),
-    db: Session = Depends(get_db),
+@contextmanager
+def _short_lived_db(request: Request) -> Iterator[Session]:
+    """Resolves a DB session via get_db (honoring test dependency_overrides) and closes it promptly."""
+    db_provider = request.app.dependency_overrides.get(get_db, get_db)
+    gen = db_provider()
+    db_session: Session
+    try:
+        db_session = next(gen)
+    except TypeError:
+        db_session = gen
+    try:
+        yield db_session
+    finally:
+        try:
+            next(gen, None)
+        except Exception:
+            try:
+                db_session.close()
+            except Exception as close_exc:
+                logger.debug("Short-lived SSE DB cleanup note: %s", close_exc)
+
+
+def _resolve_sse_user(
+    raw_token: str,
+    db: Session,
+    require_sse_ticket: bool = False,
 ) -> User:
-    """
-    Authenticates SSE stream subscribers.
-    Permits URL token query parameters specifically for browser EventSource API,
-    which does not support custom HTTP Authorization headers in standard HTML5.
-    """
-    raw_token = auth.credentials if (auth and auth.credentials) else token
-    if not raw_token or raw_token in ("null", "undefined"):
+    payload = verify_token(raw_token)
+    if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
         raise AuthenticationError(
-            "Authorization header or token query parameter required for SSE connection",
-            reason_code="TOKEN_MISSING",
+            "Direct Firebase ID tokens are not permitted for SSE streams. Exchange via /api/v1/auth/firebase.",
+            reason_code="SESSION_TOKEN_REQUIRED",
         )
 
-    payload = verify_token(raw_token)
+    if require_sse_ticket and payload.get("purpose") != "sse_ticket":
+        raise AuthenticationError(
+            "A scoped single-purpose SSE ticket is required for query-string authentication.",
+            reason_code="SSE_TICKET_REQUIRED",
+        )
+
     user_id = payload.get("user_id") or payload.get("sub")
     email = payload.get("email")
 
@@ -51,44 +79,94 @@ def get_sse_current_user(
         raise AuthenticationError("User is inactive or not found", reason_code="USER_NOT_ACTIVE")
 
     token_ver = payload.get("token_version")
-    if token_ver is not None and token_ver != user.token_version:
+    if token_ver is None or token_ver != user.token_version:
         raise AuthenticationError("Session has been revoked or expired. Please log in again.", reason_code="TOKEN_REVOKED")
 
     return user
 
 
+@router.post("/ticket", response_model=ResponseEnvelope[dict], summary="Issue short-lived SSE connection ticket")
+def issue_sse_ticket(
+    current_user: User = Depends(get_current_user),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Issues a short-lived (45s) single-purpose JWT ticket for browser EventSource handshakes."""
+    role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
+    ticket = create_access_token(
+        subject=current_user.id,
+        role=role_val,
+        additional_claims={
+            "user_id": current_user.id,
+            "email": current_user.email,
+            "department_id": current_user.department_id,
+            "token_version": current_user.token_version,
+            "purpose": "sse_ticket",
+        },
+        expires_delta=timedelta(seconds=45),
+    )
+    return ResponseEnvelope(
+        data={"ticket": ticket, "expires_in_seconds": 45},
+        correlation_id=correlation_id,
+    )
+
+
 @router.get("/stream", summary="Subscribe to real-time institutional event stream (SSE)")
 async def stream_events(
+    request: Request,
     channels: str = Query(..., description="Comma-separated list of channels to subscribe to"),
     last_event_id: Optional[str] = Header(None, alias="Last-Event-ID"),
     query_last_event_id: Optional[str] = Query(None, alias="last_event_id"),
     limit: Optional[int] = Query(None, ge=0, description="Optional maximum number of events to receive"),
-    current_user: User = Depends(get_sse_current_user),
-    db: Session = Depends(get_db),
+    ticket: Optional[str] = Query(None, alias="ticket", description="Short-lived scoped SSE ticket"),
+    token: Optional[str] = Query(None, alias="token", description="Deprecated query JWT fallback"),
+    auth: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
 ):
     """
     Establish an authenticated Server-Sent Events (SSE) connection.
-    Validates subscription authorization against user role and department isolation rules.
+    Releases all SQLAlchemy DB connections BEFORE entering the long-lived StreamingResponse loop.
     """
+    raw_credential = None
+    require_sse_ticket = False
+    if auth and auth.credentials:
+        raw_credential = auth.credentials
+    elif ticket:
+        raw_credential = ticket
+        require_sse_ticket = True
+    elif token:
+        raw_credential = token
+        require_sse_ticket = True
+
+    if not raw_credential or raw_credential in ("null", "undefined"):
+        raise AuthenticationError(
+            "Authorization header or scoped SSE ticket required for SSE connection",
+            reason_code="TOKEN_MISSING",
+        )
+
     effective_last_event_id = last_event_id or query_last_event_id
     requested_channels: Set[str] = {c.strip() for c in channels.split(",") if c.strip()}
-
     if not requested_channels:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="At least one channel must be specified."
+            detail="At least one channel must be specified.",
         )
 
-    # Validate permissions for each channel
-    for channel in requested_channels:
-        if not validate_channel_subscription(current_user, channel, db):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied to subscribe to channel: {channel}"
-            )
+    # Authenticate, validate channel isolation, and fetch replay events in a short-lived DB scope
+    with _short_lived_db(request) as db:
+        current_user = _resolve_sse_user(raw_credential, db, require_sse_ticket=require_sse_ticket)
+        for channel in requested_channels:
+            if not validate_channel_subscription(current_user, channel, db):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Access denied to subscribe to channel: {channel}",
+                )
+        preloaded_replay = broadcaster.fetch_replay_events(
+            db=db,
+            allowed_channels=requested_channels,
+            last_event_id=effective_last_event_id,
+        )
 
+    # Zero active DB connections remain open beyond this point!
     async def event_generator():
-        # Emit initial connected greeting
         yield ": connected\n\n"
         if limit is not None and limit <= 0:
             return
@@ -97,17 +175,21 @@ async def stream_events(
         subscription = broadcaster.subscribe(
             allowed_channels=requested_channels,
             last_event_id=effective_last_event_id,
-            db=db,
+            db=None,
+            preloaded_events=preloaded_replay,
         )
 
         try:
             async for event in subscription:
+                if await request.is_disconnected():
+                    break
                 yield event.to_sse()
                 count += 1
                 if limit is not None and count >= limit:
                     break
         except asyncio.CancelledError:
-            pass
+            logger.debug("SSE client stream cancelled for channels=%s", requested_channels)
+            return
 
     return StreamingResponse(
         event_generator(),
@@ -116,5 +198,5 @@ async def stream_events(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
-        }
+        },
     )

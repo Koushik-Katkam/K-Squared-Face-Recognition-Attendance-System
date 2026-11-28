@@ -384,13 +384,6 @@ export default function StudentEnrollmentPage() {
               <div className="flex items-center space-x-2">
                 <Link
                   href="/login"
-                  className="inline-flex items-center space-x-1.5 px-3 py-1.5 text-xs font-bold rounded-xl text-emerald-800 bg-emerald-100 border border-emerald-300 hover:bg-emerald-200 transition-all shadow-2xs"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>Developer (koushikkatkam@gmail.com)</span>
-                </Link>
-                <Link
-                  href="/login"
                   className="inline-flex items-center space-x-2 px-3.5 py-1.5 text-xs font-bold rounded-xl text-white bg-institutional-navy hover:bg-institutional-blue transition-all shadow-sm"
                 >
                   <Lock className="w-3.5 h-3.5" />

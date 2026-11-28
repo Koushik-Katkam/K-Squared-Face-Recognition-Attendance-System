@@ -26,6 +26,9 @@ desktop.ini
 *.key
 *.cert
 *.p12
+*.jks
+*.keystore
+**/android/key.properties
 *firebase*.json
 *serviceAccount*.json
 serviceAccountKey.json

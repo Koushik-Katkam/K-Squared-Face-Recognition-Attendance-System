@@ -49,9 +49,31 @@ def test_get_available_models(client: TestClient):
     assert opt3["namespace"] == "sface_128d_v1"
 
 
-def test_select_active_model(client: TestClient):
-    """Verifies that POST /demo/models/select switches active model."""
-    res = client.post("/api/v1/demo/models/select", json={"model_id": "option_3"})
+def test_select_active_model(client: TestClient, db_session):
+    """Verifies that POST /demo/models/select switches active model when authenticated as ADMIN."""
+    from app.core.security import create_access_token, hash_password
+    from app.domain.enums import UserRole
+    from app.domain.models.academic import User
+
+    admin = User(
+        id="demo-admin-1",
+        email="demo.admin@kucet.ac.in",
+        hashed_password=hash_password("StrongPass123!"),
+        role=UserRole.ADMIN,
+        department_id="dept-cse",
+        token_version=1,
+        is_active=True,
+    )
+    db_session.add(admin)
+    db_session.commit()
+    token = create_access_token(
+        subject=admin.id,
+        role=UserRole.ADMIN.value,
+        additional_claims={"user_id": admin.id, "email": admin.email, "token_version": 1},
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    res = client.post("/api/v1/demo/models/select", json={"model_id": "option_3"}, headers=headers)
     assert res.status_code == 200
     data = res.json()["data"]
     assert data["active_model_id"] == "option_3"
@@ -60,7 +82,7 @@ def test_select_active_model(client: TestClient):
     assert res_check.json()["data"]["active_model_id"] == "option_3"
 
     # Switch back to option_1
-    res_back = client.post("/api/v1/demo/models/select", json={"model_id": "option_1"})
+    res_back = client.post("/api/v1/demo/models/select", json={"model_id": "option_1"}, headers=headers)
     assert res_back.status_code == 200
     assert res_back.json()["data"]["active_model_id"] == "option_1"
 

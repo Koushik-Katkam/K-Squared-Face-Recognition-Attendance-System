@@ -1,19 +1,68 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_sqlcipher/sqflite.dart';
 
-/// Local SQLite Database & Vector Matcher Service for K² FRS Mobile.
-/// Enables 100% offline biometric attendance verification running on mobile ARM processors.
+/// Thrown when an encrypted local biometric database exists without its Android Keystore key.
+class BiometricKeyLostException implements Exception {
+  final String message;
+  const BiometricKeyLostException([
+    this.message =
+        'Device encryption key for offline biometric database is unavailable. Re-authenticate and wipe stale encrypted cache to re-sync.',
+  ]);
+  @override
+  String toString() => 'BiometricKeyLostException: $message';
+}
+
+/// Abstract key provider so biometric database key management can be verified cleanly in tests.
+abstract class BiometricDbKeyProvider {
+  Future<String?> readKey();
+  Future<void> writeKey(String key);
+  Future<void> deleteKey();
+}
+
+/// Default device key provider backed by Android Keystore / iOS Keychain via FlutterSecureStorage.
+class SecureStorageDbKeyProvider implements BiometricDbKeyProvider {
+  static const String _storageKeyName = 'kucet_frs_sqlcipher_db_key_v1';
+  final FlutterSecureStorage _storage;
+
+  const SecureStorageDbKeyProvider([FlutterSecureStorage? storage])
+      : _storage = storage ?? const FlutterSecureStorage();
+
+  @override
+  Future<String?> readKey() => _storage.read(key: _storageKeyName);
+
+  @override
+  Future<void> writeKey(String key) => _storage.write(key: _storageKeyName, value: key);
+
+  @override
+  Future<void> deleteKey() => _storage.delete(key: _storageKeyName);
+}
+
+/// Local SQLCipher-encrypted Database & Vector Matcher Service for K² FRS Mobile.
+/// Protects cached student portraits and facial embeddings with an Android Keystore-backed key.
 class LocalDatabaseService {
   static final LocalDatabaseService _instance = LocalDatabaseService._internal();
   factory LocalDatabaseService() => _instance;
   LocalDatabaseService._internal();
 
+  static const int _schemaVersion = 4;
+  static const String _dbFileName = 'kucet_frs_offline.db';
+  static final List<int> _sqlitePlaintextMagic = utf8.encode('SQLite format 3\x00');
+
+  BiometricDbKeyProvider _keyProvider = const SecureStorageDbKeyProvider();
   Database? _db;
   bool _isInitialized = false;
+  String? _activeAccountId;
+
+  @visibleForTesting
+  void configureKeyProviderForTest(BiometricDbKeyProvider provider) {
+    _keyProvider = provider;
+  }
 
   Database get db {
     if (_db == null) {
@@ -23,17 +72,180 @@ class LocalDatabaseService {
   }
 
   bool get isInitialized => _isInitialized;
+  String? get activeAccountId => _activeAccountId;
 
-  /// Initializes the local SQLite database and pre-seeds bundled packs if needed.
-  Future<void> init() async {
+  /// Checks whether the given database file starts with the unencrypted SQLite 3 header.
+  static bool isPlaintextSqliteFile(File file) {
+    if (!file.existsSync()) return false;
+    final len = file.lengthSync();
+    if (len < _sqlitePlaintextMagic.length) return false;
+    final raf = file.openSync(mode: FileMode.read);
+    try {
+      final header = raf.readSync(_sqlitePlaintextMagic.length);
+      if (header.length < _sqlitePlaintextMagic.length) return false;
+      for (int i = 0; i < _sqlitePlaintextMagic.length; i++) {
+        if (header[i] != _sqlitePlaintextMagic[i]) return false;
+      }
+      return true;
+    } finally {
+      raf.closeSync();
+    }
+  }
+
+  /// Generates a cryptographically secure 256-bit base64url key using Random.secure().
+  static String generateSecurePassphrase() {
+    final rng = Random.secure();
+    final bytes = Uint8List(32);
+    for (int i = 0; i < bytes.length; i++) {
+      bytes[i] = rng.nextInt(256);
+    }
+    return base64UrlEncode(bytes);
+  }
+
+  Future<String> _resolveOrProvisionDbKey(File dbFile) async {
+    final existingKey = await _keyProvider.readKey();
+    final fileExists = dbFile.existsSync();
+    final isPlaintext = fileExists && isPlaintextSqliteFile(dbFile);
+
+    if (fileExists && !isPlaintext && (existingKey == null || existingKey.isEmpty)) {
+      // Encrypted SQLCipher file exists on disk, but Android Keystore key was lost/cleared.
+      // Fail closed cleanly rather than falling back to plaintext or silently deleting data.
+      throw const BiometricKeyLostException();
+    }
+
+    if (existingKey != null && existingKey.isNotEmpty) {
+      return existingKey;
+    }
+
+    final freshKey = generateSecurePassphrase();
+    await _keyProvider.writeKey(freshKey);
+    return freshKey;
+  }
+
+  /// Migrates an unencrypted legacy v1-v3 SQLite file into an encrypted SQLCipher v4 copy,
+  /// verifies row counts before swapping, and removes the plaintext copy only after confirmation.
+  Future<void> _migratePlaintextDatabaseIfNeeded(String path, String dbKey) async {
+    final sourceFile = File(path);
+    if (!isPlaintextSqliteFile(sourceFile)) {
+      return;
+    }
+
+    debugPrint('[LocalDatabaseService] Legacy plaintext SQLite detected. Starting verified SQLCipher migration.');
+    final stagingEncryptedPath = '$path.enc.tmp';
+    final backupPlaintextPath = '$path.plaintext.bak';
+
+    final stagingFile = File(stagingEncryptedPath);
+    if (stagingFile.existsSync()) {
+      await stagingFile.delete();
+    }
+
+    final legacyDb = await openDatabase(path, readOnly: true);
+    List<Map<String, Object?>> packs = const [];
+    List<Map<String, Object?>> students = const [];
+    List<Map<String, Object?>> embeddings = const [];
+
+    try {
+      packs = await legacyDb.query('class_packs');
+      students = await legacyDb.query('enrolled_students');
+      embeddings = await legacyDb.query('student_embeddings');
+    } finally {
+      await legacyDb.close();
+    }
+
+    final encryptedDb = await openDatabase(
+      stagingEncryptedPath,
+      password: dbKey,
+      version: _schemaVersion,
+      onCreate: (db, version) async => _createTables(db),
+    );
+    try {
+      await encryptedDb.transaction((txn) async {
+        for (final row in packs) {
+          final mutable = Map<String, Object?>.from(row);
+          mutable.putIfAbsent('owner_account_id', () => null);
+          await txn.insert('class_packs', mutable, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        for (final row in students) {
+          final mutable = Map<String, Object?>.from(row);
+          mutable.putIfAbsent('owner_account_id', () => null);
+          await txn.insert('enrolled_students', mutable, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        for (final row in embeddings) {
+          await txn.insert('student_embeddings', row, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+      });
+
+      final migratedPacks = Sqflite.firstIntValue(await encryptedDb.rawQuery('SELECT COUNT(*) FROM class_packs')) ?? 0;
+      final migratedStudents = Sqflite.firstIntValue(await encryptedDb.rawQuery('SELECT COUNT(*) FROM enrolled_students')) ?? 0;
+      final migratedEmbeddings = Sqflite.firstIntValue(await encryptedDb.rawQuery('SELECT COUNT(*) FROM student_embeddings')) ?? 0;
+
+      if (migratedPacks != packs.length ||
+          migratedStudents != students.length ||
+          migratedEmbeddings != embeddings.length) {
+        throw StateError('SQLCipher migration count mismatch; preserving original file without removal.');
+      }
+    } catch (e) {
+      await encryptedDb.close();
+      if (stagingFile.existsSync()) {
+        await stagingFile.delete();
+      }
+      rethrow;
+    }
+    await encryptedDb.close();
+
+    // Atomic backup -> replace -> verify -> purge legacy plaintext
+    final backupFile = File(backupPlaintextPath);
+    if (backupFile.existsSync()) {
+      await backupFile.delete();
+    }
+    await sourceFile.rename(backupPlaintextPath);
+    await stagingFile.rename(path);
+
+    if (isPlaintextSqliteFile(File(path))) {
+      throw StateError('Migrated database still exhibits plaintext header; aborting cleanup.');
+    }
+
+    if (backupFile.existsSync()) {
+      await backupFile.delete();
+    }
+    debugPrint('[LocalDatabaseService] SQLCipher migration verified (${students.length} students migrated).');
+  }
+
+  /// Explicit user-triggered recovery if Android Keystore key was invalidated.
+  Future<void> wipeUnrecoverableDatabase() async {
+    if (_db != null) {
+      await _db!.close();
+      _db = null;
+    }
+    _isInitialized = false;
+    final dbPath = await getDatabasesPath();
+    final dbFile = File(p.join(dbPath, _dbFileName));
+    if (dbFile.existsSync()) {
+      await dbFile.delete();
+    }
+    await _keyProvider.deleteKey();
+  }
+
+  /// Initializes the encrypted SQLCipher database and seeds bundled packs if needed.
+  Future<void> init({String? accountId}) async {
+    if (accountId != null && _activeAccountId != null && _activeAccountId != accountId && _isInitialized) {
+      await clearAllBiometricCache();
+    }
+    _activeAccountId = accountId ?? _activeAccountId;
+
     if (_isInitialized) return;
 
     final dbPath = await getDatabasesPath();
-    final path = p.join(dbPath, 'kucet_frs_offline.db');
+    final path = p.join(dbPath, _dbFileName);
+    final dbFile = File(path);
+    final dbKey = await _resolveOrProvisionDbKey(dbFile);
+
+    await _migratePlaintextDatabaseIfNeeded(path, dbKey);
 
     _db = await openDatabase(
       path,
-      version: 3,
+      password: dbKey,
+      version: _schemaVersion,
       onCreate: (db, version) async {
         await _createTables(db);
       },
@@ -43,14 +255,16 @@ class LocalDatabaseService {
           await db.execute('DROP TABLE IF EXISTS enrolled_students');
           await db.execute('DROP TABLE IF EXISTS class_packs');
           await _createTables(db);
+        } else if (oldVersion < 4) {
+          await db.execute('ALTER TABLE class_packs ADD COLUMN owner_account_id TEXT');
+          await db.execute('ALTER TABLE enrolled_students ADD COLUMN owner_account_id TEXT');
         }
       },
     );
 
     _isInitialized = true;
-    debugPrint('[LocalDatabaseService] SQLite database opened at: $path');
+    debugPrint('[LocalDatabaseService] SQLCipher encrypted database initialized.');
 
-    // Auto-seed authentic bundled institutional packs matching Supabase
     await _autoSeedBundledPack();
   }
 
@@ -68,7 +282,8 @@ class LocalDatabaseService {
         embeddings_count INTEGER NOT NULL,
         size_bytes INTEGER NOT NULL,
         is_downloaded INTEGER NOT NULL DEFAULT 0,
-        downloaded_at TEXT
+        downloaded_at TEXT,
+        owner_account_id TEXT
       )
     ''');
 
@@ -82,7 +297,8 @@ class LocalDatabaseService {
         academic_year TEXT NOT NULL,
         section TEXT NOT NULL,
         portrait_base64 TEXT,
-        is_active INTEGER NOT NULL DEFAULT 1
+        is_active INTEGER NOT NULL DEFAULT 1,
+        owner_account_id TEXT
       )
     ''');
 
@@ -101,6 +317,31 @@ class LocalDatabaseService {
     await db.execute('CREATE INDEX IF NOT EXISTS idx_emb_student ON student_embeddings (student_id)');
   }
 
+  /// Clears cached student portraits and templates on logout / consent purge / account switch.
+  Future<void> clearAllBiometricCache() async {
+    if (_db == null) return;
+    await _db!.transaction((txn) async {
+      await txn.delete('student_embeddings');
+      await txn.delete('enrolled_students');
+      await txn.delete('class_packs');
+    });
+    _activeAccountId = null;
+  }
+
+  /// Purges cached biometric vectors & portrait for a single student upon DPDP consent withdrawal.
+  Future<void> purgeStudentBiometrics(String studentId) async {
+    if (_db == null) return;
+    await _db!.transaction((txn) async {
+      await txn.delete('student_embeddings', where: 'student_id = ?', whereArgs: [studentId]);
+      await txn.update(
+        'enrolled_students',
+        {'portrait_base64': '', 'is_active': 0},
+        where: 'student_id = ?',
+        whereArgs: [studentId],
+      );
+    });
+  }
+
   Future<void> _autoSeedBundledPack() async {
     const bundledPacks = [
       ('pack_civil_first_year', 'assets/packs/pack_civil_first_year.json'),
@@ -116,25 +357,23 @@ class LocalDatabaseService {
           await _db!.rawQuery('SELECT COUNT(*) FROM class_packs WHERE id = ? AND is_downloaded = 1', [packId]),
         );
         if (count == null || count == 0) {
-          debugPrint('[LocalDatabaseService] Seeding authentic pack $packId...');
           final jsonStr = await rootBundle.loadString(assetPath);
           final data = json.decode(jsonStr) as Map<String, dynamic>;
           await installPackFromJson(data);
         }
       }
     } catch (e) {
-      debugPrint('[LocalDatabaseService] Auto-seed note: $e');
+      debugPrint('[LocalDatabaseService] Bundled pack sync error: ${e.runtimeType}');
     }
   }
 
-  /// Installs or updates a class database pack into local SQLite storage.
+  /// Installs or updates a class database pack into encrypted SQLCipher storage.
   Future<void> installPackFromJson(Map<String, dynamic> packData) async {
     final database = db;
     final packId = packData['pack_id'] as String? ?? 'pack_cse_first_year';
     final students = packData['students'] as List<dynamic>? ?? [];
 
     await database.transaction((txn) async {
-      // 1. Upsert pack metadata
       await txn.insert(
         'class_packs',
         {
@@ -150,11 +389,11 @@ class LocalDatabaseService {
           'size_bytes': packData['size_bytes'] ?? 485990,
           'is_downloaded': 1,
           'downloaded_at': DateTime.now().toIso8601String(),
+          'owner_account_id': _activeAccountId,
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
 
-      // 2. Insert students & embeddings
       for (final s in students) {
         final studentMap = s as Map<String, dynamic>;
         final sid = studentMap['student_id'] as String;
@@ -163,6 +402,7 @@ class LocalDatabaseService {
         final dept = studentMap['department'] as String? ?? 'CSE';
         final yr = studentMap['academic_year'] as String? ?? 'First Year';
         final sec = studentMap['section'] as String? ?? 'Section A';
+        // Avoid storing unnecessary raw portrait base64 blobs on disk if absent
         final portrait = studentMap['portrait_base64'] as String? ?? '';
 
         await txn.insert(
@@ -177,6 +417,7 @@ class LocalDatabaseService {
             'section': sec,
             'portrait_base64': portrait,
             'is_active': 1,
+            'owner_account_id': _activeAccountId,
           },
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
@@ -213,7 +454,7 @@ class LocalDatabaseService {
       }
     });
 
-    debugPrint('[LocalDatabaseService] Installed pack $packId with ${students.length} students.');
+    debugPrint('[LocalDatabaseService] Installed encrypted pack $packId (${students.length} records).');
   }
 
   /// Removes a downloaded class pack from the local database.
@@ -234,7 +475,7 @@ class LocalDatabaseService {
     });
   }
 
-  /// Retrieves enrolled students from local storage filtered strictly by academic year / cohort.
+  /// Retrieves enrolled students from local encrypted storage.
   Future<List<Map<String, dynamic>>> getLocalEnrolledStudents({
     String? departmentCode,
     String? academicYear,
@@ -249,6 +490,11 @@ class LocalDatabaseService {
     ''';
     List<dynamic> args = [];
 
+    if (_activeAccountId != null && _activeAccountId!.isNotEmpty) {
+      query += ' AND (s.owner_account_id IS NULL OR s.owner_account_id = ?)';
+      args.add(_activeAccountId);
+    }
+
     if (packId != null && packId.isNotEmpty) {
       query += ' AND s.pack_id = ?';
       args.add(packId);
@@ -257,9 +503,6 @@ class LocalDatabaseService {
         query += ' AND s.academic_year = ?';
         args.add(academicYear);
       }
-      // If academicYear == 'ALL', do not filter by academic_year
-    } else {
-      // Return all active cohorts when no filter specified
     }
 
     if (departmentCode != null && departmentCode.isNotEmpty && departmentCode != 'ALL') {
@@ -281,7 +524,7 @@ class LocalDatabaseService {
     }).toList();
   }
 
-  /// Performs vector search across all local templates in mobile RAM using Cosine Similarity.
+  /// Performs vector search across local templates in memory using Cosine Similarity.
   Future<Map<String, dynamic>?> matchVector({
     required List<double> queryVector,
     required String namespace,

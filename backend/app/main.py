@@ -5,29 +5,60 @@ K² FRS — FastAPI Control Plane Application Factory & Lifecycle.
 from dotenv import load_dotenv
 load_dotenv()
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import logging
 import uuid
 from fastapi import FastAPI, Request, status, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from app.api.v1.api_router import api_router
 from app.core.config import settings
-from app.core.database import engine, Base
+from app.core.database import engine, Base, SessionLocal
 from app.core.errors import AppBaseException
 from app.core.logging import setup_logging
 from app.core.rate_limiter import rate_limiting_middleware
 from app.schemas.common import ErrorEnvelope, ErrorDetail
+from app.services.event_broadcaster import broadcaster
 
 logger = logging.getLogger("app.lifecycle")
+
+
+def run_outbox_relay_iteration(batch_size: int = 50) -> int:
+    """Dispatches pending outbox events once using a short-lived DB session."""
+    db = SessionLocal()
+    try:
+        dispatched = broadcaster.dispatch_pending_outbox_events(db, batch_size=batch_size)
+        if dispatched > 0:
+            db.commit()
+        return dispatched
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.warning("Outbox relay iteration DB error: %s", exc)
+        return 0
+    finally:
+        db.close()
+
+
+async def _outbox_relay_loop(interval_seconds: float = 1.0) -> None:
+    """Periodic cross-process relay pushing worker outbox_events to live SSE queues."""
+    while True:
+        try:
+            await asyncio.to_thread(run_outbox_relay_iteration, 50)
+        except Exception as exc:
+            logger.warning("Outbox relay unexpected error: %s", exc)
+        await asyncio.sleep(interval_seconds)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan management."""
     setup_logging()
+    relay_task = None
     if settings.ENVIRONMENT in ["production", "staging"]:
         # In production and staging, schema evolution is governed by Alembic migrations.
         # Fail-fast immediately if database is unreachable; never mask persistence failures.
@@ -42,22 +73,39 @@ async def lifespan(app: FastAPI):
             Base.metadata.create_all(bind=engine)
         except Exception as exc:
             logger.warning(f"Development schema sync notice: {exc}")
-    yield
+
     if settings.ENVIRONMENT != "test":
-        try:
-            engine.dispose()
-        except Exception:
-            pass
+        relay_task = asyncio.create_task(_outbox_relay_loop(interval_seconds=1.0))
+
+    try:
+        yield
+    finally:
+        if relay_task is not None:
+            relay_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await relay_task
+        if settings.ENVIRONMENT != "test":
+            try:
+                engine.dispose()
+            except Exception as exc:
+                logger.debug("Database engine disposal note: %s", exc)
+        from app.core.telemetry import shutdown_langfuse
+
+        shutdown_langfuse()
 
 
 def create_application() -> FastAPI:
+    from app.core.sentry_setup import init_sentry
+
+    init_sentry()
+    is_prod = settings.ENVIRONMENT == "production"
     app = FastAPI(
         title=settings.APP_NAME,
         version="1.0.0",
         description="Authoritative API Control Plane for KUCET Classroom Attendance Proposal System.",
-        docs_url="/docs",
-        redoc_url="/redoc",
-        openapi_url="/openapi.json",
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
         lifespan=lifespan,
     )
 
@@ -75,6 +123,9 @@ def create_application() -> FastAPI:
         CORSMiddleware,
         **cors_kwargs,
     )
+
+    if settings.ENVIRONMENT in ["production", "staging"]:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.ALLOWED_HOSTS)
 
     # 2. Security Headers Middleware (Checklist Section 11)
     @app.middleware("http")

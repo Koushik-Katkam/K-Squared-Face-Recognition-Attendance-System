@@ -382,7 +382,7 @@ jobs:
       - name: Audit Admin Console Dependencies
         run: |
           cd apps/admin_console
-          npm audit --audit-level=high || echo "::warning::Advisories reported in admin console dependencies."
+          npm audit --audit-level=high
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -394,4 +394,4 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install pip-audit
-          pip-audit --desc || echo "::warning::Advisories reported by pip-audit."
+          pip-audit -r backend/requirements.lock --desc

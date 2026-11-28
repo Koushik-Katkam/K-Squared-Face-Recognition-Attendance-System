@@ -9,9 +9,9 @@ class MockAuthenticatedAuthNotifier extends AuthNotifier {
   AuthState build() {
     return const AuthState(
       isAuthenticated: true,
-      email: 'soujanyavedh@gmail.com',
+      email: 'faculty.cse@kucet.ac.in',
       role: 'FACULTY',
-      userId: 'FAC-IT-001',
+      userId: 'FAC-CSE-001',
     );
   }
 }

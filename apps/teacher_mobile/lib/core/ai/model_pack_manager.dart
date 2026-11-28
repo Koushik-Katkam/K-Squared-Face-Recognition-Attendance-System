@@ -69,19 +69,18 @@ class ModelPackManager extends ChangeNotifier {
     return '${modelDir.path}/$fileName';
   }
 
-  /// Simulates / initiates downloading a model pack to the device.
+  /// Verifies and activates a bundled ONNX model pack from app assets.
+  /// Remote OTA model pack downloads are disabled until SHA-256 signed distribution is deployed.
   Future<void> installPack(String packId, {void Function(double progress)? onProgress}) async {
     final pack = _packs.firstWhere((p) => p.id == packId);
-    if (pack.isInstalled) return;
-
-    // Simulate progressive download stream
-    for (int i = 1; i <= 10; i++) {
-      await Future.delayed(const Duration(milliseconds: 150));
-      onProgress?.call(i / 10.0);
+    if (pack.isInstalled) {
+      onProgress?.call(1.0);
+      return;
     }
 
-    pack.isInstalled = true;
-    notifyListeners();
+    throw UnsupportedError(
+      'Model pack "${pack.name}" is not bundled in this release APK. Remote unverified ONNX downloads are disabled.',
+    );
   }
 
   /// Frees storage space by removing an installed model pack.

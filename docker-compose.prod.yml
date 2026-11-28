@@ -45,11 +45,13 @@ services:
     image: ghcr.io/${IMAGE_OWNER:-katkamkoushik}/k-squared-backend-api:${IMAGE_TAG:-latest}
     container_name: frs-k2-migration-prod
     restart: "no"
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
       SECRET_KEY: ${SECRET_KEY:?CRITICAL_SECURITY_ERROR_SECRET_KEY_MUST_BE_SET}
       ENVIRONMENT: production
     command: ["alembic", "upgrade", "head"]
@@ -74,7 +76,7 @@ services:
       alembic-migration:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
       SECRET_KEY: ${SECRET_KEY:?CRITICAL_SECURITY_ERROR_SECRET_KEY_MUST_BE_SET}
       ENVIRONMENT: production
       PORT: 8000
@@ -85,13 +87,13 @@ services:
       LOG_FORMAT: json
       REDACT_SENSITIVE_LOGS: "true"
       MAX_UPLOAD_SIZE_MB: 15
+      ALLOWED_HOSTS: '["${APP_DOMAIN:-kucet.ac.in}","kucet.ac.in","backend-api"]'
     volumes:
       - frame_storage_prod:/data/frames
-      - ./backend/models:/app/models:ro
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/liveness"]
+      test: ["CMD", "curl", "-f", "-H", "Host: ${APP_DOMAIN:-kucet.ac.in}", "http://localhost:8000/api/v1/health/liveness"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -124,7 +126,7 @@ services:
       backend-api:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
       SECRET_KEY: ${SECRET_KEY:?CRITICAL_SECURITY_ERROR_SECRET_KEY_MUST_BE_SET}
       ENVIRONMENT: production
       STORAGE_DIR: /data/frames
@@ -136,7 +138,6 @@ services:
       JOB_LEASE_TIMEOUT_SECONDS: 60
     volumes:
       - frame_storage_prod:/data/frames
-      - ./backend/models:/app/models:ro
     deploy:
       resources:
         limits:
@@ -154,6 +155,8 @@ services:
     build:
       context: ./apps/admin_console
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
     image: ghcr.io/${IMAGE_OWNER:-katkamkoushik}/k-squared-admin-console:${IMAGE_TAG:-latest}
     container_name: frs-k2-admin-console-prod
     restart: always
@@ -163,7 +166,8 @@ services:
       backend-api:
         condition: service_healthy
     environment:
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000/api/v1}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
+      BACKEND_INTERNAL_URL: http://backend-api:8000
       NODE_ENV: production
       PORT: 3000
     ports:

@@ -23,6 +23,7 @@ from app.schemas.enrollment import (
     MobileDirectEnrollmentResponse,
 )
 from app.services.enrollment_service import EnrollmentService
+from app.services.ingress_service import read_upload_bounded
 
 router = APIRouter(prefix="/enrollment", tags=["Student Biometric Enrollment & Lifecycle"])
 
@@ -49,7 +50,7 @@ def _check_submission_department_access(db: Session, sub: EnrollmentSubmission, 
 
 
 @router.post("/submit", response_model=ResponseEnvelope[EnrollmentSubmissionResponse], status_code=status.HTTP_201_CREATED)
-async def submit_student_enrollment(
+def submit_student_enrollment(
     roll_number: str = Form(...),
     full_name: str = Form(...),
     institutional_email: str = Form(...),
@@ -63,9 +64,9 @@ async def submit_student_enrollment(
 ):
     """
     Public student endpoint: submits details and portrait for biometric attendance enrollment.
-    Enforces format decoding, EXIF stripping, and YuNet face verification before staging in review queue.
+    Enforces bounded streaming upload size, format decoding, EXIF stripping, and YuNet face verification.
     """
-    file_bytes = await photo.read()
+    file_bytes = read_upload_bounded(photo.file)
     if not file_bytes:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -102,7 +103,7 @@ async def submit_student_enrollment(
     response_model=ResponseEnvelope[MobileDirectEnrollmentResponse],
     status_code=status.HTTP_201_CREATED,
 )
-async def mobile_direct_enroll_student(
+def mobile_direct_enroll_student(
     roll_number: str = Form(...),
     full_name: str = Form(...),
     department: str = Form(...),
@@ -111,25 +112,38 @@ async def mobile_direct_enroll_student(
     cohort_id: Optional[str] = Form(None),
     photo: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: Optional[User] = Depends(get_optional_current_user),
+    current_user: User = Depends(require_roles([UserRole.FACULTY, UserRole.SUB_ADMIN, UserRole.ADMIN, UserRole.SUPER_ADMIN])),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """
-    Direct student enrollment endpoint for mobile app (RMX5003).
-    Instantly enrolls the student without secondary staging review.
-    Uploads portrait to Cloudinary and generates multi-model embeddings separately for:
-    - Option 1 (512-D ArcFace)
-    - Option 3 (128-D OpenCV Zoo SFace)
-    - Fine-Tuned (128-D KUCET Fine-Tuned SFace)
+    Direct student enrollment endpoint for authenticated mobile clients.
+    Enforces department isolation for department-scoped roles.
     """
-    file_bytes = await photo.read()
+    from sqlalchemy import select as sa_select
+
+    if current_user.role in (UserRole.ADMIN, UserRole.SUB_ADMIN, UserRole.FACULTY):
+        if not current_user.department_id:
+            raise PermissionDeniedError(
+                message="Access denied: Authenticated staff user has no assigned department.",
+                reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+            )
+        target_dept = db.execute(
+            sa_select(Department).where(Department.code == department.strip().upper())
+        ).scalar_one_or_none()
+        if not target_dept or target_dept.id != current_user.department_id:
+            raise PermissionDeniedError(
+                message="Access denied: Cannot enroll students into another department.",
+                reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+            )
+
+    file_bytes = read_upload_bounded(photo.file)
     if not file_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Student portrait photo is empty or unreadable.",
         )
 
-    actor_id = current_user.id if current_user else None
+    actor_id = current_user.id
 
     try:
         result = EnrollmentService.direct_enroll_student(
@@ -217,10 +231,19 @@ def get_submission_photo(
     sub = EnrollmentService.get_submission_by_id(db, submission_id)
     _check_submission_department_access(db, sub, current_user)
 
-    if sub.photo_storage_path and (sub.photo_storage_path.startswith("http://") or sub.photo_storage_path.startswith("https://")):
+    if not sub.photo_storage_path:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo file not found.")
+
+    if sub.photo_storage_path.startswith("http://") or sub.photo_storage_path.startswith("https://"):
+        from app.services.storage_service import _validate_safe_remote_url
+        _validate_safe_remote_url(sub.photo_storage_path)
         return RedirectResponse(url=sub.photo_storage_path, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
 
-    photo_path = Path(sub.photo_storage_path)
+    from app.core.config import settings
+    storage_root = Path(settings.STORAGE_DIR).resolve()
+    photo_path = Path(sub.photo_storage_path).resolve()
+    if not photo_path.is_relative_to(storage_root):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied to photo path outside storage root.")
     if not photo_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo file not found on disk.")
     return FileResponse(
@@ -290,19 +313,19 @@ def request_enrollment_recapture(
 @router.get("/dashboard/stats", response_model=ResponseEnvelope[AdminDashboardStatsResponse])
 def get_admin_dashboard_metrics(
     db: Session = Depends(get_db),
-    current_user: Optional[User] = Depends(get_optional_current_user),
+    current_user: User = Depends(require_roles([UserRole.FACULTY, UserRole.SUB_ADMIN, UserRole.ADMIN, UserRole.SUPER_ADMIN])),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """
-    Returns live PostgreSQL database statistics for the executive dashboard.
-    Scoped by department for authenticated department administrators, or campus-wide for institutional overview.
+    Returns live PostgreSQL database statistics for authenticated institutional staff.
+    Scoped by department for ADMIN / SUB_ADMIN / FACULTY, or campus-wide for SUPER_ADMIN / DEVELOPER.
     """
     dept_id = None
-    if current_user and current_user.role == UserRole.ADMIN:
+    if current_user.role in (UserRole.ADMIN, UserRole.SUB_ADMIN, UserRole.FACULTY):
         dept_id = current_user.department_id
         if not dept_id:
             raise PermissionDeniedError(
-                message="Department administrator has no assigned department.",
+                message="Staff user has no assigned department.",
                 reason_code="DEPARTMENT_ACCESS_RESTRICTED",
             )
     stats = EnrollmentService.get_dashboard_stats(db, department_id=dept_id)

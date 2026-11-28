@@ -6,8 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: production-deploy
@@ -91,6 +90,8 @@ jobs:
   build-android:
     name: Build Android APK Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     timeout-minutes: 20
     defaults:
       run:
@@ -124,17 +125,12 @@ jobs:
             echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> $GITHUB_ENV
             echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> $GITHUB_ENV
             echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> $GITHUB_ENV
-          elif [ "${{ secrets.STRICT_RELEASE_SIGNING }}" = "true" ] || [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
-            echo "::error::Production release signing failed: Institutional keystore secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) must be configured in GitHub Secrets for production releases. Throwaway self-signed keys are strictly prohibited."
+          elif [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ] || [ "${{ secrets.STRICT_RELEASE_SIGNING }}" = "true" ]; then
+            echo "::error::Production release signing failed: Official release keystore secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are mandatory for main/release builds. Throwaway self-signed fallback is prohibited."
             exit 1
           else
-            echo "::warning::Institutional release signing secrets not configured. Generating temporary self-signed CI keystore for workflow validation only. Not suitable for production distribution."
-            CI_KEYSTORE_PATH="$GITHUB_WORKSPACE/apps/teacher_mobile/android/app/ci-release-keystore.jks"
-            keytool -genkey -v -keystore "$CI_KEYSTORE_PATH" -alias k2-ci-release -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=FRS CI Release,O=KUCET,C=IN"
-            echo "KEYSTORE_PATH=$CI_KEYSTORE_PATH" >> $GITHUB_ENV
-            echo "KEYSTORE_PASSWORD=android" >> $GITHUB_ENV
-            echo "KEY_ALIAS=k2-ci-release" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=android" >> $GITHUB_ENV
+            echo "::error::Android release APK build blocked: KEYSTORE_BASE64 secret is required. Set institutional signing secrets in GitHub repository settings."
+            exit 1
           fi
 
       - name: Install Dependencies
@@ -175,6 +171,9 @@ jobs:
     name: Deploy to Production Host / Cloud Service
     needs: [build-and-push-images]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     timeout-minutes: 15
     if: github.ref == 'refs/heads/main'
     steps:

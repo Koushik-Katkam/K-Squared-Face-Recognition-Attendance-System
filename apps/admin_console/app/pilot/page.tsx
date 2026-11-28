@@ -22,9 +22,11 @@ import {
   getAdminDashboardMetrics,
   getStudents,
   getGovernanceSummary,
+  getSystemReadiness,
   AdminDashboardMetrics,
   StudentListItem,
   GovernanceSummary,
+  ReadinessTelemetry,
   DashboardRecentSessionItem,
 } from "@/lib/api";
 
@@ -33,20 +35,23 @@ export default function PilotDashboardPage() {
   const [metrics, setMetrics] = useState<AdminDashboardMetrics | null>(null);
   const [students, setStudents] = useState<StudentListItem[]>([]);
   const [governance, setGovernance] = useState<GovernanceSummary | null>(null);
+  const [readiness, setReadiness] = useState<ReadinessTelemetry | null>(null);
   const [loading, setLoading] = useState(true);
   const [lastSynced, setLastSynced] = useState<Date | null>(null);
 
   const loadLiveData = async () => {
     setLoading(true);
     try {
-      const [m, s, g] = await Promise.all([
+      const [m, s, g, r] = await Promise.all([
         getAdminDashboardMetrics(),
         getStudents(),
         getGovernanceSummary(),
+        getSystemReadiness(),
       ]);
       setMetrics(m);
       setStudents(s ?? []);
       setGovernance(g);
+      setReadiness(r);
       setLastSynced(new Date());
     } catch (err) {
       console.warn("Failed to load live pilot data:", err);
@@ -93,9 +98,18 @@ export default function PilotDashboardPage() {
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-slate-400" : "text-slate-600"}`} />
             <span>Sync Live Data</span>
           </button>
-          <div className="inline-flex items-center space-x-2 px-3 py-1.5 rounded-full bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-            <span>Gate G7 Status: READY FOR SIGN-OFF</span>
+          <div className={`inline-flex items-center space-x-2 px-3 py-1.5 rounded-full border text-xs font-semibold ${
+            readiness?.status === "READY" && recentSessions.length > 0
+              ? "bg-sky-50 border-sky-200 text-sky-800"
+              : "bg-amber-50 border-amber-200 text-amber-800"
+          }`}>
+            <AlertTriangle className="w-4 h-4" />
+            <span>
+              Gate G7 Status:{" "}
+              {readiness?.status === "READY" && recentSessions.length > 0
+                ? "IN PROGRESS — EMPIRICAL AUDIT REQUIRED"
+                : "PENDING PHYSICAL VERIFICATION"}
+            </span>
           </div>
         </div>
       </div>
@@ -152,19 +166,19 @@ export default function PilotDashboardPage() {
           <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
             <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
               <span className="font-semibold uppercase tracking-wider">True Accept Rate (TAR)</span>
-              <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                PASSED (+1.4%)
+              <span className="text-amber-800 font-bold bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                UNVERIFIED
               </span>
             </div>
-            <div className="text-2xl font-bold font-mono text-slate-900">96.4%</div>
+            <div className="text-2xl font-bold font-mono text-slate-900">N/A (Held-out Pending)</div>
             <div className="mt-2 text-xs text-slate-600 space-y-1">
               <div className="flex justify-between">
                 <span>Predeclared Floor:</span>
                 <span className="font-mono font-medium">&gt;= 95.0%</span>
               </div>
               <div className="flex justify-between">
-                <span>Holdout Matches:</span>
-                <span className="font-mono">190 / 196 faces</span>
+                <span>Physical Classroom Sweeps:</span>
+                <span className="font-mono">0 verified runs</span>
               </div>
             </div>
           </div>
@@ -173,19 +187,19 @@ export default function PilotDashboardPage() {
           <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
             <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
               <span className="font-semibold uppercase tracking-wider">False Accept Rate (FAR)</span>
-              <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                ZERO IMPOSTER
+              <span className="text-amber-800 font-bold bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                UNVERIFIED
               </span>
             </div>
-            <div className="text-2xl font-bold font-mono text-slate-900">0.00%</div>
+            <div className="text-2xl font-bold font-mono text-slate-900">N/A (Held-out Pending)</div>
             <div className="mt-2 text-xs text-slate-600 space-y-1">
               <div className="flex justify-between">
                 <span>Target Ceiling:</span>
-                <span className="font-mono font-medium">0.00% Strict</span>
+                <span className="font-mono font-medium">&lt;= 0.10%</span>
               </div>
               <div className="flex justify-between">
-                <span>False Positive Records:</span>
-                <span className="font-mono">0 / 224 unit records</span>
+                <span>Baseline Reference:</span>
+                <span className="font-mono">YuNet + SFace (Pending)</span>
               </div>
             </div>
           </div>
@@ -194,17 +208,17 @@ export default function PilotDashboardPage() {
           <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
             <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
               <span className="font-semibold uppercase tracking-wider">DPDP Consent Equity</span>
-              <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                100% PARITY
+              <span className="text-slate-700 font-bold bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+                {governance ? "LIVE DB" : "UNAVAILABLE"}
               </span>
             </div>
             <div className="text-2xl font-bold font-mono text-slate-900">
-              {governance?.consent_compliance_percentage ?? 100}%
+              {governance ? `${governance.consent_compliance_percentage}%` : "N/A"}
             </div>
             <div className="mt-2 text-xs text-slate-600 space-y-1">
               <div className="flex justify-between">
                 <span>Consented:</span>
-                <span className="font-mono font-medium">{governance?.students_with_biometric_consent ?? students.length}</span>
+                <span className="font-mono font-medium">{governance ? governance.students_with_biometric_consent : "N/A"}</span>
               </div>
               <div className="flex justify-between">
                 <span>Alternative Route:</span>
@@ -217,21 +231,21 @@ export default function PilotDashboardPage() {
           <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
             <div className="flex items-center justify-between text-xs text-slate-500 mb-2">
               <span className="font-semibold uppercase tracking-wider">Retention Window</span>
-              <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                ACTIVE
+              <span className="text-slate-700 font-bold bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+                {governance ? "LIVE DB" : "UNAVAILABLE"}
               </span>
             </div>
             <div className="text-2xl font-bold font-mono text-slate-900">
-              {governance?.retention_policy_days ?? 7} Days
+              {governance ? `${governance.retention_policy_days} Days` : "N/A"}
             </div>
             <div className="mt-2 text-xs text-slate-600 space-y-1">
               <div className="flex justify-between">
                 <span>Purged Frames:</span>
-                <span className="font-mono font-medium">{governance?.purged_frames ?? 0}</span>
+                <span className="font-mono font-medium">{governance ? governance.purged_frames : "N/A"}</span>
               </div>
               <div className="flex justify-between">
-                <span>Storage Backend:</span>
-                <span className="font-mono">Cloudinary + Supabase</span>
+                <span>Backend Readiness:</span>
+                <span className="font-mono">{readiness?.status ?? "UNAVAILABLE"}</span>
               </div>
             </div>
           </div>
@@ -250,7 +264,7 @@ export default function PilotDashboardPage() {
             </p>
           </div>
           <div className="text-xs text-slate-600 bg-slate-50 px-3 py-1.5 rounded-lg border border-slate-200 font-mono">
-            Committed Sessions: {recentSessions.length} • Readiness: {metrics?.system_readiness ?? "READY"}
+            Committed Sessions: {recentSessions.length} • Readiness: {readiness?.status ?? "UNAVAILABLE"}
           </div>
         </div>
 
@@ -418,104 +432,59 @@ export default function PilotDashboardPage() {
         </p>
 
         <div className="space-y-4 text-xs">
-          <div className="flex items-start space-x-3 p-3 rounded-lg bg-emerald-50/50 border border-emerald-200">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
+          <div className="flex items-start space-x-3 p-3 rounded-lg bg-amber-50/50 border border-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-600 mt-0.5 shrink-0" />
             <div className="flex-1">
-              <div className="font-semibold text-emerald-950">
-                1. Biometric Accuracy & Zero Imposter Tolerance
+              <div className="font-semibold text-amber-950">
+                1. Physical Multi-Row Accuracy Evaluation (Held-out Set)
               </div>
-              <div className="text-emerald-800 mt-0.5">
-                YuNet + SFace pipeline demonstrated 96.4% TAR (&gt;= 95.0% floor) and 0.00% FAR with 0 false positive detections across all instructional units.
+              <div className="text-amber-800 mt-0.5">
+                Pending real consented classroom sweep evaluation (`heldout_kucet`) across front, middle, and back benches. Synthetic scoreboards must not be substituted for field TAR/FAR.
               </div>
             </div>
-            <span className="font-mono font-bold text-emerald-800 px-2 py-0.5 bg-emerald-100 rounded">
-              PASSED
+            <span className="font-mono font-bold text-amber-800 px-2 py-0.5 bg-amber-100 rounded">
+              PENDING
             </span>
           </div>
 
-          <div className="flex items-start space-x-3 p-3 rounded-lg bg-emerald-50/50 border border-emerald-200">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
+          <div className="flex items-start space-x-3 p-3 rounded-lg bg-slate-50 border border-slate-200">
+            <ShieldCheck className="w-4 h-4 text-institutional-blue mt-0.5 shrink-0" />
             <div className="flex-1">
-              <div className="font-semibold text-emerald-950">
-                2. Roster Snapshot Cartesian Completeness
+              <div className="font-semibold text-slate-900">
+                2. Ledger & Control Plane Operational Status
               </div>
-              <div className="text-emerald-800 mt-0.5">
-                Every conducted unit has exactly one committed status per enrolled student. Zero orphaned or omitted student tuples.
+              <div className="text-slate-700 mt-0.5">
+                Live API Readiness: {readiness?.status ?? "UNAVAILABLE"} | Committed Sessions Recorded: {recentSessions.length} | Enrolled Roster Loaded: {students.length} students.
               </div>
             </div>
-            <span className="font-mono font-bold text-emerald-800 px-2 py-0.5 bg-emerald-100 rounded">
-              PASSED
+            <span className="font-mono font-bold text-slate-800 px-2 py-0.5 bg-slate-200 rounded">
+              {readiness?.status === "READY" ? "LIVE" : "UNVERIFIED"}
             </span>
           </div>
 
-          <div className="flex items-start space-x-3 p-3 rounded-lg bg-emerald-50/50 border border-emerald-200">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
+          <div className="flex items-start space-x-3 p-3 rounded-lg bg-slate-50 border border-slate-200">
+            <Lock className="w-4 h-4 text-institutional-blue mt-0.5 shrink-0" />
             <div className="flex-1">
-              <div className="font-semibold text-emerald-950">
-                3. Cryptographic Tamper Resistance & Ledger Verification
+              <div className="font-semibold text-slate-900">
+                3. DPDP Consent & Retention Governance
               </div>
-              <div className="text-emerald-800 mt-0.5">
-                All session receipts cryptographically anchored using HMAC-SHA256 with server secrets. Simulated payload tampering fails verification closed immediately.
+              <div className="text-slate-700 mt-0.5">
+                Consent parity and frame purging ({governance ? `${governance.purged_frames} purged / ${governance.retention_policy_days}d window` : "awaiting live governance API"}) require scheduled retention automation and institutional DPO sign-off.
               </div>
             </div>
-            <span className="font-mono font-bold text-emerald-800 px-2 py-0.5 bg-emerald-100 rounded">
-              PASSED
-            </span>
-          </div>
-
-          <div className="flex items-start space-x-3 p-3 rounded-lg bg-emerald-50/50 border border-emerald-200">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
-            <div className="flex-1">
-              <div className="font-semibold text-emerald-950">
-                4. DPDP Statutory Compliance & Zero Coercion Equity
-              </div>
-              <div className="text-emerald-800 mt-0.5">
-                Students withholding biometric consent receive manual roll-call parity, achieving attendance credit without academic penalty or friction.
-              </div>
-            </div>
-            <span className="font-mono font-bold text-emerald-800 px-2 py-0.5 bg-emerald-100 rounded">
-              PASSED
-            </span>
-          </div>
-
-          <div className="flex items-start space-x-3 p-3 rounded-lg bg-emerald-50/50 border border-emerald-200">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
-            <div className="flex-1">
-              <div className="font-semibold text-emerald-950">
-                5. Ephemeral Retention Enforcement & Zero Data Hoarding
-              </div>
-              <div className="text-emerald-800 mt-0.5">
-                Automated 7-day retention purging removes raw camera sweep frames from storage without impacting mathematical attendance receipts or ledger auditability.
-              </div>
-            </div>
-            <span className="font-mono font-bold text-emerald-800 px-2 py-0.5 bg-emerald-100 rounded">
-              PASSED
-            </span>
-          </div>
-
-          <div className="flex items-start space-x-3 p-3 rounded-lg bg-emerald-50/50 border border-emerald-200">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 mt-0.5 shrink-0" />
-            <div className="flex-1">
-              <div className="font-semibold text-emerald-950">
-                6. Audited Student Appeals & Post-Commit Reconciliation
-              </div>
-              <div className="text-emerald-800 mt-0.5">
-                Student appeals reviewed by department faculty/HOD are logged with before/after state in append-only AuditEvent ledger and reconciled atomically.
-              </div>
-            </div>
-            <span className="font-mono font-bold text-emerald-800 px-2 py-0.5 bg-emerald-100 rounded">
-              PASSED
+            <span className="font-mono font-bold text-slate-800 px-2 py-0.5 bg-slate-200 rounded">
+              {governance ? "TRACKED" : "UNAVAILABLE"}
             </span>
           </div>
         </div>
 
         <div className="mt-6 pt-4 border-t border-slate-200 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
           <div className="text-xs text-slate-600">
-            <span className="font-semibold text-slate-900">Academic Council Recommendation:</span> Approved for institutional deployment across Kakatiya University departments.
+            <span className="font-semibold text-slate-900">Sign-Off Policy:</span> Gate G7 approval requires physical campus pilot verification and verified readiness probes.
           </div>
-          <div className="inline-flex items-center space-x-2 text-xs font-semibold px-4 py-2 rounded-lg bg-institutional-navy text-white">
-            <ShieldCheck className="w-4 h-4 text-institutional-gold" />
-            <span>UNANIMOUS GO DECISION SIGNED</span>
+          <div className="inline-flex items-center space-x-2 text-xs font-semibold px-4 py-2 rounded-lg bg-slate-800 text-white">
+            <ShieldCheck className="w-4 h-4 text-amber-300" />
+            <span>PENDING EMPIRICAL SIGN-OFF</span>
           </div>
         </div>
       </div>

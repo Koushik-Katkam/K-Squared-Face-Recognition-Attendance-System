@@ -1,8 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:http/http.dart' as http;
-import '../config/supabase_config.dart';
 import '../database/local_database_service.dart';
 import 'class_pack.dart';
 
@@ -43,101 +41,33 @@ class ClassPackManager extends ChangeNotifier {
     }
   }
 
-  /// Downloads authorized class roster and cryptographic embeddings into encrypted local storage.
-  /// Free Fire-style expansion pack downloader with animated real-time progress.
+  /// Loads authorized class roster and embeddings from bundled packs into encrypted SQLCipher storage.
   Future<void> downloadClassPack(String packId, {void Function(double progress)? onProgress}) async {
     final pack = _packs.firstWhere((p) => p.id == packId);
 
     try {
-      // 1. Simulating initial handshake & stream setup
       onProgress?.call(0.15);
-      await Future.delayed(const Duration(milliseconds: 150));
-
-      Map<String, dynamic>? packData;
-
-      // 2. Load from bundled asset or fetch live from Supabase cloud
-      if (pack.assetPath != null) {
-        onProgress?.call(0.40);
-        final jsonStr = await rootBundle.loadString(pack.assetPath!);
-        packData = json.decode(jsonStr) as Map<String, dynamic>;
-        onProgress?.call(0.70);
-      } else {
-        // Fetch from Supabase Cloud directly over cellular / Wi-Fi
-        onProgress?.call(0.35);
-        packData = await _fetchFromSupabase(pack);
-        onProgress?.call(0.75);
+      if (pack.assetPath == null) {
+        throw UnsupportedError(
+          'Class pack "$packId" requires an authenticated backend pack endpoint and is not bundled locally.',
+        );
       }
 
-      // 3. Write into Local Mobile SQLite Database
-      await _localDb.installPackFromJson(packData);
+      onProgress?.call(0.45);
+      final jsonStr = await rootBundle.loadString(pack.assetPath!);
+      final packData = json.decode(jsonStr) as Map<String, dynamic>;
+      onProgress?.call(0.75);
 
-      onProgress?.call(0.95);
-      await Future.delayed(const Duration(milliseconds: 100));
+      await _localDb.installPackFromJson(packData);
 
       pack.isDownloaded = true;
       pack.downloadedAt = DateTime.now();
       onProgress?.call(1.0);
       notifyListeners();
     } catch (e) {
-      debugPrint('[ClassPackManager] Failed to download pack $packId: $e');
+      debugPrint('[ClassPackManager] Failed to load pack $packId: ${e.runtimeType}');
       rethrow;
     }
-  }
-
-  Future<Map<String, dynamic>> _fetchFromSupabase(ClassDataPack pack) async {
-    const supabaseUrl = SupabaseConfig.url;
-    const supabaseKey = SupabaseConfig.publishableKey;
-    final headers = {
-      'apikey': supabaseKey,
-      'Authorization': 'Bearer $supabaseKey',
-    };
-
-    final sResp = await http.get(
-      Uri.parse('$supabaseUrl/rest/v1/students?select=id,roll_number,full_name&limit=50'),
-      headers: headers,
-    );
-    final students = json.decode(sResp.body) as List<dynamic>;
-
-    final pResp = await http.get(
-      Uri.parse('$supabaseUrl/rest/v1/enrollment_profiles?select=student_id,embedding_namespace,embedding_dimension,vector_data'),
-      headers: headers,
-    );
-    final profiles = json.decode(pResp.body) as List<dynamic>;
-
-    final profilesByStudent = <String, Map<String, dynamic>>{};
-    for (final p in profiles) {
-      final sid = p['student_id'] as String;
-      profilesByStudent.putIfAbsent(sid, () => {})[p['embedding_namespace'] as String] = {
-        'dimension': p['embedding_dimension'],
-        'vector': p['vector_data'],
-      };
-    }
-
-    final packStudents = students.map((s) {
-      final sid = s['id'] as String;
-      return {
-        'student_id': sid,
-        'roll_number': s['roll_number'],
-        'full_name': s['full_name'],
-        'department': pack.department,
-        'academic_year': pack.academicYear,
-        'section': pack.section,
-        'portrait_base64': '',
-        'embeddings': profilesByStudent[sid] ?? {},
-      };
-    }).toList();
-
-    return {
-      'pack_id': pack.id,
-      'title': pack.title,
-      'department': pack.department,
-      'academic_year': pack.academicYear,
-      'section': pack.section,
-      'subject_code': pack.subjectCode,
-      'subject_name': pack.subjectName,
-      'student_count': packStudents.length,
-      'students': packStudents,
-    };
   }
 
   /// Removes an offline class pack to free local device space.

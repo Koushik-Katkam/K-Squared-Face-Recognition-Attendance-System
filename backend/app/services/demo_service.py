@@ -7,7 +7,11 @@ resolution-adaptive open-set thresholding.
 
 import base64
 import io
+import logging
 import os
+import time
+
+logger = logging.getLogger(__name__)
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 import cv2
@@ -20,6 +24,7 @@ from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubm
 from app.domain.models.academic import Cohort, Department
 from app.domain.enums import EnrollmentSubmissionStatus
 from app.services.storage_service import CloudinaryStorageService
+from app.core.telemetry import flush_langfuse, trace_attributes, trace_observation
 from app.worker.adapters.detector_adapter import DetectorAdapter
 from app.worker.adapters.recognizer_adapter import RecognizerAdapter
 from app.worker.adapters.arcface_adapter import SCRFD500MDetector, ArcFaceMobileNetRecognizer
@@ -169,8 +174,8 @@ class DemoService:
                 ref_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
                 ref_img.thumbnail((160, 160))
                 return DemoService._pil_to_base64_jpeg(ref_img, quality=85)
-            except Exception:
-                pass
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.warning("Reference portrait load failed for roll=%s: %s", roll_number, exc)
         return DemoService._create_fallback_avatar(full_name, roll_number)
 
     @staticmethod
@@ -245,6 +250,171 @@ class DemoService:
         return results
 
     get_demo_enrolled_students = list_enrolled_demo_students
+
+    @staticmethod
+    def _run_demo_detection_and_matching(
+        *,
+        image: Image.Image,
+        cv_img: np.ndarray,
+        w: int,
+        h: int,
+        target_model_id: str,
+        model_info: Dict[str, Any],
+        recognizer: RecognizerAdapter,
+        enrolled_gallery: Dict[str, List[float]],
+        match_threshold: float,
+        eff_margin: float,
+        blur_threshold: float,
+    ) -> List[Dict[str, Any]]:
+        """Executes model-specific face detection, quality gating, and 1:N roster lookup with timed observations."""
+        class SimpleDet:
+            def __init__(self, box: Tuple[float, float, float, float], score: float):
+                self.box = box
+                self.score = score
+
+        stage_items: List[Dict[str, Any]] = []
+
+        # Stage 1: Real Face Detection
+        with trace_observation(
+            "detect-demo-faces",
+            as_type="span",
+            input={"image_width": w, "image_height": h},
+            metadata={"detector_pipeline": model_info.get("name", target_model_id)},
+        ) as det_obs:
+            if target_model_id == "option_1":
+                scrfd_detector = SCRFD500MDetector()
+                raw_boxes, raw_scores, raw_kpss, _ = scrfd_detector.detect(cv_img, target_size=640, score_thresh=0.30)
+                if len(raw_boxes) == 0:
+                    raw_boxes, raw_scores, raw_kpss, _ = scrfd_detector.detect(cv_img, target_size=1280, score_thresh=0.25)
+                for idx in range(len(raw_boxes)):
+                    bx = raw_boxes[idx]
+                    norm_box = (
+                        float(max(0.0, bx[0] / w)),
+                        float(max(0.0, bx[1] / h)),
+                        float(min(1.0, bx[2] / w)),
+                        float(min(1.0, bx[3] / h)),
+                    )
+                    face_w_px = max(1, int(bx[2] - bx[0]))
+                    face_h_px = max(1, int(bx[3] - bx[1]))
+                    eff_thresh = max(match_threshold, 0.400) if face_w_px < 30 else max(match_threshold, 0.380)
+                    stage_items.append({
+                        "idx": idx + 1,
+                        "det": SimpleDet(box=norm_box, score=float(raw_scores[idx])),
+                        "kps": raw_kpss[idx],
+                        "face_w_px": face_w_px,
+                        "face_h_px": face_h_px,
+                        "eff_threshold": eff_thresh,
+                    })
+            else:
+                detector = DetectorAdapter(strict_mode=True)
+                detections = detector.detect_faces(image)
+                for idx, det in enumerate(detections, start=1):
+                    face_w_px = max(1, int((det.box[2] - det.box[0]) * w))
+                    face_h_px = max(1, int((det.box[3] - det.box[1]) * h))
+                    eff_thresh = max(match_threshold, 0.370) if face_w_px < 25 else match_threshold
+                    stage_items.append({
+                        "idx": idx,
+                        "det": det,
+                        "kps": None,
+                        "face_w_px": face_w_px,
+                        "face_h_px": face_h_px,
+                        "eff_threshold": eff_thresh,
+                    })
+            det_obs.update(output={"faces_detected": len(stage_items)})
+
+        # Stage 2: Quality Guardrail Evaluation
+        rejected_reasons: Dict[str, int] = {}
+        if target_model_id == "finetuned_v2":
+            ft_candidates = [
+                Path(__file__).resolve().parent.parent.parent / "models" / "kucet_frs_sface_finetuned.onnx",
+                Path("backend/models/kucet_frs_sface_finetuned.onnx").resolve(),
+                Path("models/kucet_frs_sface_finetuned.onnx").resolve(),
+            ]
+            finetuned_path = next((p for p in ft_candidates if p.exists()), ft_candidates[0])
+            active_recognizer = RecognizerAdapter(model_path=finetuned_path, strict_mode=False)
+        else:
+            active_recognizer = recognizer
+
+        arcface_recognizer = ArcFaceMobileNetRecognizer() if target_model_id == "option_1" else None
+
+        with trace_observation(
+            "evaluate-demo-face-quality",
+            as_type="guardrail",
+            input={"faces_detected": len(stage_items), "blur_threshold": blur_threshold},
+        ) as q_obs:
+            usable_items: List[Dict[str, Any]] = []
+            for item in stage_items:
+                crop = Preprocessor.extract_face_crop(image, item["det"].box)
+                item["crop"] = crop
+                item["crop_base64"] = DemoService._pil_to_base64_jpeg(crop, quality=85)
+                quality = active_recognizer.assess_quality(crop, min_variance=blur_threshold, min_size=16)
+                item["quality"] = quality
+                item["is_quality_usable"] = bool(quality.is_usable)
+                item["candidate"] = None
+                if not quality.is_usable:
+                    r = quality.reason_code
+                    rejected_reasons[r] = rejected_reasons.get(r, 0) + 1
+                else:
+                    usable_items.append(item)
+            q_obs.update(
+                output={
+                    "usable_faces": len(usable_items),
+                    "rejected_faces": len(stage_items) - len(usable_items),
+                    "rejection_reasons": rejected_reasons,
+                }
+            )
+
+        # Stage 3: Biometric Embedding Extraction
+        if usable_items:
+            with trace_observation(
+                "extract-demo-face-embeddings",
+                as_type="embedding",
+                model=model_info["namespace"],
+                model_parameters={"embedding_dim": model_info["dimension"]},
+                usage_details={"faces": len(usable_items)},
+                input={"usable_faces": len(usable_items)},
+            ) as emb_obs:
+                for item in usable_items:
+                    if target_model_id == "option_1" and arcface_recognizer is not None:
+                        item["emb_vec"] = arcface_recognizer.align_and_extract(cv_img, item["kps"]).tolist()
+                    else:
+                        det = item["det"]
+                        if getattr(det, "raw_face", None) is not None:
+                            item["emb_vec"] = active_recognizer.align_and_compute_embedding(cv_img, det.raw_face).vector
+                        else:
+                            item["emb_vec"] = active_recognizer.compute_embedding(item["crop"]).vector
+                emb_obs.update(output={"extracted_count": len(usable_items)})
+
+            # Stage 4: Enrolled Roster Retrieval
+            with trace_observation(
+                "search-demo-enrolled-roster",
+                as_type="retriever",
+                input={
+                    "query_count": len(usable_items),
+                    "gallery_size": len(enrolled_gallery),
+                    "match_threshold": match_threshold,
+                    "margin_threshold": eff_margin,
+                },
+            ) as ret_obs:
+                matched_sims: List[float] = []
+                for item in usable_items:
+                    candidate = active_recognizer.search_exact_roster(
+                        query_vector=item["emb_vec"],
+                        enrolled_profiles=enrolled_gallery,
+                        match_threshold=item["eff_threshold"],
+                        margin_threshold=eff_margin,
+                    )
+                    item["candidate"] = candidate
+                    if candidate.is_matched:
+                        matched_sims.append(float(candidate.similarity_score))
+                ret_obs.update(
+                    output={
+                        "pre_exclusivity_matches": len(matched_sims),
+                        "mean_matched_similarity": round(sum(matched_sims) / len(matched_sims), 4) if matched_sims else 0.0,
+                    }
+                )
+
+        return stage_items
 
     @staticmethod
     def analyze_demo_photo(
@@ -350,214 +520,89 @@ class DemoService:
         recognizer = RecognizerAdapter(strict_mode=False)
         cv_img = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
 
-        class SimpleDet:
-            def __init__(self, box: Tuple[float, float, float, float], score: float):
-                self.box = box
-                self.score = score
-
-        extracted_faces: List[Dict[str, Any]] = []
-
-        if target_model_id == "option_1":
-            # Option 1: SCRFD-500M-KPS + ArcFace MobileFaceNet 512-D
-            scrfd_detector = SCRFD500MDetector()
-            arcface_recognizer = ArcFaceMobileNetRecognizer()
-
-            raw_boxes, raw_scores, raw_kpss, _ = scrfd_detector.detect(cv_img, target_size=640, score_thresh=0.30)
-            if len(raw_boxes) == 0:
-                raw_boxes, raw_scores, raw_kpss, _ = scrfd_detector.detect(cv_img, target_size=1280, score_thresh=0.25)
-
-            for idx in range(len(raw_boxes)):
-                bx = raw_boxes[idx]
-                kps = raw_kpss[idx]
-                det_score = float(raw_scores[idx])
-
-                norm_box = (
-                    float(max(0.0, bx[0] / w)),
-                    float(max(0.0, bx[1] / h)),
-                    float(min(1.0, bx[2] / w)),
-                    float(min(1.0, bx[3] / h)),
+        with trace_observation(
+            "analyze-demo-photo",
+            as_type="span",
+            input={
+                "model_id": target_model_id,
+                "department_filter": normalized_dept or "ALL",
+                "image_width": w,
+                "image_height": h,
+                "gallery_size": len(enrolled_gallery),
+                "match_threshold": match_threshold,
+                "margin_threshold": eff_margin,
+                "blur_threshold": blur_threshold,
+            },
+            metadata={
+                "model_namespace": model_info["namespace"],
+                "embedding_dimension": target_dim,
+            },
+        ) as demo_root_obs:
+            with trace_attributes(
+                tags=[
+                    "demo-visualizer",
+                    f"model:{target_model_id}",
+                    f"dept:{normalized_dept or 'ALL'}",
+                ]
+            ):
+                t_det_start = time.perf_counter()
+                extracted_faces = DemoService._run_demo_detection_and_matching(
+                    image=image,
+                    cv_img=cv_img,
+                    w=w,
+                    h=h,
+                    target_model_id=target_model_id,
+                    model_info=model_info,
+                    recognizer=recognizer,
+                    enrolled_gallery=enrolled_gallery,
+                    match_threshold=match_threshold,
+                    eff_margin=eff_margin,
+                    blur_threshold=blur_threshold,
                 )
-                crop = Preprocessor.extract_face_crop(image, norm_box)
-                crop_base64 = DemoService._pil_to_base64_jpeg(crop, quality=85)
-                quality = recognizer.assess_quality(crop, min_variance=blur_threshold, min_size=16)
+                total_det_rec_ms = round((time.perf_counter() - t_det_start) * 1000.0, 2)
+                usable_faces_list = [f for f in extracted_faces if f["is_quality_usable"]]
 
-                face_w_px = max(1, int(bx[2] - bx[0]))
-                face_h_px = max(1, int(bx[3] - bx[1]))
+                # Pass 2: Mutual Exclusivity - A single physical student identity can only be assigned to AT MOST ONE face.
+                claimed_students: Dict[str, List[int]] = {}
+                for f_idx, item in enumerate(extracted_faces):
+                    if item["is_quality_usable"] and item["candidate"] and item["candidate"].is_matched:
+                        claimed_students.setdefault(item["candidate"].student_id, []).append(f_idx)
 
-                eff_threshold = max(match_threshold, 0.400) if face_w_px < 30 else max(match_threshold, 0.380)
+                winning_faces: set = set()
+                duplicate_conflicts: Dict[int, Tuple[str, float, float]] = {}
 
-                det_obj = SimpleDet(box=norm_box, score=det_score)
+                for s_id, face_indices in claimed_students.items():
+                    face_indices.sort(key=lambda i: extracted_faces[i]["candidate"].similarity_score, reverse=True)
+                    winner_idx = face_indices[0]
+                    winning_faces.add(winner_idx)
+                    winner_score = extracted_faces[winner_idx]["candidate"].similarity_score
 
-                if not quality.is_usable:
-                    extracted_faces.append({
-                        "idx": idx + 1,
-                        "det": det_obj,
-                        "quality": quality,
-                        "crop_base64": crop_base64,
-                        "is_quality_usable": False,
-                        "candidate": None,
-                        "eff_threshold": eff_threshold,
-                        "face_w_px": face_w_px,
-                        "face_h_px": face_h_px,
-                    })
-                    continue
+                    for duplicate_idx in face_indices[1:]:
+                        dup_score = extracted_faces[duplicate_idx]["candidate"].similarity_score
+                        duplicate_conflicts[duplicate_idx] = (s_id, dup_score, winner_score)
 
-                emb_vec = arcface_recognizer.align_and_extract(cv_img, kps)
-                candidate = recognizer.search_exact_roster(
-                    query_vector=emb_vec.tolist(),
-                    enrolled_profiles=enrolled_gallery,
-                    match_threshold=eff_threshold,
-                    margin_threshold=eff_margin,
+                with trace_observation(
+                    "reconcile-demo-exclusivity",
+                    as_type="evaluator",
+                    input={"usable_faces": len(usable_faces_list), "claimed_identities": len(claimed_students)},
+                ) as eval_obs:
+                    eval_obs.update(
+                        output={
+                            "winning_faces": len(winning_faces),
+                            "duplicate_conflicts": len(duplicate_conflicts),
+                        }
+                    )
+
+                demo_root_obs.update(
+                    output={
+                        "total_detected_faces": len(extracted_faces),
+                        "present_count": len(winning_faces),
+                        "absent_count": max(0, len(student_metadata) - len(winning_faces)),
+                        "unknown_count": len(extracted_faces) - len(winning_faces),
+                        "pipeline_latency_ms": total_det_rec_ms,
+                    }
                 )
-
-                extracted_faces.append({
-                    "idx": idx + 1,
-                    "det": det_obj,
-                    "quality": quality,
-                    "crop_base64": crop_base64,
-                    "is_quality_usable": True,
-                    "candidate": candidate,
-                    "eff_threshold": eff_threshold,
-                    "face_w_px": face_w_px,
-                    "face_h_px": face_h_px,
-                })
-        elif target_model_id == "finetuned_v2":
-            # Domain Fine-Tuned SFace (kucet_frs_sface_finetuned_v2)
-            detector = DetectorAdapter(strict_mode=True)
-            ft_candidates = [
-                Path(__file__).resolve().parent.parent.parent / "models" / "kucet_frs_sface_finetuned.onnx",
-                Path("backend/models/kucet_frs_sface_finetuned.onnx").resolve(),
-                Path("models/kucet_frs_sface_finetuned.onnx").resolve(),
-            ]
-            finetuned_path = next((p for p in ft_candidates if p.exists()), ft_candidates[0])
-            sface_recognizer = RecognizerAdapter(model_path=finetuned_path, strict_mode=False)
-            detections = detector.detect_faces(image)
-
-            for idx, det in enumerate(detections, start=1):
-                crop = Preprocessor.extract_face_crop(image, det.box)
-                crop_base64 = DemoService._pil_to_base64_jpeg(crop, quality=85)
-                quality = sface_recognizer.assess_quality(crop, min_variance=blur_threshold, min_size=16)
-
-                face_w_px = max(1, int((det.box[2] - det.box[0]) * w))
-                face_h_px = max(1, int((det.box[3] - det.box[1]) * h))
-
-                if face_w_px < 25:
-                    eff_threshold = max(match_threshold, 0.370)
-                else:
-                    eff_threshold = match_threshold
-
-                if not quality.is_usable:
-                    extracted_faces.append({
-                        "idx": idx,
-                        "det": det,
-                        "quality": quality,
-                        "crop_base64": crop_base64,
-                        "is_quality_usable": False,
-                        "candidate": None,
-                        "eff_threshold": eff_threshold,
-                        "face_w_px": face_w_px,
-                        "face_h_px": face_h_px,
-                    })
-                    continue
-
-                if getattr(det, "raw_face", None) is not None:
-                    emb = sface_recognizer.align_and_compute_embedding(cv_img, det.raw_face)
-                else:
-                    emb = sface_recognizer.compute_embedding(crop)
-
-                candidate = sface_recognizer.search_exact_roster(
-                    query_vector=emb.vector,
-                    enrolled_profiles=enrolled_gallery,
-                    match_threshold=eff_threshold,
-                    margin_threshold=eff_margin,
-                )
-
-                extracted_faces.append({
-                    "idx": idx,
-                    "det": det,
-                    "quality": quality,
-                    "crop_base64": crop_base64,
-                    "is_quality_usable": True,
-                    "candidate": candidate,
-                    "eff_threshold": eff_threshold,
-                    "face_w_px": face_w_px,
-                    "face_h_px": face_h_px,
-                })
-        else:
-            # Option 3: Official OpenCV Zoo SFace 128-D + YuNet / SCRFD
-            detector = DetectorAdapter(strict_mode=True)
-            sface_recognizer = RecognizerAdapter(strict_mode=False)
-            detections = detector.detect_faces(image)
-
-            for idx, det in enumerate(detections, start=1):
-                crop = Preprocessor.extract_face_crop(image, det.box)
-                crop_base64 = DemoService._pil_to_base64_jpeg(crop, quality=85)
-                quality = sface_recognizer.assess_quality(crop, min_variance=blur_threshold, min_size=16)
-
-                face_w_px = max(1, int((det.box[2] - det.box[0]) * w))
-                face_h_px = max(1, int((det.box[3] - det.box[1]) * h))
-
-                if face_w_px < 25:
-                    eff_threshold = max(match_threshold, 0.370)
-                else:
-                    eff_threshold = match_threshold
-
-                if not quality.is_usable:
-                    extracted_faces.append({
-                        "idx": idx,
-                        "det": det,
-                        "quality": quality,
-                        "crop_base64": crop_base64,
-                        "is_quality_usable": False,
-                        "candidate": None,
-                        "eff_threshold": eff_threshold,
-                        "face_w_px": face_w_px,
-                        "face_h_px": face_h_px,
-                    })
-                    continue
-
-                if getattr(det, "raw_face", None) is not None:
-                    emb = sface_recognizer.align_and_compute_embedding(cv_img, det.raw_face)
-                else:
-                    emb = sface_recognizer.compute_embedding(crop)
-
-                candidate = sface_recognizer.search_exact_roster(
-                    query_vector=emb.vector,
-                    enrolled_profiles=enrolled_gallery,
-                    match_threshold=eff_threshold,
-                    margin_threshold=eff_margin,
-                )
-
-                extracted_faces.append({
-                    "idx": idx,
-                    "det": det,
-                    "quality": quality,
-                    "crop_base64": crop_base64,
-                    "is_quality_usable": True,
-                    "candidate": candidate,
-                    "eff_threshold": eff_threshold,
-                    "face_w_px": face_w_px,
-                    "face_h_px": face_h_px,
-                })
-
-        # Pass 2: Mutual Exclusivity - A single physical student identity can only be assigned to AT MOST ONE face.
-        claimed_students: Dict[str, List[int]] = {}
-        for f_idx, item in enumerate(extracted_faces):
-            if item["is_quality_usable"] and item["candidate"] and item["candidate"].is_matched:
-                claimed_students.setdefault(item["candidate"].student_id, []).append(f_idx)
-
-        winning_faces: set = set()
-        duplicate_conflicts: Dict[int, Tuple[str, float, float]] = {}
-
-        for s_id, face_indices in claimed_students.items():
-            face_indices.sort(key=lambda i: extracted_faces[i]["candidate"].similarity_score, reverse=True)
-            winner_idx = face_indices[0]
-            winning_faces.add(winner_idx)
-            winner_score = extracted_faces[winner_idx]["candidate"].similarity_score
-
-            for duplicate_idx in face_indices[1:]:
-                dup_score = extracted_faces[duplicate_idx]["candidate"].similarity_score
-                duplicate_conflicts[duplicate_idx] = (s_id, dup_score, winner_score)
+        flush_langfuse()
 
         # Pass 3: Build face boxes with duplicate conflicts and adaptive thresholds clearly documented
         detected_boxes: List[DemoFaceBox] = []
@@ -599,12 +644,19 @@ class DemoService:
 
             if f_idx in winning_faces and candidate.student_id in student_metadata:
                 s_meta = student_metadata[candidate.student_id]
-                ref_b64 = DemoService._load_reference_photo_base64(
-                    s_meta["photo_path"], s_meta["full_name"], s_meta["roll_number"]
-                )
-                display_roll = s_meta["roll_number"]
-                display_name = s_meta["full_name"]
-                display_id = candidate.student_id
+                if is_authorized:
+                    ref_b64 = DemoService._load_reference_photo_base64(
+                        s_meta["photo_path"], s_meta["full_name"], s_meta["roll_number"]
+                    )
+                    display_roll = s_meta["roll_number"]
+                    display_name = s_meta["full_name"]
+                    display_id = candidate.student_id
+                else:
+                    ref_b64 = None
+                    raw_roll = s_meta["roll_number"] or ""
+                    display_roll = f"***{raw_roll[-4:]}" if len(raw_roll) >= 4 else "***"
+                    display_name = "Enrolled Student (Masked)"
+                    display_id = f"ANON-{str(candidate.student_id)[:4]}"
                 face_box = DemoFaceBox(
                     face_index=idx,
                     box=det.box,
@@ -632,9 +684,15 @@ class DemoService:
             elif f_idx in duplicate_conflicts:
                 s_id, dup_sim, best_sim = duplicate_conflicts[f_idx]
                 s_meta = student_metadata.get(s_id, {})
-                display_roll = s_meta.get("roll_number") or ""
-                display_name = s_meta.get("full_name") or "Student"
-                display_id = s_id
+                if is_authorized:
+                    display_roll = s_meta.get("roll_number") or ""
+                    display_name = s_meta.get("full_name") or "Student"
+                    display_id = s_id
+                else:
+                    raw_roll = s_meta.get("roll_number") or ""
+                    display_roll = f"***{raw_roll[-4:]}" if len(raw_roll) >= 4 else "***"
+                    display_name = "Enrolled Student (Masked)"
+                    display_id = f"ANON-{str(s_id)[:4]}"
                 face_box = DemoFaceBox(
                     face_index=idx,
                     box=det.box,
@@ -660,9 +718,15 @@ class DemoService:
 
             elif candidate.reason_code == "AMBIGUOUS_LOOKALIKE_CONFLICT":
                 s_meta = student_metadata.get(candidate.student_id, {})
-                display_roll = s_meta.get("roll_number") or ""
-                display_name = s_meta.get("full_name") or "Student"
-                display_id = candidate.student_id
+                if is_authorized:
+                    display_roll = s_meta.get("roll_number") or ""
+                    display_name = s_meta.get("full_name") or "Student"
+                    display_id = candidate.student_id
+                else:
+                    raw_roll = s_meta.get("roll_number") or ""
+                    display_roll = f"***{raw_roll[-4:]}" if len(raw_roll) >= 4 else "***"
+                    display_name = "Enrolled Student (Masked)"
+                    display_id = f"ANON-{str(candidate.student_id)[:4]}"
                 face_box = DemoFaceBox(
                     face_index=idx,
                     box=det.box,
@@ -718,13 +782,21 @@ class DemoService:
         attendance_not_granted_list: List[DemoStudentResult] = []
 
         for s_id, s_meta in student_metadata.items():
-            ref_b64 = DemoService._load_reference_photo_base64(
-                s_meta["photo_path"], s_meta["full_name"], s_meta["roll_number"]
-            )
-            display_roll = s_meta["roll_number"]
-            display_name = s_meta["full_name"]
-            display_id = s_id
-            dept = s_meta.get("department_code")
+            if is_authorized:
+                ref_b64 = DemoService._load_reference_photo_base64(
+                    s_meta["photo_path"], s_meta["full_name"], s_meta["roll_number"]
+                )
+                display_roll = s_meta["roll_number"]
+                display_name = s_meta["full_name"]
+                display_id = s_id
+                dept = s_meta.get("department_code")
+            else:
+                ref_b64 = None
+                raw_roll = s_meta["roll_number"] or ""
+                display_roll = f"***{raw_roll[-4:]}" if len(raw_roll) >= 4 else "***"
+                display_name = "Enrolled Student (Masked)"
+                display_id = f"ANON-{str(s_id)[:4]}"
+                dept = None
             if s_id in matched_student_ids:
                 best_score, crop_b64 = matched_student_ids[s_id]
                 attendance_granted_list.append(

@@ -22,7 +22,7 @@ import {
   Camera,
   Database,
 } from "lucide-react";
-import { logout, getStoredUser, StoredAuthUser } from "@/lib/api";
+import { logoutApi, getStoredUser, StoredAuthUser } from "@/lib/api";
 
 interface NavItem {
   name: string;
@@ -88,8 +88,8 @@ export function AdminSidebar() {
     return null;
   }
 
-  const handleSignOut = () => {
-    logout();
+  const handleSignOut = async () => {
+    await logoutApi();
     setUser(null);
     router.push("/enroll");
   };

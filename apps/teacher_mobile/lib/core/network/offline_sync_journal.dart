@@ -137,10 +137,21 @@ class FileJournalStorage implements JournalStorage {
 /// Protects sensitive offline biometric mutation journals against local tampering or physical extraction.
 class EncryptedFileJournalStorage implements JournalStorage {
   final File file;
-  final String secretKey;
+  String secretKey;
+
+  static String _generateEphemeralSecureKey() {
+    final random = Random.secure();
+    final bytes = Uint8List(32);
+    for (int i = 0; i < 32; i++) {
+      bytes[i] = random.nextInt(256);
+    }
+    return base64UrlEncode(bytes);
+  }
 
   EncryptedFileJournalStorage(this.file, {String? secretKey})
-      : secretKey = secretKey ?? 'kucet_frs_offline_vault_v1_2026';
+      : secretKey = (secretKey != null && secretKey.isNotEmpty)
+            ? secretKey
+            : _generateEphemeralSecureKey();
 
   List<int> _deriveKeyStream(List<int> nonce, int length) {
     final keyBytes = utf8.encode(secretKey);

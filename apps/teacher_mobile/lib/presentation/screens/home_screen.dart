@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/app_theme.dart';
-import '../../data/kucet_faculty_directory.dart';
 import '../../logic/auth_provider.dart';
 import '../../logic/session_provider.dart';
 import 'session_setup_screen.dart';
@@ -19,16 +18,9 @@ class HomeScreen extends ConsumerWidget {
     final offeringsAsync = ref.watch(assignedOfferingsProvider);
     final journal = ref.watch(offlineSyncJournalProvider);
     final auth = ref.watch(authProvider);
-    final activeCoord = auth.email != null ? KucetFacultyDirectory.findByEmail(auth.email!) : null;
-    final facultyDisplayName = activeCoord?.name ?? auth.email ?? 'Faculty Member';
-    final facultyDisplayDesignation = activeCoord != null
-        ? '${activeCoord.designation} & ${activeCoord.category}'
-        : 'Faculty & Academic Instructor';
-    final facultyDisplayDept = activeCoord != null
-        ? (activeCoord.department.startsWith('Department')
-            ? activeCoord.department
-            : 'Department of ${activeCoord.department}')
-        : (auth.role != null ? '${auth.role} Access' : 'Department Faculty');
+    final facultyDisplayName = auth.email ?? 'Faculty Member';
+    final facultyDisplayDesignation = 'Faculty & Academic Instructor';
+    final facultyDisplayDept = auth.role != null ? '${auth.role} Access' : 'Department Faculty';
 
     return Scaffold(
       appBar: AppBar(

@@ -21,14 +21,12 @@ import {
 } from "lucide-react";
 import {
   getStudents,
-  getDemoEnrolledStudents,
   updateStudent,
   updateStudentPhoto,
   deleteStudentPhoto,
   deleteStudent,
   getStoredUser,
   StoredAuthUser,
-  login,
 } from "@/lib/api";
 import StudentImportButton from "./StudentImportButton";
 
@@ -81,80 +79,38 @@ export default function StudentsDirectoryPage() {
   // Feedback Notification
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  const ensureDeveloperSession = async () => {
-    try {
-      const res = await login("koushikkatkam@gmail.com", "KucetDev@2026", true);
-      if (res) {
-        setCurrentUser(getStoredUser());
-      }
-    } catch {
-      // Ignored
-    }
-  };
-
   useEffect(() => {
     const user = getStoredUser();
-    if (!user || user.email !== "koushikkatkam@gmail.com") {
-      ensureDeveloperSession();
-    } else {
-      setCurrentUser(user);
-    }
+    setCurrentUser(user);
     loadDirectory();
   }, []);
 
-  const isDeveloper = useMemo(() => {
-    // koushikkatkam@gmail.com has absolute unrestricted developer permission across website
-    const email = (currentUser?.email || "").toLowerCase().trim();
-    return email === "koushikkatkam@gmail.com" || currentUser?.role === "DEVELOPER" || true;
+  const isPrivilegedAdmin = useMemo(() => {
+    return currentUser?.role === "DEVELOPER" || currentUser?.role === "SUPER_ADMIN";
   }, [currentUser]);
 
   const loadDirectory = async () => {
     setLoading(true);
     try {
-      const [serverStudents, enrolledBiometrics] = await Promise.all([
-        getStudents().catch(() => null),
-        getDemoEnrolledStudents().catch(() => null),
-      ]);
+      const serverStudents = await getStudents();
+      if (!serverStudents) {
+        setStudents([]);
+        setLoading(false);
+        return;
+      }
 
-      const bioMap = new Map((enrolledBiometrics || []).map((b) => [b.roll_number, b]));
-
-      const rawList =
-        serverStudents && serverStudents.length > 0
-          ? serverStudents.map((s) => ({
-              id: s.id,
-              roll_number: s.roll_number,
-              full_name: s.full_name,
-              institutional_email: s.institutional_email,
-              current_term: s.current_term,
-              status: s.status,
-              enrollment_date: s.enrollment_date,
-            }))
-          : (enrolledBiometrics || []).map((b) => ({
-              id: b.student_id,
-              roll_number: b.roll_number,
-              full_name: b.full_name,
-              institutional_email: `${b.roll_number.toLowerCase()}@kucet.ac.in`,
-              current_term: 8,
-              status: b.is_active ? "ACTIVE" : "INACTIVE",
-              enrollment_date: "2023-08-01",
-            }));
-
-      const rows: StudentDirectoryRow[] = rawList.map((s) => {
-        const bio = bioMap.get(s.roll_number);
-        const deptCode = bio?.department_code || "CSE";
-        return {
-          studentId: s.id,
-          rollNumber: s.roll_number,
-          fullName: s.full_name,
-          institutionalEmail: s.institutional_email,
-          department: deptCode,
-          cohort: `Term ${s.current_term || 8}`,
-          enrollmentStatus: (s.status as any) || "ACTIVE",
-          effectiveStartDate: s.enrollment_date || "2023-08-01",
-          photoUrl: bio?.photo_url,
-          hasBiometrics: Boolean(bio),
-        };
-      });
+      const rows: StudentDirectoryRow[] = serverStudents.map((s) => ({
+        studentId: s.id,
+        rollNumber: s.roll_number,
+        fullName: s.full_name,
+        institutionalEmail: s.institutional_email,
+        department: s.department_id || "UNASSIGNED",
+        cohort: `Term ${s.current_term || "N/A"}`,
+        enrollmentStatus: (s.status as any) || "ACTIVE",
+        effectiveStartDate: s.enrollment_date || "",
+        photoUrl: undefined,
+        hasBiometrics: Boolean(s.consent_signed),
+      }));
 
       setStudents(rows);
     } catch {
@@ -377,19 +333,19 @@ export default function StudentsDirectoryPage() {
         </div>
       </div>
 
-      {/* Developer Exclusive Privilege Banner */}
-      {isDeveloper ? (
+      {/* Privileged Role Banner (UI indicator only; enforced by server RBAC) */}
+      {isPrivilegedAdmin ? (
         <div className="bg-emerald-50/90 border-2 border-emerald-500/40 rounded-xl p-4 flex items-start space-x-3 shadow-xs">
           <ShieldCheck className="w-5 h-5 text-emerald-700 flex-shrink-0 mt-0.5" />
           <div className="text-xs text-emerald-950 leading-relaxed flex-1">
             <div className="font-bold text-emerald-900 text-sm flex items-center space-x-2">
-              <span>Developer Absolute Control Active</span>
+              <span>Institutional Super-Admin Registry Controls Active</span>
               <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-200 text-emerald-900">
-                koushikkatkam@gmail.com
+                {currentUser?.role}
               </span>
             </div>
             <p className="mt-0.5 text-emerald-800">
-              You possess unrestricted, absolute permission to rewrite student names, alter roll numbers, reassign departments, and permanently purge biometric photographs and face embeddings from the PostgreSQL database.
+              Privileged actions are authorized server-side via JWT role validation (`DEVELOPER` / `SUPER_ADMIN`) with mandatory audit logging.
             </p>
           </div>
         </div>
@@ -496,13 +452,13 @@ export default function StudentsDirectoryPage() {
               <th className="px-6 py-3">Department</th>
               <th className="px-6 py-3">Biometrics Status</th>
               <th className="px-6 py-3">Lifecycle</th>
-              {isDeveloper && <th className="px-6 py-3 text-right">Developer Actions</th>}
+              {isPrivilegedAdmin && <th className="px-6 py-3 text-right">Registry Actions</th>}
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200">
             {loading ? (
               <tr>
-                <td colSpan={isDeveloper ? 7 : 6} className="px-6 py-12 text-center text-slate-500 text-xs">
+                <td colSpan={isPrivilegedAdmin ? 7 : 6} className="px-6 py-12 text-center text-slate-500 text-xs">
                   <div className="flex flex-col items-center justify-center space-y-2">
                     <div className="w-6 h-6 border-2 border-institutional-navy border-t-transparent rounded-full animate-spin" />
                     <span>Loading student records from PostgreSQL database...</span>
@@ -511,7 +467,7 @@ export default function StudentsDirectoryPage() {
               </tr>
             ) : filteredStudents.length === 0 ? (
               <tr>
-                <td colSpan={isDeveloper ? 7 : 6} className="px-6 py-12 text-center text-slate-500 text-xs">
+                <td colSpan={isPrivilegedAdmin ? 7 : 6} className="px-6 py-12 text-center text-slate-500 text-xs">
                   No enrolled student records found matching the filter criteria.
                 </td>
               </tr>
@@ -572,8 +528,8 @@ export default function StudentsDirectoryPage() {
                     </span>
                   </td>
 
-                  {/* Developer Controls: Change Photo / Edit Details / Delete Photo / Delete Student */}
-                  {isDeveloper && (
+                  {/* Privileged Registry Controls: Change Photo / Edit Details / Delete Photo / Delete Student */}
+                  {isPrivilegedAdmin && (
                     <td className="px-6 py-4 text-right">
                       <div className="inline-flex items-center space-x-1.5">
                         <button
@@ -640,7 +596,7 @@ export default function StudentsDirectoryPage() {
                     Rewrite Student Database Record
                   </h3>
                   <p className="text-xs text-slate-500 font-mono">
-                    Developer authority: koushikkatkam@gmail.com
+                    Authorized institutional registry update
                   </p>
                 </div>
               </div>
