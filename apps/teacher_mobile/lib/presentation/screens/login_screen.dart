@@ -1,7 +1,7 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/app_theme.dart';
-import '../../data/kucet_faculty_directory.dart';
 import '../../logic/auth_provider.dart';
 import '../../logic/session_provider.dart';
 import 'demo_visualizer_screen.dart';
@@ -23,87 +23,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     _emailController.dispose();
     _passwordController.dispose();
     super.dispose();
-  }
-
-  void _fillDemoCredentials([String email = 'soujanyavedh@gmail.com']) {
-    _emailController.text = email;
-    _passwordController.clear();
-  }
-
-  void _showCoordinatorsDirectoryDialog() {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(
-          children: [
-            Icon(Icons.badge_outlined, color: AppTheme.primaryNavy),
-            SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                'KUCET Coordinators Directory',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-            ),
-          ],
-        ),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: ListView.separated(
-            shrinkWrap: true,
-            itemCount: KucetFacultyDirectory.academicCoordinators.length,
-            separatorBuilder: (_, __) => const Divider(height: 1),
-            itemBuilder: (context, index) {
-              final coord = KucetFacultyDirectory.academicCoordinators[index];
-              final hasEmail = coord.emailId != null && coord.emailId!.isNotEmpty;
-              return ListTile(
-                dense: true,
-                leading: CircleAvatar(
-                  radius: 16,
-                  backgroundColor: coord.department == 'IT'
-                      ? AppTheme.secondaryBlue
-                      : AppTheme.primaryNavy.withValues(alpha: 0.15),
-                  child: Text(
-                    coord.department.substring(0, coord.department.length > 2 ? 2 : coord.department.length),
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                      color: coord.department == 'IT' ? Colors.white : AppTheme.primaryNavy,
-                    ),
-                  ),
-                ),
-                title: Text(
-                  coord.name,
-                  style: TextStyle(
-                    fontWeight: coord.department == 'IT' ? FontWeight.bold : FontWeight.w600,
-                    fontSize: 13,
-                  ),
-                ),
-                subtitle: Text(
-                  '${coord.department} • ${coord.emailId ?? "No email"}',
-                  style: const TextStyle(fontSize: 11),
-                ),
-                trailing: hasEmail
-                    ? const Icon(Icons.arrow_forward_ios, size: 12, color: AppTheme.secondaryBlue)
-                    : null,
-                onTap: hasEmail
-                    ? () {
-                        _fillDemoCredentials(coord.emailId!);
-                        Navigator.pop(ctx);
-                      }
-                    : null,
-              );
-            },
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Close'),
-          ),
-        ],
-      ),
-    );
   }
 
   void _showServerConfigDialog() {
@@ -137,7 +56,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 controller: urlController,
                 decoration: InputDecoration(
                   labelText: 'API Base URL',
-                  hintText: 'https://straddle-deflate-footwear.ngrok-free.dev/api/v1',
+                  hintText: 'https://api.frs.kucet.ac.in/api/v1',
                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                   contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                 ),
@@ -158,10 +77,10 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     },
                   ),
                   ActionChip(
-                    label: const Text('Ngrok Tunnel', style: TextStyle(fontSize: 11)),
+                    label: const Text('Local Host / Proxy', style: TextStyle(fontSize: 11)),
                     onPressed: () {
                       setDialogState(() {
-                        urlController.text = 'https://straddle-deflate-footwear.ngrok-free.dev/api/v1';
+                        urlController.text = 'http://127.0.0.1:8080/api/v1';
                         testResult = null;
                       });
                     },
@@ -189,7 +108,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
               const Padding(
                 padding: EdgeInsets.only(top: 4),
                 child: Text(
-                  'Physical phone (RMX5003): use ADB Reverse or Ngrok Tunnel. 10.0.2.2 is for PC virtual emulator only.',
+                  'Physical phone (RMX5003): use ADB Reverse, Local Proxy, or institution LAN/TLS URL. 10.0.2.2 is for PC emulator only.',
                   style: TextStyle(fontSize: 10, color: AppTheme.textMutedLight),
                 ),
               ),
@@ -499,191 +418,96 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                   ),
                   const SizedBox(height: 16),
 
-                  // Two Distinct Operating Modes: Dr. Soujanya vs Demo Visualizer
-                  const Text(
-                    'SELECT OPERATING MODE',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                      letterSpacing: 1.1,
-                      color: AppTheme.textMutedLight,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-
-                  // Mode 1: Dr. M. Soujanya Official Faculty Login
-                  InkWell(
-                    onTap: () => _fillDemoCredentials('soujanyavedh@gmail.com'),
-                    borderRadius: BorderRadius.circular(12),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: AppTheme.primaryNavy.withValues(alpha: 0.3)),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.04),
-                            blurRadius: 6,
-                            offset: const Offset(0, 2),
+                  if (!kReleaseMode) ...[
+                    // Non-production developer testing utility strictly hidden in release builds
+                    InkWell(
+                      onTap: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const DemoVisualizerScreen(),
                           ),
-                        ],
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: AppTheme.primaryNavy.withValues(alpha: 0.08),
-                              shape: BoxShape.circle,
-                            ),
-                            child: const Icon(Icons.school, size: 20, color: AppTheme.primaryNavy),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: const [
-                                Text(
-                                  'Dr. M. Soujanya (Official Portal)',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.bold,
-                                    color: AppTheme.primaryNavy,
-                                  ),
-                                ),
-                                SizedBox(height: 2),
-                                Text(
-                                  'soujanyavedh@gmail.com • CSE Academic Faculty',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: AppTheme.textMutedLight,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const Icon(Icons.touch_app_outlined, size: 16, color: AppTheme.secondaryBlue),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-
-                  // Mode 2: Universal Demo Testing & Ground-Truth Visualizer
-                  InkWell(
-                    onTap: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => const DemoVisualizerScreen(),
+                        );
+                      },
+                      borderRadius: BorderRadius.circular(12),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF0FDF4),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0xFF10B981).withValues(alpha: 0.5)),
                         ),
-                      );
-                    },
-                    borderRadius: BorderRadius.circular(12),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF0FDF4), // Light emerald tint
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0xFF10B981).withValues(alpha: 0.5)),
-                        boxShadow: [
-                          BoxShadow(
-                            color: const Color(0xFF10B981).withValues(alpha: 0.08),
-                            blurRadius: 8,
-                            offset: const Offset(0, 2),
-                          ),
-                        ],
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF10B981).withValues(alpha: 0.15),
-                              shape: BoxShape.circle,
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF10B981).withValues(alpha: 0.15),
+                                shape: BoxShape.circle,
+                              ),
+                              child: const Icon(Icons.camera_enhance_rounded, size: 20, color: Color(0xFF059669)),
                             ),
-                            child: const Icon(Icons.camera_enhance_rounded, size: 20, color: Color(0xFF059669)),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: const [
-                                Text(
-                                  'Demo Testing & Face Visualizer',
-                                  style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.bold,
-                                    color: Color(0xFF065F46),
+                            const SizedBox(width: 12),
+                            const Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    'Debug Face Visualizer',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFF065F46),
+                                    ),
                                   ),
-                                ),
-                                SizedBox(height: 2),
-                                Text(
-                                  'Universal Sandbox • Branch-Agnostic Test Gallery',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: Color(0xFF047857),
+                                  SizedBox(height: 2),
+                                  Text(
+                                    'Non-release diagnostic tool',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: Color(0xFF047857),
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
-                          ),
-                          const Icon(Icons.arrow_forward_ios, size: 14, color: Color(0xFF059669)),
-                        ],
+                            const Icon(Icons.arrow_forward_ios, size: 14, color: Color(0xFF059669)),
+                          ],
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 8),
-
-                  // Browse Other Academic Coordinators Button
-                  OutlinedButton.icon(
-                    onPressed: _showCoordinatorsDirectoryDialog,
-                    icon: const Icon(Icons.badge_outlined, size: 16),
-                    label: const Text(
-                      'Browse All KUCET Academic Coordinators',
-                      style: TextStyle(fontSize: 12),
-                    ),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: AppTheme.primaryNavy,
-                      side: const BorderSide(color: AppTheme.borderLight),
-                      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-
-                  // Live Server Endpoint Indicator & Configure Link
-                  InkWell(
-                    onTap: _showServerConfigDialog,
-                    borderRadius: BorderRadius.circular(8),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const Icon(Icons.wifi_tethering, size: 14, color: AppTheme.textMutedLight),
-                          const SizedBox(width: 6),
-                          Flexible(
-                            child: Text(
-                              'Server: ${api.baseUrl}',
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
+                    const SizedBox(height: 14),
+                    InkWell(
+                      onTap: _showServerConfigDialog,
+                      borderRadius: BorderRadius.circular(8),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            const Icon(Icons.wifi_tethering, size: 14, color: AppTheme.textMutedLight),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                'Server: ${api.baseUrl}',
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 6),
-                          const Text(
-                            '[Change]',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: AppTheme.secondaryBlue,
-                              fontWeight: FontWeight.bold,
+                            const SizedBox(width: 6),
+                            const Text(
+                              '[Change]',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: AppTheme.secondaryBlue,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
-                  ),
+                  ],
                 ],
               ),
             ),

@@ -366,6 +366,7 @@ def test_complete_12_step_real_workflow():
         print(f"     Offering Total Conducted Units: {analytics.total_conducted_units}")
 
     finally:
+        is_sqlite = db.bind is not None and db.bind.dialect.name == "sqlite"
         # Teardown ephemeral E2E workflow student so live database is not polluted
         try:
             if approved_student:
@@ -380,3 +381,6 @@ def test_complete_12_step_real_workflow():
         except Exception:
             db.rollback()
         db.close()
+        if is_sqlite:
+            from app.core.database import Base, engine
+            Base.metadata.drop_all(bind=engine)

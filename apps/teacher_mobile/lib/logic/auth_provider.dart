@@ -1,4 +1,5 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../core/database/local_database_service.dart';
 import '../core/network/api_service.dart';
 import 'session_provider.dart';
 
@@ -94,9 +95,17 @@ class AuthNotifier extends Notifier<AuthState> {
     }
   }
 
-  void logout() {
-    _api.logout();
-    state = const AuthState();
+  Future<void> logout() async {
+    try {
+      await _api.logout();
+      await LocalDatabaseService().clearAllBiometricCache();
+    } catch (_) {
+      // Ensure local journal and Riverpod auth/session state are still cleared
+    } finally {
+      ref.read(offlineSyncJournalProvider).purgeOnLogout();
+      ref.invalidate(sessionProvider);
+      state = const AuthState();
+    }
   }
 }
 

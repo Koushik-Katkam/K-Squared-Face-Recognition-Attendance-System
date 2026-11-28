@@ -8,6 +8,7 @@ import uuid
 from typing import Optional
 from sqlalchemy import (
     String,
+    Boolean,
     DateTime,
     ForeignKey,
     Integer,
@@ -50,3 +51,19 @@ class VisionJob(Base):
     __table_args__ = (
         Index("idx_job_claim_scan", "status", "lease_expires_at", "attempt_count"),
     )
+
+
+class WorkerHeartbeat(Base):
+    """
+    Persistent heartbeat table updated by VisionWorker loops so API /health/readiness
+    and /metrics probes observe real worker liveness and model hash parity across processes.
+    """
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(100), primary_key=True)
+    status: Mapped[str] = mapped_column(String(30), default="STARTING", nullable=False)
+    last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, index=True, nullable=False)
+    models_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    detector_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    recognizer_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    processed_jobs_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

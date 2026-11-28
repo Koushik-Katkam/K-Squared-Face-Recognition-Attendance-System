@@ -3,6 +3,8 @@ import { BookOpen, UserCheck, Shield, Database, Plus, Clock } from "lucide-react
 import { getOfferings, getFacultyAssignments, SubjectOfferingItem, FacultyAssignmentItem } from "@/lib/api";
 import CourseOfferingsActions from "./CourseOfferingsActions";
 
+export const dynamic = "force-dynamic";
+
 export default async function CourseOfferingsPage() {
   const [serverOfferings, serverAssignments] = await Promise.all([
     getOfferings(),

@@ -1,0 +1,5 @@
+[package]
+name = "rust_cosine_bench"
+version = "0.1.0"
+edition = "2021"
+description = "Isolated Rust L2-normalized 128-D cosine retrieval benchmark (no production backend rewrite)"

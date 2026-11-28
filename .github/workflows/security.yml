@@ -1,6 +1,8 @@
 name: K² FRS Security & Supply Chain Audit
 
 on:
+  push:
+    branches: [main, master, develop, "feat/**", "fix/**"]
   schedule:
     - cron: '0 0 * * 0'  # Weekly on Sunday 00:00 UTC
   workflow_dispatch:
@@ -44,18 +46,18 @@ jobs:
       - name: Audit Admin Console Dependencies
         run: |
           cd apps/admin_console
-          npm audit --audit-level=high || echo "::warning::High-level npm advisories detected in admin console."
+          npm audit --audit-level=high
 
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
-      - name: Audit Backend Dependencies
+      - name: Audit Backend Dependencies (Lockfile)
         run: |
           python -m pip install --upgrade pip
           pip install pip-audit
-          pip-audit --desc || echo "::warning::Advisories reported by pip-audit."
+          pip-audit -r backend/requirements.lock --desc
 
   # ============================================================================
   # 2. Secret & Sensitive Pattern Scan (Checklist Section 16 & Tier A)

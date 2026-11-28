@@ -144,10 +144,13 @@ void main() {
     test('FileJournalStorage persists mutations across app crash/process restarts', () async {
       final tempDir = await Directory.systemTemp.createTemp('journal_test_');
       final journalFile = File('${tempDir.path}/offline_queue.wal');
+      const testKey = 'unit_test_journal_key_not_for_prod_32b';
 
       try {
         // 1. First app run: create journal, enqueue mutations
-        final initialJournal = OfflineSyncJournal(file: journalFile);
+        final initialJournal = OfflineSyncJournal(
+          storage: EncryptedFileJournalStorage(journalFile, secretKey: testKey),
+        );
         expect(initialJournal.queueLength, 0);
 
         final now = DateTime.now();
@@ -169,7 +172,9 @@ void main() {
         expect(journalFile.existsSync(), isTrue);
 
         // 2. Simulate app kill/process restart: instantiate completely new journal with same file
-        final recoveredJournal = OfflineSyncJournal(file: journalFile);
+        final recoveredJournal = OfflineSyncJournal(
+          storage: EncryptedFileJournalStorage(journalFile, secretKey: testKey),
+        );
         expect(recoveredJournal.queueLength, 1);
         expect(recoveredJournal.pendingCount, 1);
 
@@ -185,7 +190,9 @@ void main() {
         recoveredJournal.markSynced('mut-crash-001');
         expect(recoveredJournal.syncedCount, 1);
 
-        final thirdRunJournal = OfflineSyncJournal(file: journalFile);
+        final thirdRunJournal = OfflineSyncJournal(
+          storage: EncryptedFileJournalStorage(journalFile, secretKey: testKey),
+        );
         expect(thirdRunJournal.syncedCount, 1);
         expect(thirdRunJournal.pendingCount, 0);
 
@@ -193,6 +200,83 @@ void main() {
         thirdRunJournal.purgeOnLogout();
         expect(thirdRunJournal.queueLength, 0);
         expect(journalFile.existsSync(), isFalse);
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test('EncryptedFileJournalStorage persists and recovers key across restarts without explicit key (NEW-06)', () async {
+      final tempDir = await Directory.systemTemp.createTemp('journal_key_test_');
+      final journalFile = File('${tempDir.path}/offline_queue_auto.wal');
+
+      try {
+        // First app run: no key passed, storage resolves/persists key in companion file
+        final storage1 = EncryptedFileJournalStorage(journalFile);
+        storage1.writeJournalSync('{"secret_test": "persisted_value"}');
+
+        // Companion key file must exist
+        final keyFile = File('${journalFile.path}.key');
+        expect(keyFile.existsSync(), isTrue);
+
+        // Second app run: brand new storage instance with no key passed
+        final storage2 = EncryptedFileJournalStorage(journalFile);
+        final readBack = storage2.readJournalSync();
+        expect(readBack, isNotNull);
+        expect(readBack, contains('persisted_value'));
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test('EncryptedFileJournalStorage encrypts data, rejects tampered bytes, and survives app restarts', () async {
+      final tempDir = await Directory.systemTemp.createTemp('encrypted_journal_test_');
+      final encFile = File('${tempDir.path}/offline_queue.enc');
+
+      try {
+        final storage = EncryptedFileJournalStorage(encFile, secretKey: 'test_secret_key_123');
+        final journal1 = OfflineSyncJournal(storage: storage);
+
+        journal1.enqueueMutation(QueuedMutation(
+          id: 'mut-enc-001',
+          mutationType: 'SESSION_COMMIT',
+          accountId: 'FAC-ENC-99',
+          sessionId: 'SES-ENC-TEST',
+          idempotencyKey: 'idemp-enc-001',
+          payload: {
+            'candidates': [
+              {'student_id': 'STU-100', 'status': 'PRESENT_CONFIRMED'}
+            ]
+          },
+          createdAt: DateTime.now(),
+        ));
+
+        expect(encFile.existsSync(), isTrue);
+        final rawOnDisk = encFile.readAsStringSync();
+        // Encrypted file on disk must NOT contain plaintext JSON substrings
+        expect(rawOnDisk.contains('mut-enc-001'), isFalse);
+        expect(rawOnDisk.contains('PRESENT_CONFIRMED'), isFalse);
+
+        // 2. Recovery across app restart
+        final storage2 = EncryptedFileJournalStorage(encFile, secretKey: 'test_secret_key_123');
+        final journal2 = OfflineSyncJournal(storage: storage2);
+        expect(journal2.queueLength, 1);
+        final recovered = journal2.getPendingMutationsForAccount('FAC-ENC-99').first;
+        expect(recovered.id, 'mut-enc-001');
+        expect(recovered.sessionId, 'SES-ENC-TEST');
+
+        // 3. Tampering detection
+        final tamperedBytes = encFile.readAsBytesSync();
+        tamperedBytes[tamperedBytes.length - 2] ^= 0xFF; // Flip bit in ciphertext
+        encFile.writeAsBytesSync(tamperedBytes);
+
+        final storage3 = EncryptedFileJournalStorage(encFile, secretKey: 'test_secret_key_123');
+        final journal3 = OfflineSyncJournal(storage: storage3);
+        // Tampered payload fails HMAC verification and refuses to load corrupt data
+        expect(journal3.queueLength, 0);
       } finally {
         if (tempDir.existsSync()) {
           tempDir.deleteSync(recursive: true);

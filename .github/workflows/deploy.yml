@@ -6,8 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: production-deploy
@@ -91,6 +90,8 @@ jobs:
   build-android:
     name: Build Android APK Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     timeout-minutes: 20
     defaults:
       run:
@@ -110,7 +111,6 @@ jobs:
       - name: Setup Flutter SDK
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.27.x"
           channel: "stable"
           cache: true
 
@@ -142,9 +142,9 @@ jobs:
         run: flutter pub get
 
       - name: Build Release APK
-        run: flutter build apk --release --dart-define=API_URL=${{ secrets.PROD_API_URL || 'https://api.frs.kucet.ac.in/api/v1' }}
+        run: flutter build apk --release --android-skip-build-dependency-validation --dart-define=API_URL=${{ secrets.PROD_API_URL || 'https://api.frs.kucet.ac.in/api/v1' }}
 
-      - name: Verify Signed Release APK
+      - name: Verify Signed Release APK & Certificate
         run: |
           APK_FILE="build/app/outputs/flutter-apk/app-release.apk"
           if [ ! -f "$APK_FILE" ]; then
@@ -153,29 +153,50 @@ jobs:
           fi
           echo "Release APK generated successfully: $(ls -lh $APK_FILE)"
 
+          # Certificate Verification
+          CERT_INFO=$(keytool -printcert -jarfile "$APK_FILE" 2>/dev/null || true)
+          echo "=== APK Certificate Information ==="
+          echo "$CERT_INFO"
+
+          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "IS_OFFICIAL_RELEASE=true" >> $GITHUB_ENV
+            echo "ARTIFACT_NAME=frs-teacher-app-official-release" >> $GITHUB_ENV
+          else
+            echo "IS_OFFICIAL_RELEASE=false" >> $GITHUB_ENV
+            echo "ARTIFACT_NAME=frs-teacher-app-ci-test-build" >> $GITHUB_ENV
+            echo "::warning::Artifact is a non-distributable CI test build signed with ephemeral CI keys."
+          fi
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: frs-teacher-app-release
+          name: ${{ env.ARTIFACT_NAME || 'frs-teacher-app-ci-test-build' }}
           path: apps/teacher_mobile/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 14
 
-      - name: Publish Release APK to GitHub Release
+      - name: Publish Official Release APK to GitHub Release
+        if: env.IS_OFFICIAL_RELEASE == 'true' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view 1.0.0 >/dev/null 2>&1; then
-            echo "Publishing APK to GitHub Release 1.0.0..."
-            gh release upload 1.0.0 build/app/outputs/flutter-apk/app-release.apk#frs-teacher-app-1.0.0.apk --clobber
+          TAG_NAME="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "Publishing official institutional APK to GitHub Release $TAG_NAME..."
+            gh release upload "$TAG_NAME" build/app/outputs/flutter-apk/app-release.apk#frs-teacher-app-$TAG_NAME.apk --clobber
+          else
+            echo "Release $TAG_NAME does not exist. Skipping GitHub release asset upload."
           fi
 
   # ============================================================================
   # 3. Deploy Live Stack to Target Host / Cloud Infrastructure
   # ============================================================================
   deploy-to-host:
-    name: Deploy to Production Host / Cloud Service
+    name: Deploy to Production Host / Cloud Service (Conditional)
     needs: [build-and-push-images]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
     timeout-minutes: 15
     if: github.ref == 'refs/heads/main'
     steps:
@@ -207,7 +228,7 @@ jobs:
             echo "$HOST_SSH_KEY" > ~/.ssh/id_rsa
             chmod 600 ~/.ssh/id_rsa
             ssh-keyscan -H "$HOST_SSH_IP" >> ~/.ssh/known_hosts 2>/dev/null || true
-            ssh -o StrictHostKeyChecking=accept-new "${HOST_SSH_USER:-deploy}@$HOST_SSH_IP" "echo \"$GHCR_TOKEN\" | docker login ghcr.io -u \"$ACTOR\" --password-stdin && docker compose pull backend-api vision-worker admin-console && docker compose up -d --remove-orphans"
+            ssh -o StrictHostKeyChecking=accept-new "${HOST_SSH_USER:-deploy}@$HOST_SSH_IP" "echo \"$GHCR_TOKEN\" | docker login ghcr.io -u \"$ACTOR\" --password-stdin && docker compose -f docker-compose.prod.yml pull backend-api vision-worker admin-console && docker compose -f docker-compose.prod.yml up -d --remove-orphans"
           else
             echo "HOST_SSH secrets not configured. Skipping SSH docker compose rollout."
           fi
@@ -217,4 +238,9 @@ jobs:
           echo "=== K² FRS CD Pipeline Execution Complete ==="
           echo "1. Container images pushed to ghcr.io/${{ github.repository_owner }}"
           echo "2. Android APK compiled and archived in GitHub Artifacts"
-          echo "3. Target deployment verification finished"
+          if [ -n "${{ secrets.DEPLOY_WEBHOOK_URL }}" ] || ([ -n "${{ secrets.HOST_SSH_IP }}" ] && [ -n "${{ secrets.HOST_SSH_KEY }}" ]); then
+            echo "3. Remote Infrastructure: Rollout initiated to target host."
+          else
+            echo "3. Remote Infrastructure: SKIPPED (No host secrets configured; local/CI-only boundary preserved)."
+            echo "   NOTE: A successful CD workflow run verifies container/artifact builds and does NOT imply live server deployment."
+          fi

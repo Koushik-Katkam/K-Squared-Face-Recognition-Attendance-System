@@ -2,6 +2,8 @@ import React from "react";
 import { Eye, Lock, ShieldCheck, CheckCircle2, AlertTriangle, Database } from "lucide-react";
 import { getStudents, StudentListItem } from "@/lib/api";
 
+export const dynamic = "force-dynamic";
+
 interface FrozenRosterItem {
   id: string;
   rollNumber: string;

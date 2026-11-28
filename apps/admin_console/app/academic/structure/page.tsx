@@ -3,6 +3,8 @@ import { Building2, Calendar, Layers, ShieldCheck, Database, Plus } from "lucide
 import { getDepartments, getCohorts, getTerms, DepartmentItem, CohortItem, TermItem } from "@/lib/api";
 import AcademicStructureActions from "./AcademicStructureActions";
 
+export const dynamic = "force-dynamic";
+
 export default async function AcademicStructurePage() {
   const [serverDepts, serverCohorts, serverTerms] = await Promise.all([
     getDepartments(),

@@ -6,11 +6,14 @@ Uses NIST-approved PBKDF2-HMAC-SHA256 (standard library) and PyJWT for fail-safe
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import logging
 import os
 from typing import Any, Dict, Optional
 import jwt
 from app.core.config import settings
 from app.core.errors import AuthenticationError
+
+logger = logging.getLogger(__name__)
 
 
 def hash_password(password: str) -> str:
@@ -28,7 +31,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         expected_key = bytes.fromhex(key_hex)
         computed_key = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt, 100_000)
         return hmac.compare_digest(computed_key, expected_key)
-    except Exception:
+    except (ValueError, TypeError):
         return False
 
 
@@ -48,6 +51,7 @@ def create_access_token(
     payload = {
         "sub": subject,
         "role": role,
+        "token_version": 1,
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
         "iss": settings.APP_NAME,
@@ -94,21 +98,21 @@ def init_firebase_admin() -> bool:
         elif settings.FIREBASE_PROJECT_ID:
             firebase_admin.initialize_app(options={"projectId": settings.FIREBASE_PROJECT_ID})
             return True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Firebase Admin SDK initialization failed: %s", exc)
     return False
 
 
 def verify_firebase_id_token(token: str) -> Dict[str, Any]:
     """
-    Verifies a Firebase ID token.
+    Verifies a Firebase ID token with revocation checking enabled.
     Returns decoded token dictionary with user identifier and email.
     """
     try:
         from firebase_admin import auth as fb_auth
 
         init_firebase_admin()
-        decoded = fb_auth.verify_id_token(token)
+        decoded = fb_auth.verify_id_token(token, check_revoked=True)
         return {
             "sub": decoded.get("uid"),
             "user_id": decoded.get("uid"),
@@ -137,7 +141,7 @@ def verify_token(token: str) -> Dict[str, Any]:
     # 2. Try Firebase ID token verification
     try:
         return verify_firebase_id_token(token)
-    except Exception:
-        pass
+    except AuthenticationError as fb_exc:
+        logger.debug("Token verification failed Firebase fallback: %s", fb_exc.reason_code)
 
     raise AuthenticationError("Invalid or expired authentication credentials", reason_code="TOKEN_INVALID")

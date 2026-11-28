@@ -31,10 +31,14 @@ export function purgeAdminSession(): void {
     sessionStorage.removeItem(TOKEN_KEY);
     sessionStorage.removeItem(USER_KEY);
     sessionStorage.removeItem(DIRECTORY_CACHE_KEY);
+    sessionStorage.removeItem("kucet_frs_auth_token");
+    sessionStorage.removeItem("kucet_frs_auth_user");
 
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem(USER_KEY);
     localStorage.removeItem(DIRECTORY_CACHE_KEY);
+    localStorage.removeItem("kucet_frs_auth_token");
+    localStorage.removeItem("kucet_frs_auth_user");
 
     // Broadcast logout event across browser context
     window.dispatchEvent(new Event("frs:admin:logout"));

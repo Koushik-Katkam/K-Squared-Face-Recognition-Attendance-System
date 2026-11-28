@@ -5,9 +5,11 @@ Guarded by ADMIN role. Configuration is represented as data, not code branches.
 
 from typing import List, Optional
 from fastapi import APIRouter, Depends, status, UploadFile, File
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.api.dependencies import get_current_user, get_optional_current_user, require_roles, get_correlation_id
 from app.core.database import get_db
+from app.core.errors import PermissionDeniedError
 from app.domain.enums import UserRole
 from app.domain.models.academic import User
 from app.schemas.academic import (
@@ -34,6 +36,7 @@ from app.schemas.academic import (
     FacultyAssignmentCreate,
     FacultyAssignmentResponse,
     StudentCreate,
+    StudentUpdate,
     StudentResponse,
     StudentLifecycleUpdate,
     CohortRolloverRequest,
@@ -43,6 +46,7 @@ from app.schemas.academic import (
 )
 from app.schemas.common import ResponseEnvelope
 from app.services.academic_service import AcademicService
+from app.services.ingress_service import read_upload_bounded
 
 router = APIRouter(prefix="/academic", tags=["Academic Administration"])
 
@@ -181,16 +185,16 @@ def list_offerings(
 
     offerings = AcademicService.get_offerings(db, user=current_user)
 
-    # If the user is a faculty member, filter to their actively assigned offerings
+    # If the user is a faculty member, strictly filter to their actively assigned offerings
     if current_user.role in (UserRole.FACULTY, UserRole.SUB_ADMIN) or str(current_user.role) in ("FACULTY", "SUB_ADMIN"):
         faculty = db.query(Faculty).filter_by(user_id=current_user.id).first()
-        if faculty:
+        if not faculty:
+            offerings = []
+        else:
             assigned_offering_ids = {
                 a.offering_id for a in faculty.assignments if a.is_active
             }
-            if assigned_offering_ids:
-                offerings = [o for o in offerings if o.id in assigned_offering_ids]
-                offerings = [o for o in offerings if o.id in assigned_offering_ids]
+            offerings = [o for o in offerings if o.id in assigned_offering_ids]
 
     subject_map = {s.id: s for s in db.query(Subject).all()}
     cohort_map = {c.id: c for c in db.query(Cohort).all()}
@@ -298,14 +302,14 @@ def create_student(
 @router.get("/students", response_model=ResponseEnvelope[List[StudentResponse]])
 def list_students(
     cohort_id: Optional[str] = None,
-    limit: int = 100,
+    limit: int = 200,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """
     Lists students with strict object-level authorization:
-    - Admin: institutional scope across all cohorts.
+    - Admin / Developer: institutional scope across all cohorts.
     - Faculty: scoped only to students in cohorts or enrollments assigned to the instructor.
     """
     students = AcademicService.get_students_scoped(
@@ -341,7 +345,7 @@ def seed_kucet(
 
 
 @router.post("/import/students/csv", response_model=ResponseEnvelope[dict], status_code=status.HTTP_200_OK)
-async def import_students_csv(
+def import_students_csv(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     admin_user=Depends(require_roles([UserRole.ADMIN])),
@@ -353,15 +357,19 @@ async def import_students_csv(
     """
     import csv
     import io
+    from app.domain.models.academic import Cohort
     from app.domain.models.student import Student
+    from app.api.dependencies import check_department_access
 
-    content = await file.read()
+    content = read_upload_bounded(file.file, max_bytes=5 * 1024 * 1024)
     text = content.decode("utf-8-sig")
     reader = csv.DictReader(io.StringIO(text))
 
     imported = 0
     skipped = 0
     errors = []
+    cohort_cache: dict[str, Optional[Cohort]] = {}
+    seen_rolls: set[str] = set()
 
     for row_idx, row in enumerate(reader, start=2):
         roll = (row.get("roll_number") or "").strip()
@@ -374,11 +382,24 @@ async def import_students_csv(
             skipped += 1
             continue
 
+        if cohort_id not in cohort_cache:
+            cohort_cache[cohort_id] = db.get(Cohort, cohort_id)
+        cohort = cohort_cache[cohort_id]
+        if not cohort:
+            errors.append(f"Row {row_idx}: cohort_id '{cohort_id}' not found.")
+            skipped += 1
+            continue
+        check_department_access(admin_user, cohort.department_id)
+
+        if roll in seen_rolls:
+            skipped += 1
+            continue
         existing = db.query(Student).filter_by(roll_number=roll).first()
         if existing:
             skipped += 1
             continue
 
+        seen_rolls.add(roll)
         student = Student(
             roll_number=roll,
             full_name=name,
@@ -502,5 +523,95 @@ def rollover_cohort(
         correlation_id=correlation_id,
     )
     return ResponseEnvelope(data=CohortRolloverResponse(**result), correlation_id=correlation_id)
+
+
+get_privileged_registry_user = require_roles([UserRole.DEVELOPER, UserRole.SUPER_ADMIN])
+
+
+@router.patch("/students/{student_id}", response_model=ResponseEnvelope[StudentResponse])
+def update_student_details(
+    student_id: str,
+    data: StudentUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_privileged_registry_user),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """
+    Privileged admin endpoint: updates student names, roll numbers, emails, or status.
+    Strictly restricted to DEVELOPER / SUPER_ADMIN via server-side RBAC.
+    """
+    student = AcademicService.update_student(
+        db=db,
+        student_id=student_id,
+        data=data,
+        user=current_user,
+        correlation_id=correlation_id,
+    )
+    return ResponseEnvelope(data=StudentResponse.model_validate(student), correlation_id=correlation_id)
+
+
+@router.delete("/students/{student_id}/photo", response_model=ResponseEnvelope[dict])
+def delete_student_biometric_photo(
+    student_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_privileged_registry_user),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """
+    Privileged admin endpoint: purges biometric face templates and portraits for a student.
+    Strictly restricted to DEVELOPER / SUPER_ADMIN via server-side RBAC.
+    """
+    res = AcademicService.delete_student_photo(
+        db=db,
+        student_id=student_id,
+        user=current_user,
+        correlation_id=correlation_id,
+    )
+    return ResponseEnvelope(data=res, correlation_id=correlation_id)
+
+
+@router.post("/students/{student_id}/photo", response_model=ResponseEnvelope[dict])
+def update_student_biometric_photo(
+    student_id: str,
+    photo: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_privileged_registry_user),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """
+    Privileged admin endpoint: uploads/replaces a student's biometric portrait.
+    Uploads to Cloudinary and generates multi-model embeddings (Option 1, Option 3, Fine-Tuned).
+    Strictly restricted to DEVELOPER / SUPER_ADMIN via server-side RBAC.
+    """
+    file_bytes = read_upload_bounded(photo.file)
+    res = AcademicService.update_student_photo(
+        db=db,
+        student_id=student_id,
+        file_bytes=file_bytes,
+        user=current_user,
+        correlation_id=correlation_id,
+    )
+    return ResponseEnvelope(data=res, correlation_id=correlation_id)
+
+
+@router.delete("/students/{student_id}", response_model=ResponseEnvelope[dict])
+def delete_student_record(
+    student_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_privileged_registry_user),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """
+    Privileged admin endpoint: permanently deletes a student record, face templates, and submissions.
+    Strictly restricted to DEVELOPER / SUPER_ADMIN via server-side RBAC.
+    """
+    res = AcademicService.delete_student(
+        db=db,
+        student_id=student_id,
+        user=current_user,
+        correlation_id=correlation_id,
+    )
+    return ResponseEnvelope(data=res, correlation_id=correlation_id)
+
 
 

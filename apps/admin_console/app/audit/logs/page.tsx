@@ -2,6 +2,8 @@ import React from "react";
 import { Search, Lock, Database } from "lucide-react";
 import { getAuditEvents } from "@/lib/api";
 
+export const dynamic = "force-dynamic";
+
 interface AuditLogEntry {
   id: string;
   timestamp: string;

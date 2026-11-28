@@ -19,6 +19,7 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data_prod:/var/lib/postgresql/data
+      - ./infra/postgres/init-roles.sql:/docker-entrypoint-initdb.d/init-roles.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d ${POSTGRES_DB:-frs_k2_prod}"]
       interval: 10s
@@ -42,14 +43,16 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    image: ghcr.io/katkamkoushik/k-squared-face-recognition-attendance-system/backend-api:latest
+    image: ghcr.io/${IMAGE_OWNER:-katkamkoushik}/k-squared-backend-api:${IMAGE_TAG:-latest}
     container_name: frs-k2-migration-prod
     restart: "no"
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
       SECRET_KEY: ${SECRET_KEY:?CRITICAL_SECURITY_ERROR_SECRET_KEY_MUST_BE_SET}
       ENVIRONMENT: production
     command: ["alembic", "upgrade", "head"]
@@ -63,7 +66,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    image: ghcr.io/katkamkoushik/k-squared-face-recognition-attendance-system/backend-api:latest
+    image: ghcr.io/${IMAGE_OWNER:-katkamkoushik}/k-squared-backend-api:${IMAGE_TAG:-latest}
     container_name: frs-k2-backend-api-prod
     restart: always
     security_opt:
@@ -74,7 +77,7 @@ services:
       alembic-migration:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
+      DATABASE_URL: postgresql+psycopg2://${APP_DB_USER:-k2_app}:${APP_DB_PASSWORD:-k2_app_secure_pass}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
       SECRET_KEY: ${SECRET_KEY:?CRITICAL_SECURITY_ERROR_SECRET_KEY_MUST_BE_SET}
       ENVIRONMENT: production
       PORT: 8000
@@ -85,13 +88,14 @@ services:
       LOG_FORMAT: json
       REDACT_SENSITIVE_LOGS: "true"
       MAX_UPLOAD_SIZE_MB: 15
+      ALLOWED_HOSTS: '["${APP_DOMAIN:-kucet.ac.in}","kucet.ac.in","backend-api"]'
     volumes:
       - frame_storage_prod:/data/frames
       - ./backend/models:/app/models:ro
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/liveness"]
+      test: ["CMD", "curl", "-f", "-H", "Host: ${APP_DOMAIN:-kucet.ac.in}", "http://localhost:8000/api/v1/health/liveness"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -113,7 +117,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile.worker
-    image: ghcr.io/katkamkoushik/k-squared-face-recognition-attendance-system/vision-worker:latest
+    image: ghcr.io/${IMAGE_OWNER:-katkamkoushik}/k-squared-vision-worker:${IMAGE_TAG:-latest}
     container_name: frs-k2-vision-worker-prod
     restart: always
     security_opt:
@@ -124,7 +128,7 @@ services:
       backend-api:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
+      DATABASE_URL: postgresql+psycopg2://${APP_DB_WORKER_USER:-k2_worker}:${APP_DB_WORKER_PASSWORD:-k2_worker_secure_pass}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
       SECRET_KEY: ${SECRET_KEY:?CRITICAL_SECURITY_ERROR_SECRET_KEY_MUST_BE_SET}
       ENVIRONMENT: production
       STORAGE_DIR: /data/frames
@@ -154,7 +158,9 @@ services:
     build:
       context: ./apps/admin_console
       dockerfile: Dockerfile
-    image: ghcr.io/katkamkoushik/k-squared-face-recognition-attendance-system/admin-console:latest
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
+    image: ghcr.io/${IMAGE_OWNER:-katkamkoushik}/k-squared-admin-console:${IMAGE_TAG:-latest}
     container_name: frs-k2-admin-console-prod
     restart: always
     security_opt:
@@ -163,7 +169,8 @@ services:
       backend-api:
         condition: service_healthy
     environment:
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000/api/v1}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
+      BACKEND_INTERNAL_URL: http://backend-api:8000
       NODE_ENV: production
       PORT: 3000
     ports:
@@ -181,8 +188,39 @@ services:
         max-size: "50m"
         max-file: "5"
 
+  caddy-proxy:
+    image: caddy:2-alpine
+    container_name: frs-k2-caddy-prod
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-localhost}
+      ACME_EMAIL: ${ACME_EMAIL:-admin@kucet.ac.in}
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data_prod:/data
+      - caddy_config_prod:/config
+    depends_on:
+      backend-api:
+        condition: service_healthy
+      admin-console:
+        condition: service_started
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
 volumes:
   postgres_data_prod:
     driver: local
   frame_storage_prod:
+    driver: local
+  caddy_data_prod:
+    driver: local
+  caddy_config_prod:
     driver: local

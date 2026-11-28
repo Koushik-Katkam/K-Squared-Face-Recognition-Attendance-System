@@ -1,0 +1,474 @@
+"""
+K² FRS — PostgreSQL 16 Concurrency, SKIP LOCKED, Outbox, RLS & Pool Integration Suite.
+Requires an isolated disposable PostgreSQL test URL in TEST_POSTGRES_URL.
+NEVER substitutes SQLite; skips explicitly when a PostgreSQL test server is unavailable.
+"""
+
+from datetime import date, datetime, timedelta, timezone
+import os
+from pathlib import Path
+import threading
+import uuid
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
+
+from app.core.database import build_engine
+from app.domain.enums import AttendanceStatus, JobState, JobType, SessionState, UnitStatus, UserRole
+from app.domain.models.academic import (
+    AcademicYear,
+    Cohort,
+    Department,
+    Faculty,
+    Subject,
+    SubjectOffering,
+    Term,
+    User,
+)
+from app.domain.models.attendance import AttendanceRecord
+from app.domain.models.capture import CaptureBatch, Frame
+from app.domain.models.job import VisionJob, WorkerHeartbeat
+from app.domain.models.outbox import OutboxEvent
+from app.domain.models.session import AttendanceSession, AttendanceUnit
+from app.domain.models.student import Enrollment, Student
+from app.schemas.events import EventMessage, RealtimeEventType
+from app.seeds.kucet_seed import seed_kucet_institutional_data
+from app.services.academic_service import AcademicService
+from app.services.event_broadcaster import EventBroadcaster
+from app.services.queue_service import QueueService
+
+TEST_POSTGRES_URL = os.getenv("TEST_POSTGRES_URL")
+
+pytestmark = pytest.mark.skipif(
+    not TEST_POSTGRES_URL,
+    reason="BLOCKED: Isolated PostgreSQL 16 test database unavailable (set TEST_POSTGRES_URL to execute).",
+)
+
+
+@pytest.fixture(scope="module")
+def pg_migrated_db_url():
+    """
+    Creates an isolated temporary database on the configured PostgreSQL 16 server,
+    runs full Alembic migrations to head, seeds institutional data, and drops it on teardown.
+    """
+    import psycopg2
+    from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
+    from urllib.parse import urlparse
+
+    parsed = urlparse(TEST_POSTGRES_URL)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 5432
+    user = parsed.username or "frs_local"
+    password = parsed.password or ""
+    admin_db = (parsed.path or "/postgres").lstrip("/") or "postgres"
+
+    temp_db_name = f"frs_pg_int_{uuid.uuid4().hex[:8]}"
+    admin_conn = psycopg2.connect(
+        host=host, port=port, user=user, password=password, dbname=admin_db
+    )
+    admin_conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+    cur = admin_conn.cursor()
+    cur.execute(f"CREATE DATABASE {temp_db_name};")
+    cur.close()
+    admin_conn.close()
+
+    isolated_url = f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{temp_db_name}"
+    backend_root = Path(__file__).resolve().parent.parent
+    cfg = Config(str(backend_root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_root / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", isolated_url)
+    command.upgrade(cfg, "head")
+
+    try:
+        yield isolated_url
+    finally:
+        try:
+            admin_conn = psycopg2.connect(
+                host=host, port=port, user=user, password=password, dbname=admin_db
+            )
+            admin_conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+            cur = admin_conn.cursor()
+            cur.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid != pg_backend_pid();",
+                (temp_db_name,),
+            )
+            cur.execute(f"DROP DATABASE IF EXISTS {temp_db_name} WITH (FORCE);")
+            cur.close()
+            admin_conn.close()
+        except Exception:
+            pass
+
+
+def _create_minimal_session_and_frames(db, frame_count: int = 3):
+    dept = Department(id=str(uuid.uuid4()), code=f"D{uuid.uuid4().hex[:4]}", name="Dept")
+    ay = AcademicYear(
+        id=str(uuid.uuid4()),
+        year_code=f"2026-{uuid.uuid4().hex[:4]}",
+        start_date=date(2026, 8, 1),
+        end_date=date(2027, 5, 31),
+        is_current=True,
+    )
+    db.add_all([dept, ay])
+    db.flush()
+
+    term = Term(
+        id=str(uuid.uuid4()),
+        academic_year_id=ay.id,
+        term_type="ODD",
+        start_date=date(2026, 8, 1),
+        end_date=date(2026, 12, 15),
+    )
+    cohort = Cohort(
+        id=str(uuid.uuid4()),
+        department_id=dept.id,
+        name=f"Cohort-{uuid.uuid4().hex[:4]}",
+        admission_year=2026,
+        graduation_year=2030,
+    )
+    subject = Subject(
+        id=str(uuid.uuid4()),
+        department_id=dept.id,
+        code=f"CS{uuid.uuid4().hex[:4]}",
+        name="Systems",
+    )
+    user = User(
+        id=str(uuid.uuid4()),
+        email=f"fac-{uuid.uuid4().hex[:6]}@kucet.ac.in",
+        hashed_password="hash",
+        role=UserRole.FACULTY,
+        department_id=dept.id,
+    )
+    db.add_all([term, cohort, subject, user])
+    db.flush()
+
+    fac = Faculty(
+        id=str(uuid.uuid4()),
+        user_id=user.id,
+        department_id=dept.id,
+        employee_id=f"EMP-{uuid.uuid4().hex[:6]}",
+        full_name="Faculty",
+    )
+    offering = SubjectOffering(
+        id=str(uuid.uuid4()),
+        subject_id=subject.id,
+        term_id=term.id,
+        primary_cohort_id=cohort.id,
+        section="A",
+    )
+    db.add_all([fac, offering])
+    db.flush()
+
+    session = AttendanceSession(
+        id=str(uuid.uuid4()),
+        offering_id=offering.id,
+        faculty_id=fac.id,
+        state=SessionState.CAPTURING,
+    )
+    db.add(session)
+    db.flush()
+
+    unit = AttendanceUnit(
+        id=str(uuid.uuid4()),
+        session_id=session.id,
+        unit_index=1,
+        is_conducted=True,
+        status=UnitStatus.PENDING,
+    )
+    batch = CaptureBatch(id=str(uuid.uuid4()), session_id=session.id)
+    db.add_all([unit, batch])
+    db.flush()
+
+    jobs = []
+    for idx in range(frame_count):
+        frame = Frame(
+            id=str(uuid.uuid4()),
+            batch_id=batch.id,
+            frame_index=idx,
+            content_sha256="a" * 64,
+            mime_type="image/jpeg",
+            width=640,
+            height=480,
+            storage_path=f"/tmp/frame_{idx}.jpg",
+        )
+        db.add(frame)
+        db.flush()
+        job = VisionJob(
+            id=str(uuid.uuid4()),
+            job_type=JobType.FRAME_DETECTION,
+            frame_id=frame.id,
+            session_id=session.id,
+            status=JobState.PENDING,
+            idempotency_key=f"idem-{uuid.uuid4().hex}",
+            correlation_id=f"corr-{idx}",
+        )
+        db.add(job)
+        jobs.append(job)
+
+    student = Student(
+        id=str(uuid.uuid4()),
+        roll_number=f"R{uuid.uuid4().hex[:6]}",
+        full_name="Student One",
+        cohort_id=cohort.id,
+    )
+    db.add(student)
+    db.commit()
+    return session, unit, user, student, jobs
+
+
+def test_postgresql_version_and_alembic_schema_tables(pg_migrated_db_url):
+    """Verifies real PostgreSQL 16 runtime and full SQLAlchemy Base.metadata vs Alembic schema parity."""
+    from sqlalchemy import inspect
+    from app.core.database import Base
+    import app.domain.models  # noqa: F401
+
+    engine = create_engine(pg_migrated_db_url)
+    with engine.connect() as conn:
+        ver = conn.execute(text("SELECT version()")).scalar()
+        assert "PostgreSQL 16" in ver
+        insp = inspect(conn)
+        db_tables = set(insp.get_table_names())
+        assert len(db_tables) >= 30
+        for tname, table in Base.metadata.tables.items():
+            assert tname in db_tables, f"Missing table in Alembic PG schema: {tname}"
+            db_cols = {c["name"] for c in insp.get_columns(tname)}
+            model_cols = {c.name for c in table.columns}
+            missing = model_cols - db_cols
+            assert not missing, f"Missing columns on {tname} in Alembic PG schema: {missing}"
+    engine.dispose()
+
+
+def test_postgresql_skip_locked_concurrent_job_claims_have_zero_overlap(pg_migrated_db_url):
+    """
+    Tests real PostgreSQL FOR UPDATE SKIP LOCKED concurrency:
+    Worker A holds an open transaction locking the first 2 pending jobs;
+    Worker B concurrently claims up to 5 jobs and MUST immediately receive only the remaining 2
+    without blocking or claiming any of Worker A's locked jobs.
+    """
+    engine = create_engine(pg_migrated_db_url, pool_size=5, max_overflow=0)
+    SessionMaker = sessionmaker(bind=engine)
+
+    with SessionMaker() as seed_db:
+        _, _, _, _, seeded_jobs = _create_minimal_session_and_frames(seed_db, frame_count=4)
+        seeded_ids = {j.id for j in seeded_jobs}
+
+    session_a = SessionMaker()
+    session_b = SessionMaker()
+    worker_a_ids = []
+    worker_b_ids = []
+
+    try:
+        # Worker A claims 2 jobs and holds transaction uncommitted
+        jobs_a = QueueService.claim_jobs(session_a, worker_id="worker-alpha", limit=2)
+        worker_a_ids = [j.id for j in jobs_a if j.id in seeded_ids]
+        assert len(worker_a_ids) == 2
+
+        # Worker B concurrently executes SKIP LOCKED in a separate thread/connection
+        def _run_worker_b():
+            nonlocal worker_b_ids
+            jobs_b = QueueService.claim_jobs(session_b, worker_id="worker-beta", limit=5)
+            worker_b_ids = [j.id for j in jobs_b if j.id in seeded_ids]
+
+        t = threading.Thread(target=_run_worker_b)
+        t.start()
+        t.join(timeout=5.0)
+        assert not t.is_alive(), "Worker B deadlocked or blocked despite FOR UPDATE SKIP LOCKED!"
+
+        assert len(worker_b_ids) == 2
+        assert set(worker_a_ids).isdisjoint(set(worker_b_ids))
+        assert set(worker_a_ids) | set(worker_b_ids) == seeded_ids
+
+        # Renew heartbeat & mark jobs completed on Worker A and B
+        assert QueueService.heartbeat(session_a, worker_a_ids[0], "worker-alpha") is True
+        QueueService.complete_job(session_a, worker_a_ids[0], "worker-alpha", success=True)
+        QueueService.complete_job(session_a, worker_a_ids[1], "worker-alpha", success=True)
+        session_a.commit()
+        session_b.commit()
+    finally:
+        session_a.close()
+        session_b.close()
+        engine.dispose()
+
+
+def test_postgresql_outbox_skip_locked_concurrent_delivery(pg_migrated_db_url):
+    """Verifies transactional outbox relay uses SKIP LOCKED without double-publishing."""
+    engine = create_engine(pg_migrated_db_url, pool_size=5, max_overflow=0)
+    SessionMaker = sessionmaker(bind=engine)
+    broadcaster = EventBroadcaster()
+
+    with SessionMaker() as seed_db:
+        for i in range(4):
+            ev = EventMessage(
+                event_id=str(uuid.uuid4()),
+                event_type=RealtimeEventType.SESSION_STATE_CHANGED,
+                channel="session:pg-concurrent",
+                payload={"idx": i},
+                timestamp=datetime.now(timezone.utc),
+            )
+            broadcaster._write_outbox(ev, seed_db)
+        seed_db.commit()
+
+    db_1 = SessionMaker()
+    db_2 = SessionMaker()
+    try:
+        # Hold batch=2 open in db_1 before committing
+        first_batch = broadcaster.dispatch_pending_outbox_events(db_1, batch_size=2)
+        second_batch = broadcaster.dispatch_pending_outbox_events(db_2, batch_size=5)
+        db_1.commit()
+        db_2.commit()
+        assert first_batch == 2
+        assert second_batch >= 2
+
+        remaining = db_1.query(OutboxEvent).filter(OutboxEvent.is_published == False).count()
+        assert remaining == 0
+    finally:
+        db_1.close()
+        db_2.close()
+        engine.dispose()
+
+
+def test_postgresql_sse_connection_pool_recovery_no_leak(pg_migrated_db_url):
+    """
+    Ensures repeated short-lived DB checkouts (as used by /events/stream SSE auth/replay)
+    promptly return connections to the pool under tight pool_size=2, max_overflow=0 bounds.
+    """
+    engine = build_engine(pg_migrated_db_url, pool_size=2, max_overflow=0, pool_timeout=2)
+    SessionMaker = sessionmaker(bind=engine)
+
+    try:
+        for _ in range(12):
+            db = SessionMaker()
+            try:
+                assert db.execute(text("SELECT 1")).scalar() == 1
+            finally:
+                db.close()
+
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_postgresql_worker_heartbeat_persistence(pg_migrated_db_url):
+    """Verifies WorkerHeartbeat persistence and fresh vs stale timestamp queries."""
+    engine = create_engine(pg_migrated_db_url)
+    SessionMaker = sessionmaker(bind=engine)
+    now = datetime.now(timezone.utc)
+
+    with SessionMaker() as db:
+        fresh_hb = WorkerHeartbeat(
+            worker_id=f"worker-fresh-{uuid.uuid4().hex[:6]}",
+            status="READY",
+            last_heartbeat_at=now,
+            models_verified=True,
+            detector_hash="det123",
+            recognizer_hash="rec123",
+            processed_jobs_count=42,
+        )
+        stale_hb = WorkerHeartbeat(
+            worker_id=f"worker-stale-{uuid.uuid4().hex[:6]}",
+            status="READY",
+            last_heartbeat_at=now - timedelta(minutes=5),
+            models_verified=True,
+            processed_jobs_count=10,
+        )
+        db.add_all([fresh_hb, stale_hb])
+        db.commit()
+
+        cutoff = now - timedelta(seconds=45)
+        active = db.execute(
+            select(WorkerHeartbeat).where(WorkerHeartbeat.last_heartbeat_at >= cutoff)
+        ).scalars().all()
+        active_ids = {h.worker_id for h in active}
+        assert fresh_hb.worker_id in active_ids
+        assert stale_hb.worker_id not in active_ids
+    engine.dispose()
+
+
+def test_postgresql_row_level_security_enabled_and_enforced(pg_migrated_db_url):
+    """Verifies PostgreSQL RLS is enabled on sensitive tables and unprivileged roles are blocked."""
+    engine = create_engine(pg_migrated_db_url)
+    protected_tables = {
+        "students",
+        "attendance_records",
+        "attendance_sessions",
+        "enrollment_profiles",
+        "outbox_events",
+        "worker_heartbeats",
+    }
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT tablename, rowsecurity FROM pg_tables WHERE schemaname = 'public'")
+        ).fetchall()
+        rls_map = {row[0]: bool(row[1]) for row in rows}
+        for tbl in protected_tables:
+            assert rls_map.get(tbl) is True, f"RLS not enabled on PostgreSQL table: {tbl}"
+
+        # Verify an unprivileged role without bypassrls sees zero rows under RLS
+        anon_role = f"frs_rls_probe_{uuid.uuid4().hex[:6]}"
+        conn.execute(text(f"CREATE ROLE {anon_role} NOLOGIN NOSUPERUSER NOBYPASSRLS"))
+        conn.execute(text(f"GRANT {anon_role} TO CURRENT_USER"))
+        conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {anon_role}"))
+        conn.execute(text(f"GRANT SELECT ON public.students TO {anon_role}"))
+        conn.execute(text(f"SET LOCAL ROLE {anon_role}"))
+        visible = conn.execute(text("SELECT count(*) FROM public.students")).scalar()
+        assert visible == 0
+        conn.rollback()
+    engine.dispose()
+
+
+def test_postgresql_department_isolation_and_duplicate_attendance_constraint(pg_migrated_db_url):
+    """Verifies department scoping under real PG queries and UniqueConstraint enforcement."""
+    engine = create_engine(pg_migrated_db_url)
+    SessionMaker = sessionmaker(bind=engine)
+
+    with SessionMaker() as db:
+        seed_kucet_institutional_data(db)
+        db.commit()
+
+        ece_dept = db.execute(select(Department).where(Department.code == "ECE")).scalar_one()
+        cse_dept = db.execute(select(Department).where(Department.code == "CSE")).scalar_one()
+        ece_admin = User(
+            id=str(uuid.uuid4()),
+            email=f"ece-admin-{uuid.uuid4().hex[:6]}@kucet.ac.in",
+            hashed_password="hash",
+            role=UserRole.ADMIN,
+            department_id=ece_dept.id,
+        )
+        db.add(ece_admin)
+        db.flush()
+
+        scoped_students = AcademicService.get_students_scoped(db, ece_admin, limit=100)
+        for stu in scoped_students:
+            cohort = db.get(Cohort, stu.cohort_id)
+            assert cohort.department_id == ece_dept.id
+            assert cohort.department_id != cse_dept.id
+
+        # Duplicate attendance record on same (session_id, unit_id, student_id) must fail closed in PostgreSQL
+        session, unit, fac_user, student, _ = _create_minimal_session_and_frames(db, frame_count=1)
+        rec1 = AttendanceRecord(
+            id=str(uuid.uuid4()),
+            session_id=session.id,
+            unit_id=unit.id,
+            student_id=student.id,
+            status=AttendanceStatus.PRESENT_CONFIRMED,
+            finalized_by_user_id=fac_user.id,
+        )
+        db.add(rec1)
+        db.commit()
+
+        rec2 = AttendanceRecord(
+            id=str(uuid.uuid4()),
+            session_id=session.id,
+            unit_id=unit.id,
+            student_id=student.id,
+            status=AttendanceStatus.PRESENT_CONFIRMED,
+            finalized_by_user_id=fac_user.id,
+        )
+        db.add(rec2)
+        with pytest.raises(IntegrityError) as exc_info:
+            db.commit()
+        assert "uq_attendance_ledger_unit_student" in str(exc_info.value)
+        db.rollback()
+    engine.dispose()

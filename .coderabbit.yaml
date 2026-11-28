@@ -1,0 +1,31 @@
+language: en-US
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  path_filters:
+    - "!students/**"
+    - "!ICFD_Samples/**"
+    - "!backend/models/**"
+    - "!backend/storage/**"
+    - "!uploads/**"
+    - "!**/*.onnx"
+    - "!**/*.pt"
+    - "!**/*.pth"
+    - "!**/*.db"
+    - "!**/*.sqlite*"
+    - "!**/*.jks"
+    - "!**/*.keystore"
+    - "!**/*.pem"
+    - "!**/*.key"
+    - "!**/.env"
+    - "!**/.env.*"
+    - "!**/serviceAccount*.json"
+    - "!**/*firebase*.json"
+    - "!docs/audit/remediation/sbom/**"
+    - "!.venv/**"
+    - "!apps/admin_console/.next/**"
+    - "!apps/admin_console/node_modules/**"
+    - "!apps/teacher_mobile/build/**"
+chat:
+  auto_reply: false

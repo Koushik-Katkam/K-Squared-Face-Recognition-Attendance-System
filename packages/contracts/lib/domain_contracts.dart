@@ -4,7 +4,10 @@ library;
 /// Generated from OpenAPI / FastAPI source-of-truth.
 
 enum UserRole {
+  developer,
+  superAdmin,
   admin,
+  subAdmin,
   faculty,
   student,
   operator,
@@ -360,6 +363,16 @@ class CandidateProposalItem {
   }
 
   factory CandidateProposalItem.fromJson(Map<String, dynamic> json) {
+    Map<int, AttendanceStatus> unitMap = const {};
+    if (json['unit_attendance'] is Map) {
+      final rawMap = json['unit_attendance'] as Map<String, dynamic>;
+      unitMap = rawMap.map(
+        (k, v) => MapEntry(
+          int.tryParse(k) ?? 1,
+          AttendanceStatusWireExtension.fromWire(v as String?) ?? AttendanceStatus.presentConfirmed,
+        ),
+      );
+    }
     return CandidateProposalItem(
       studentId: json['student_id'] as String,
       rollNumber: json['roll_number'] as String,
@@ -371,6 +384,7 @@ class CandidateProposalItem {
       sightedFrameIds: (json['sighted_frame_ids'] as List<dynamic>?)?.map((e) => e as String).toList() ?? const [],
       requiresManualAttention: json['requires_manual_attention'] as bool? ?? false,
       uncertaintyReason: json['uncertainty_reason'] as String?,
+      unitAttendance: unitMap,
       frameId: json['frame_id'] as String?,
       detectionId: json['detection_id'] as String?,
       matchThreshold: (json['match_threshold'] as num?)?.toDouble(),
@@ -391,12 +405,62 @@ class CandidateProposalItem {
     'sighted_frame_ids': sightedFrameIds,
     'requires_manual_attention': requiresManualAttention,
     'uncertainty_reason': uncertaintyReason,
+    'unit_attendance': unitAttendance.map((k, v) => MapEntry(k.toString(), v.toWire())),
     'frame_id': frameId,
     'detection_id': detectionId,
     'match_threshold': matchThreshold,
     'model_version': modelVersion,
     'quality_score': qualityScore,
     'is_simulated': isSimulated,
+  };
+}
+
+class UnassignedFaceObservation {
+  final String observationId;
+  final String frameId;
+  final String issueReason;
+  final String description;
+  final double qualityScore;
+  final List<double>? boundingBox;
+
+  const UnassignedFaceObservation({
+    required this.observationId,
+    required this.frameId,
+    required this.issueReason,
+    required this.description,
+    required this.qualityScore,
+    this.boundingBox,
+  });
+
+  factory UnassignedFaceObservation.fromJson(Map<String, dynamic> json) {
+    List<double>? box;
+    if (json['bounding_box'] is List) {
+      box = (json['bounding_box'] as List<dynamic>).map((e) => (e as num).toDouble()).toList();
+    } else if (json['box_x1'] != null) {
+      box = [
+        (json['box_x1'] as num).toDouble(),
+        (json['box_y1'] as num).toDouble(),
+        (json['box_x2'] as num).toDouble(),
+        (json['box_y2'] as num).toDouble(),
+      ];
+    }
+    return UnassignedFaceObservation(
+      observationId: (json['observation_id'] ?? json['evidence_id'] ?? 'OBS-UNKNOWN') as String,
+      frameId: (json['frame_id'] ?? '') as String,
+      issueReason: (json['issue_reason'] ?? json['reason'] ?? 'UNKNOWN_FACE') as String,
+      description: (json['description'] ?? 'Unassigned face observation detected by YuNet in classroom photo') as String,
+      qualityScore: (json['quality_score'] as num?)?.toDouble() ?? 0.0,
+      boundingBox: box,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'observation_id': observationId,
+    'frame_id': frameId,
+    'issue_reason': issueReason,
+    'description': description,
+    'quality_score': qualityScore,
+    'bounding_box': boundingBox,
   };
 }
 
@@ -841,6 +905,9 @@ class DemoFaceBox {
   final String? referencePhotoBase64;
   final String colorHex;
   final String badgeLabel;
+  final double? effectiveThreshold;
+  final int? faceWidthPx;
+  final int? faceHeightPx;
 
   const DemoFaceBox({
     required this.faceIndex,
@@ -859,6 +926,9 @@ class DemoFaceBox {
     this.referencePhotoBase64,
     required this.colorHex,
     required this.badgeLabel,
+    this.effectiveThreshold,
+    this.faceWidthPx,
+    this.faceHeightPx,
   });
 
   factory DemoFaceBox.fromJson(Map<String, dynamic> json) {
@@ -879,6 +949,9 @@ class DemoFaceBox {
       referencePhotoBase64: json['reference_photo_base64'] as String?,
       colorHex: json['color_hex'] as String,
       badgeLabel: json['badge_label'] as String,
+      effectiveThreshold: (json['effective_threshold'] as num?)?.toDouble(),
+      faceWidthPx: json['face_width_px'] as int?,
+      faceHeightPx: json['face_height_px'] as int?,
     );
   }
 }
@@ -892,6 +965,7 @@ class DemoStudentResult {
   final double? similarityScore;
   final String? faceCropBase64;
   final String? referencePhotoBase64;
+  final String? departmentCode;
 
   const DemoStudentResult({
     required this.studentId,
@@ -902,6 +976,7 @@ class DemoStudentResult {
     this.similarityScore,
     this.faceCropBase64,
     this.referencePhotoBase64,
+    this.departmentCode,
   });
 
   factory DemoStudentResult.fromJson(Map<String, dynamic> json) {
@@ -914,6 +989,7 @@ class DemoStudentResult {
       similarityScore: (json['similarity_score'] as num?)?.toDouble(),
       faceCropBase64: json['face_crop_base64'] as String?,
       referencePhotoBase64: json['reference_photo_base64'] as String?,
+      departmentCode: json['department_code'] as String?,
     );
   }
 }
@@ -924,10 +1000,16 @@ class DemoAnalysisResponse {
   final int presentCount;
   final int absentCount;
   final int unknownCount;
+  final int? imageWidth;
+  final int? imageHeight;
+  final String? departmentFilter;
   final List<DemoFaceBox> detectedFaces;
   final List<DemoStudentResult> attendanceGranted;
   final List<DemoStudentResult> attendanceNotGranted;
   final List<DemoFaceBox> unidentifiedFaces;
+  final String? modelId;
+  final String? modelName;
+  final int? embeddingDimension;
 
   const DemoAnalysisResponse({
     required this.totalDetectedFaces,
@@ -935,10 +1017,16 @@ class DemoAnalysisResponse {
     required this.presentCount,
     required this.absentCount,
     required this.unknownCount,
+    this.imageWidth,
+    this.imageHeight,
+    this.departmentFilter,
     required this.detectedFaces,
     required this.attendanceGranted,
     required this.attendanceNotGranted,
     required this.unidentifiedFaces,
+    this.modelId,
+    this.modelName,
+    this.embeddingDimension,
   });
 
   factory DemoAnalysisResponse.fromJson(Map<String, dynamic> json) {
@@ -948,6 +1036,9 @@ class DemoAnalysisResponse {
       presentCount: json['present_count'] as int,
       absentCount: json['absent_count'] as int,
       unknownCount: json['unknown_count'] as int,
+      imageWidth: json['image_width'] as int?,
+      imageHeight: json['image_height'] as int?,
+      departmentFilter: json['department_filter'] as String?,
       detectedFaces: (json['detected_faces'] as List)
           .map((e) => DemoFaceBox.fromJson(e as Map<String, dynamic>))
           .toList(),
@@ -960,6 +1051,9 @@ class DemoAnalysisResponse {
       unidentifiedFaces: (json['unidentified_faces'] as List)
           .map((e) => DemoFaceBox.fromJson(e as Map<String, dynamic>))
           .toList(),
+      modelId: json['model_id'] as String?,
+      modelName: json['model_name'] as String?,
+      embeddingDimension: json['embedding_dimension'] as int?,
     );
   }
 }

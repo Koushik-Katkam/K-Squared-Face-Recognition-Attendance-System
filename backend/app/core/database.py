@@ -3,7 +3,7 @@ K² FRS — Authoritative Persistence Engine & Database Session Management.
 Supports PostgreSQL (Production) and SQLite (Development & Deterministic Testing).
 """
 
-from typing import Generator
+from typing import Generator, Optional
 from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
 from app.core.config import settings
@@ -39,6 +39,32 @@ SessionLocal = sessionmaker(
     autocommit=False,
     autoflush=False,
 )
+
+
+def set_rls_session_context(
+    session: Session,
+    user_id: Optional[str] = None,
+    role: Optional[str] = None,
+    department_id: Optional[str] = None,
+    bypass_rls: bool = False,
+) -> None:
+    """Sets PostgreSQL transaction-local configuration parameters for Row-Level Security isolation."""
+    if session.bind and session.bind.dialect.name == "postgresql":
+        from sqlalchemy import text
+        session.execute(
+            text(
+                "SELECT set_config('app.current_user_id', :uid, true), "
+                "       set_config('app.current_role', :role, true), "
+                "       set_config('app.current_department_id', :dept, true), "
+                "       set_config('app.bypass_rls', :bypass, true);"
+            ),
+            {
+                "uid": str(user_id or ""),
+                "role": str(role or ""),
+                "dept": str(department_id or ""),
+                "bypass": "on" if bypass_rls else "off",
+            },
+        )
 
 
 def get_db() -> Generator[Session, None, None]:

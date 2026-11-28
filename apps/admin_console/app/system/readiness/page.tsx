@@ -2,14 +2,16 @@ import React from "react";
 import { CheckCircle2, Server, Cpu, Database, ShieldCheck, Activity } from "lucide-react";
 import { getSystemReadiness } from "@/lib/api";
 
+export const dynamic = "force-dynamic";
+
 export default async function SystemReadinessPage() {
   const telemetry = await getSystemReadiness();
   const isLive = telemetry !== null;
 
-  const apiStatus = isLive ? (telemetry.api_status || telemetry.status || "READY").toUpperCase() : "READY";
-  const dbStatus = isLive ? (telemetry.database || "CONNECTED").toUpperCase() : "CONNECTED";
-  const detectorApproved = isLive ? (telemetry.model_registry?.detector_approved ?? true) : true;
-  const recognizerApproved = isLive ? (telemetry.model_registry?.recognizer_approved ?? true) : true;
+  const apiStatus = isLive ? (telemetry.api_status || telemetry.status || "READY").toUpperCase() : "UNREACHABLE";
+  const dbStatus = isLive ? (telemetry.database || "CONNECTED").toUpperCase() : "UNAVAILABLE";
+  const detectorApproved = isLive ? Boolean(telemetry.model_registry?.detector_approved) : false;
+  const recognizerApproved = isLive ? Boolean(telemetry.model_registry?.recognizer_approved) : false;
 
   return (
     <div className="space-y-6">

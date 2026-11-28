@@ -222,9 +222,22 @@ def test_sse_endpoint_authorized_channel_with_query_token(client, seed_data, db_
         additional_claims={"email": student_user.email, "department_id": seed_data["department"].id},
     )
 
-    # Browser EventSource queries token parameter
-    response = client.get(
+    # Raw access tokens in query params must be rejected (BE-05)
+    raw_query_resp = client.get(
         f"/api/v1/events/stream?channels=user:{student_user.id}&limit=0&token={token}"
+    )
+    assert raw_query_resp.status_code == 401
+
+    # Browser EventSource exchanges Bearer token for a single-purpose 45s SSE ticket
+    ticket_resp = client.post(
+        "/api/v1/events/ticket",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert ticket_resp.status_code == 200
+    sse_ticket = ticket_resp.json()["data"]["ticket"]
+
+    response = client.get(
+        f"/api/v1/events/stream?channels=user:{student_user.id}&limit=0&ticket={sse_ticket}"
     )
     assert response.status_code == 200
     assert "text/event-stream" in response.headers["content-type"]

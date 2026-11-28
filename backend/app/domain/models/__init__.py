@@ -19,7 +19,7 @@ from app.domain.models.session import (
     SnapshotStudentItem,
 )
 from app.domain.models.capture import CaptureBatch, Frame, FaceEvidence
-from app.domain.models.job import VisionJob
+from app.domain.models.job import VisionJob, WorkerHeartbeat
 from app.domain.models.attendance import AttendanceRecord, AttendanceAppeal
 from app.domain.models.audit import CommitReceipt, AuditEvent
 from app.domain.models.outbox import OutboxEvent
@@ -49,6 +49,7 @@ __all__ = [
     "Frame",
     "FaceEvidence",
     "VisionJob",
+    "WorkerHeartbeat",
     "AttendanceRecord",
     "AttendanceAppeal",
     "CommitReceipt",

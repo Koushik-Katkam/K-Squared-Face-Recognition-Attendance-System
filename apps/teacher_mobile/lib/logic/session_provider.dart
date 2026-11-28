@@ -8,6 +8,7 @@ import '../data/models/domain_contracts.dart';
 class SessionWorkflowState {
   final String sessionId;
   final String batchId;
+  final bool isServerRegistered;
   final Map<String, dynamic>? selectedOffering;
   final int conductedUnitsCount;
   final List<Map<String, dynamic>> capturedFrames;
@@ -21,6 +22,7 @@ class SessionWorkflowState {
   const SessionWorkflowState({
     this.sessionId = '',
     this.batchId = '',
+    this.isServerRegistered = false,
     this.selectedOffering,
     this.conductedUnitsCount = 2,
     this.capturedFrames = const [],
@@ -35,6 +37,7 @@ class SessionWorkflowState {
   SessionWorkflowState copyWith({
     String? sessionId,
     String? batchId,
+    bool? isServerRegistered,
     Map<String, dynamic>? selectedOffering,
     int? conductedUnitsCount,
     List<Map<String, dynamic>>? capturedFrames,
@@ -48,6 +51,7 @@ class SessionWorkflowState {
     return SessionWorkflowState(
       sessionId: sessionId ?? this.sessionId,
       batchId: batchId ?? this.batchId,
+      isServerRegistered: isServerRegistered ?? this.isServerRegistered,
       selectedOffering: selectedOffering ?? this.selectedOffering,
       conductedUnitsCount: conductedUnitsCount ?? this.conductedUnitsCount,
       capturedFrames: capturedFrames ?? this.capturedFrames,
@@ -62,7 +66,11 @@ class SessionWorkflowState {
 }
 
 final apiProvider = Provider<FrsApiService>((ref) => FrsApiService());
-final offlineSyncJournalProvider = ChangeNotifierProvider<OfflineSyncJournal>((ref) => OfflineSyncJournal());
+final offlineSyncJournalProvider = ChangeNotifierProvider<OfflineSyncJournal>((ref) {
+  final file = OfflineSyncJournal.defaultJournalFile();
+  final storage = EncryptedFileJournalStorage(file);
+  return OfflineSyncJournal(storage: storage);
+});
 
 class SessionNotifier extends Notifier<SessionWorkflowState> {
   FrsApiService get _api => ref.read(apiProvider);
@@ -75,18 +83,19 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
 
   Future<void> selectOffering(Map<String, dynamic> offering) async {
     const uuid = Uuid();
-    final newSessionId = 'SES-${uuid.v4().substring(0, 8).toUpperCase()}';
+    final draftSessionId = 'DRAFT-LOCAL-${uuid.v4().substring(0, 8).toUpperCase()}';
     final newBatchId = 'BAT-${uuid.v4().substring(0, 8).toUpperCase()}';
 
+    // Explicitly mark pending offline draft until authoritative backend registers the session
     state = state.copyWith(
-      sessionId: newSessionId,
+      sessionId: draftSessionId,
       batchId: newBatchId,
+      isServerRegistered: false,
       selectedOffering: offering,
-      state: SessionState.rosterFrozen,
+      state: SessionState.draft,
       errorMessage: null,
     );
 
-    // Register session on control-plane
     final offeringId = (offering['id'] ?? offering['offeringId']) as String? ?? 'OFF-CS401-2026';
     try {
       final serverId = await _api.createSession(
@@ -94,11 +103,24 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
         plannedUnits: state.conductedUnitsCount,
       );
       if (serverId != null && serverId.isNotEmpty) {
-        state = state.copyWith(sessionId: serverId);
+        state = state.copyWith(
+          sessionId: serverId,
+          isServerRegistered: true,
+          state: SessionState.rosterFrozen,
+          errorMessage: null,
+        );
+      } else {
+        state = state.copyWith(
+          isServerRegistered: false,
+          state: SessionState.draft,
+          errorMessage: 'Pending offline draft: authoritative server did not return a registered session ID.',
+        );
       }
     } catch (e) {
       state = state.copyWith(
-        errorMessage: 'Server session registration warning: ${e.toString().replaceFirst('Exception: ', '')}',
+        isServerRegistered: false,
+        state: SessionState.draft,
+        errorMessage: 'Pending offline draft (${e.toString().replaceFirst('Exception: ', '')}). Reconnect before online photo upload.',
       );
     }
   }
@@ -150,6 +172,24 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
     );
 
     try {
+      if (!state.isServerRegistered || state.sessionId.startsWith('DRAFT-LOCAL-')) {
+        final offeringId = (state.selectedOffering?['id'] ?? state.selectedOffering?['offeringId']) as String?;
+        if (offeringId == null || offeringId.isEmpty) {
+          throw Exception('Pending offline draft: select an offering with server connectivity first.');
+        }
+        final serverId = await _api.createSession(
+          offeringId: offeringId,
+          plannedUnits: state.conductedUnitsCount,
+        );
+        if (serverId == null || serverId.isEmpty) {
+          throw Exception('Pending offline draft: server session registration required before uploading frames.');
+        }
+        state = state.copyWith(
+          sessionId: serverId,
+          isServerRegistered: true,
+        );
+      }
+
       // 1. Upload every frame's real image bytes
       for (int i = 0; i < state.capturedFrames.length; i++) {
         final frame = state.capturedFrames[i];
@@ -346,16 +386,20 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
       }
     } catch (e) {
       final err = e.toString().replaceFirst('Exception: ', '');
+      final activeAccountId = _api.currentUserId ?? 'FACULTY-KUCET';
+      final candidatesPayload = state.candidates.map((c) => c.toJson()).toList();
+
       _journal.enqueueMutation(
         QueuedMutation(
           id: 'MUT-${uuid.v4().substring(0, 8).toUpperCase()}',
           mutationType: 'SESSION_COMMIT',
-          accountId: 'FACULTY-KUCET',
+          accountId: activeAccountId,
           sessionId: state.sessionId,
           idempotencyKey: idempotencyKey,
           payload: {
             'session_id': state.sessionId,
             'conducted_units_count': state.conductedUnitsCount,
+            'candidates': candidatesPayload,
           },
           createdAt: DateTime.now(),
         ),
@@ -367,16 +411,20 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
       return null;
     }
 
+    final activeAccountId = _api.currentUserId ?? 'FACULTY-KUCET';
+    final candidatesPayload = state.candidates.map((c) => c.toJson()).toList();
+
     _journal.enqueueMutation(
       QueuedMutation(
         id: 'MUT-${uuid.v4().substring(0, 8).toUpperCase()}',
         mutationType: 'SESSION_COMMIT',
-        accountId: 'FACULTY-KUCET',
+        accountId: activeAccountId,
         sessionId: state.sessionId,
         idempotencyKey: idempotencyKey,
         payload: {
           'session_id': state.sessionId,
           'conducted_units_count': state.conductedUnitsCount,
+          'candidates': candidatesPayload,
         },
         createdAt: DateTime.now(),
       ),
@@ -390,16 +438,25 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
   }
 
   Future<int> syncOfflineJournal() async {
-    final pending = _journal.getPendingMutationsForAccount('FACULTY-KUCET');
+    final activeAccountId = _api.currentUserId ?? 'FACULTY-KUCET';
+    final pending = _journal.getPendingMutationsForAccount(activeAccountId);
     int syncedCount = 0;
     for (final mutation in pending) {
       if (mutation.mutationType == 'SESSION_COMMIT') {
         try {
+          List<CandidateProposalItem> commitCandidates = state.candidates;
+          if (mutation.payload['candidates'] is List) {
+            final rawList = mutation.payload['candidates'] as List;
+            commitCandidates = rawList
+                .map((item) => CandidateProposalItem.fromJson(item as Map<String, dynamic>))
+                .toList();
+          }
+
           final serverReceipt = await _api.commitSession(
             sessionId: mutation.sessionId,
             idempotencyKey: mutation.idempotencyKey,
             conductedUnitsCount: mutation.payload['conducted_units_count'] as int? ?? state.conductedUnitsCount,
-            candidates: state.candidates,
+            candidates: commitCandidates,
           );
           if (serverReceipt != null) {
             _journal.markSynced(mutation.id);

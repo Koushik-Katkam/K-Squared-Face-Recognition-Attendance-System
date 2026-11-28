@@ -5,6 +5,7 @@ and cryptographic/physical purging of raw classroom photo frames.
 """
 
 from datetime import datetime, timezone, timedelta
+import logging
 import os
 from typing import Optional, List
 from sqlalchemy import select, func, and_
@@ -24,6 +25,9 @@ from app.schemas.governance import (
     ConsentToggleRequest,
     GovernanceSummaryResponse,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def utc_now() -> datetime:
@@ -65,8 +69,8 @@ class GovernanceService:
             if path and not path.startswith("[PURGED") and os.path.exists(path):
                 try:
                     total_bytes += os.path.getsize(path)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    logger.warning("Failed to stat frame file size during governance summary: %s", exc)
 
         return GovernanceSummaryResponse(
             total_students=total_students,
@@ -127,17 +131,26 @@ class GovernanceService:
         purged_count = 0
 
         for frame in target_frames:
+            deleted_ok = True
             if frame.storage_path and not frame.storage_path.startswith("[PURGED"):
-                if os.path.exists(frame.storage_path):
+                if frame.storage_path.startswith("http://") or frame.storage_path.startswith("https://"):
+                    from app.services.storage_service import CloudinaryStorageService
+                    deleted_ok = CloudinaryStorageService.delete_image(frame.storage_path)
+                    if not deleted_ok:
+                        logger.warning("Failed to delete remote Cloudinary frame during purge: %s", frame.id)
+                elif os.path.exists(frame.storage_path):
                     try:
                         file_size = os.path.getsize(frame.storage_path)
                         os.unlink(frame.storage_path)
                         freed_bytes += file_size
-                    except OSError:
-                        pass
-                frame.storage_path = f"[PURGED_AT_{now.isoformat()}]"
-            frame.status = "PURGED"
-            purged_count += 1
+                    except OSError as exc:
+                        deleted_ok = False
+                        logger.warning("Failed to unlink frame file during retention purge: %s", exc)
+                if deleted_ok:
+                    frame.storage_path = f"[PURGED_AT_{now.isoformat()}]"
+            if deleted_ok:
+                frame.status = "PURGED"
+                purged_count += 1
 
         # Emit append-only AuditEvent
         audit = AuditEvent(

@@ -13,6 +13,7 @@ import {
   ShieldAlert,
   RefreshCw,
   Camera,
+  Database,
 } from "lucide-react";
 import { getAdminDashboardMetrics, AdminDashboardMetrics, getStoredUser } from "@/lib/api";
 import { getStoredAdminToken } from "@/lib/session";
@@ -104,8 +105,15 @@ export default function AdminDashboardPage() {
             <span>Student Portal</span>
           </Link>
           <Link
-            href="/demo"
+            href="/students"
             className="inline-flex items-center space-x-2 px-4 py-2 rounded-lg text-sm font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors shadow-xs"
+          >
+            <Database className="w-4 h-4" />
+            <span>Developer Database Control</span>
+          </Link>
+          <Link
+            href="/demo"
+            className="inline-flex items-center space-x-2 px-4 py-2 rounded-lg text-sm font-semibold bg-slate-800 text-white hover:bg-slate-900 transition-colors shadow-xs"
           >
             <Camera className="w-4 h-4" />
             <span>Demo Face Visualizer</span>
@@ -116,6 +124,37 @@ export default function AdminDashboardPage() {
           >
             <ShieldAlert className="w-4 h-4 text-institutional-gold" />
             <span>Biometric Queue</span>
+            <ArrowUpRight className="w-4 h-4" />
+          </Link>
+        </div>
+      </div>
+
+      {/* Privileged Registry Control Notice */}
+      <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+        <div className="flex items-start space-x-3">
+          <div className="p-2.5 rounded-xl bg-institutional-navy text-white shadow-xs shrink-0 mt-0.5">
+            <Database className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="flex items-center space-x-2">
+              <h2 className="font-bold text-sm text-institutional-navy">
+                Student Biometric & Enrollment Registry
+              </h2>
+              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-slate-200 text-slate-800 border border-slate-300">
+                RBAC Protected
+              </span>
+            </div>
+            <p className="text-xs text-slate-600 mt-1 max-w-2xl leading-relaxed">
+              Authoritative student directory and consent-governed biometric templates. Administrative changes are restricted by server-side department isolation and super-admin audit controls.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center space-x-3 shrink-0">
+          <Link
+            href="/students"
+            className="inline-flex items-center space-x-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-institutional-navy text-white hover:bg-institutional-navy/90 transition-all shadow-sm"
+          >
+            <span>Open Student Registry</span>
             <ArrowUpRight className="w-4 h-4" />
           </Link>
         </div>

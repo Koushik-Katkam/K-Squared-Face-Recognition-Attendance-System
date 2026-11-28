@@ -1,0 +1,25 @@
+# Privacy & biometric exclusions for Sentry CLI / SDK artifact uploads
+students/
+ICFD_Samples/
+backend/models/
+backend/storage/
+uploads/
+*.onnx
+*.pt
+*.pth
+*.db
+*.sqlite
+*.sqlite3
+*.jks
+*.keystore
+*.pem
+*.key
+.env
+.env.*
+!.env*.example
+*serviceAccount*.json
+*firebase*.json
+.venv/
+apps/admin_console/.next/
+apps/admin_console/node_modules/
+apps/teacher_mobile/build/

@@ -290,9 +290,9 @@ def seed_kucet_institutional_data(db: Session) -> Dict[str, Any]:
             if fac:
                 faculty_map[f_data["emp_id"]] = fac
 
-    # 4b. Seed Administrative Users for 5-Tier RBAC Testing
-    seed_dev_pw = get_seed_password("SEED_DEVELOPER_PASSWORD", "KucetDev@2026")
-    seed_admin_pw = get_seed_password("SEED_ADMIN_PASSWORD", "KucetAdmin@2026")
+    # 4b. Seed Administrative Users for 5-Tier RBAC Testing (never hardcode default dev secret strings)
+    seed_dev_pw = get_seed_password("SEED_DEVELOPER_PASSWORD", secrets.token_urlsafe(24))
+    seed_admin_pw = get_seed_password("SEED_ADMIN_PASSWORD", secrets.token_urlsafe(24))
     admin_accounts = [
         {"email": "developer@frs.kucet.ac.in", "role": UserRole.DEVELOPER, "dept": None, "pw": seed_dev_pw},
         {"email": "hod.cse@kucet.ac.in", "role": UserRole.ADMIN, "dept": "CSE", "pw": seed_admin_pw},
@@ -315,6 +315,8 @@ def seed_kucet_institutional_data(db: Session) -> Dict[str, Any]:
         else:
             adm_user.role = adm["role"]
             adm_user.department_id = adm_dept_id
+            adm_user.hashed_password = hash_password(adm["pw"])
+            adm_user.is_active = True
             db.flush()
 
     # 5. Subjects

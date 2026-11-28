@@ -252,6 +252,7 @@ def test_all_domain_models_registered_in_base_metadata():
         "terms",
         "users",
         "vision_jobs",
+        "worker_heartbeats",
     }
     assert expected_tables == table_names, f"Difference: {expected_tables ^ table_names}"
 
@@ -314,15 +315,31 @@ def test_postgresql_live_daemon_or_explicit_environment_skip():
     from alembic.config import Config
     from alembic import command
 
-    # Try connecting to discovered port 5433 or standard port 5432
+    from urllib.parse import urlparse
+
+    # Prefer explicit TEST_POSTGRES_URL if set, else check known local candidates
     target_port = None
     target_user = None
     target_pass = None
+    target_admin_db = "postgres"
 
-    candidates = [
+    candidates = []
+    explicit_pg = os.getenv("TEST_POSTGRES_URL")
+    if explicit_pg:
+        parsed = urlparse(explicit_pg)
+        if parsed.hostname and parsed.username:
+            candidates.append((
+                parsed.port or 5432,
+                parsed.username,
+                parsed.password or "",
+                (parsed.path or "/postgres").lstrip("/") or "postgres",
+            ))
+
+    candidates.extend([
+        (5432, "frs_local", "frs_local_test_pw", "frs_k2_test"),
         (5433, "frs_user", "frs_dev_password", "postgres"),
         (5432, "postgres", "postgres_dev_password", "postgres"),
-    ]
+    ])
 
     for port, user, password, db in candidates:
         try:
@@ -338,6 +355,7 @@ def test_postgresql_live_daemon_or_explicit_environment_skip():
             target_port = port
             target_user = user
             target_pass = password
+            target_admin_db = db
             break
         except Exception:
             continue
@@ -355,7 +373,7 @@ def test_postgresql_live_daemon_or_explicit_environment_skip():
         port=target_port,
         user=target_user,
         password=target_pass,
-        dbname="postgres",
+        dbname=target_admin_db,
     )
     admin_conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
     admin_cur = admin_conn.cursor()
@@ -425,7 +443,7 @@ def test_postgresql_live_daemon_or_explicit_environment_skip():
                 port=target_port,
                 user=target_user,
                 password=target_pass,
-                dbname="postgres",
+                dbname=target_admin_db,
             )
             admin_conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
             admin_cur = admin_conn.cursor()

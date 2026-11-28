@@ -18,10 +18,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM base AS builder
 WORKDIR /app
 
-COPY pyproject.toml README.md ./
+COPY requirements.lock pyproject.toml README.md ./
 COPY app ./app
 RUN pip install --upgrade pip && \
-    pip install .
+    pip install --no-cache-dir -r requirements.lock && \
+    pip install --no-cache-dir --no-deps .
 
 # Stage 2: Final runner
 FROM base AS runner
@@ -29,7 +30,10 @@ WORKDIR /app
 
 COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
-COPY . .
+COPY app ./app
+COPY models ./models
+COPY alembic ./alembic
+COPY alembic.ini ./alembic.ini
 
 # Run as non-root user with shared frame & enrollment storage permissions
 RUN mkdir -p /data/frames /data/enrollments /app/models && \
@@ -39,5 +43,7 @@ USER appuser
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:create_application", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+ENV FORWARDED_ALLOW_IPS="127.0.0.1,172.16.0.0/12,10.0.0.0/8"
+
+CMD ["sh", "-c", "uvicorn app.main:create_application --factory --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=\"${FORWARDED_ALLOW_IPS}\""]
 

@@ -110,24 +110,7 @@ def downgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
 
-    if bind.dialect.name == "postgresql":
-        # Restore policies only if target roles exist in PostgreSQL catalog
-        anon_table_sqls = "\n                    ".join([
-            f"CREATE POLICY anon_select ON public.{table} FOR SELECT TO anon USING (true);"
-            for table in SENSITIVE_ANON_TABLES
-        ])
-        op.execute(f"""
-            DO $$
-            BEGIN
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
-                    {anon_table_sqls}
-                END IF;
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
-                    CREATE POLICY authenticated_select ON public.student_data_corrections
-                    FOR SELECT TO authenticated USING (true);
-                END IF;
-            END $$;
-        """)
+    # DB-03: Never restore permissive anon_select / authenticated_select policies on rollback.
 
     user_indexes = [idx["name"] for idx in inspector.get_indexes("users")]
     if "ix_users_student_id" in user_indexes:

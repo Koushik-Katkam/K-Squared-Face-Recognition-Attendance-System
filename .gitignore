@@ -26,6 +26,9 @@ desktop.ini
 *.key
 *.cert
 *.p12
+*.jks
+*.keystore
+**/android/key.properties
 *firebase*.json
 *serviceAccount*.json
 serviceAccountKey.json
@@ -59,6 +62,8 @@ apps/admin_console/dist/
 .packages
 .pub-cache/
 .pub/
+.kucet_offline/
+*.enc
 /build/
 **/build/
 *.dill
@@ -148,13 +153,34 @@ docs/operations/kucet_faculty_coordinators_list.md
 # Model Weights & Binary Artifacts (Stored outside source control per P0.2)
 # ==============================================================================
 *.onnx
+*.pt
 backend/models/*.onnx
 /models/
+checkpoints/
+research/**/checkpoints/
 
 # ==============================================================================
 # Kaggle Workspaces & Notebooks (Stored locally / untracked per user direction)
 # ==============================================================================
 kaggle/
+
+# ==============================================================================
+# Local Private Galleries & Readonly Research Notes
+# ==============================================================================
+students/
+README only.md
+README\ only.md
+K2_FRS_V8_Production_Upgrade_Blueprint.md
+scratch_real_detections.json
+
+# ==============================================================================
+# Rust Build Outputs & Compiled Binaries
+# ==============================================================================
+target/
+**/target/
+*.exe
+
+
 
 
 

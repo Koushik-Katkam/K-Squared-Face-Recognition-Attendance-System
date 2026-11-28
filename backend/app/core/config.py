@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 from typing import List, Literal, Optional
 from urllib.parse import urlsplit, urlunsplit
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _default_db_path = Path(tempfile.gettempdir()) / "frs_dev.db"
@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     ENVIRONMENT: Literal["development", "staging", "production", "test"] = "development"
     DEBUG: bool = False
     API_V1_STR: str = "/api/v1"
+    DEMO_ENABLED: bool = Field(
+        default=True,
+        description="Enable demo routes. Disabled by default in production; enabled only for dev/test",
+    )
 
     # Server binding
     HOST: str = "0.0.0.0"
@@ -44,14 +48,12 @@ class Settings(BaseSettings):
     ALLOWED_ORIGINS: List[str] = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
-        "https://k-squared-face-recognition-attendance-system-6rnfk44y10.vercel.app",
-        "https://straddle-deflate-footwear.ngrok-free.dev",
     ]
     ALLOWED_HOSTS: List[str] = [
         "localhost",
         "127.0.0.1",
+        "backend-api",
         "kucet.ac.in",
-        "straddle-deflate-footwear.ngrok-free.dev",
     ]
 
     # Security & Tokens
@@ -73,9 +75,9 @@ class Settings(BaseSettings):
     DATABASE_POOL_RECYCLE: int = 1800
     DATABASE_POOL_PRE_PING: bool = True
 
-    # Supabase Cloud Persistence & Auth Integration
-    SUPABASE_URL: Optional[str] = "https://hzqbgkdhxcnyakjjbjas.supabase.co"
-    SUPABASE_KEY: Optional[str] = "sb_publishable_-7c2WIgh_dbXIewd-7-BAA_EDWdSiqZ"
+    # Supabase Cloud Persistence & Auth Integration (optional, configured strictly via env)
+    SUPABASE_URL: Optional[str] = None
+    SUPABASE_KEY: Optional[str] = None
     SUPABASE_SECRET_KEY: Optional[str] = Field(
         default=None,
         description="Supabase Service Role Secret Key (configured via environment, never hardcoded in source)",
@@ -115,6 +117,9 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "text"
     REDACT_SENSITIVE_LOGS: bool = True
+    LANGFUSE_PUBLIC_KEY: Optional[str] = None
+    LANGFUSE_SECRET_KEY: Optional[str] = None
+    LANGFUSE_BASE_URL: Optional[str] = None
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -157,12 +162,12 @@ class Settings(BaseSettings):
     @field_validator("SECRET_KEY")
     @classmethod
     def validate_secret_key(cls, v: str, info) -> str:
-        """Enforce strict fail-closed check for secret key in production."""
+        """Enforce strict fail-closed check for secret key in production and staging."""
         env = info.data.get("ENVIRONMENT", "development")
-        if env == "production":
+        if env in ("production", "staging"):
             if "insecure" in v.lower() or len(v) < 32:
                 raise ValueError(
-                    "CRITICAL SECURITY FAILURE: In production mode, SECRET_KEY must be a cryptographically strong secret of at least 32 characters."
+                    f"CRITICAL SECURITY FAILURE: In {env} mode, SECRET_KEY must be a cryptographically strong secret of at least 32 characters."
                 )
         return v
 
@@ -176,6 +181,22 @@ class Settings(BaseSettings):
                 "CRITICAL SECURITY CONFIGURATION: Wildcard '*' in ALLOWED_HOSTS is strictly forbidden in production mode. Specify explicit domain hostnames."
             )
         return v
+
+    @model_validator(mode="after")
+    def validate_production_boundaries(self):
+        """Enforce production/staging security constraints: disable demo routes and scrub dev tunnels/loopbacks."""
+        if self.ENVIRONMENT in ("production", "staging"):
+            if self.ENVIRONMENT == "production":
+                self.DEMO_ENABLED = False
+            self.ALLOWED_ORIGINS = [
+                orig for orig in self.ALLOWED_ORIGINS
+                if not orig.endswith(".ngrok-free.dev") and "localhost" not in orig and "127.0.0.1" not in orig
+            ]
+            self.ALLOWED_HOSTS = [
+                h for h in self.ALLOWED_HOSTS
+                if not h.endswith(".ngrok-free.dev") and h not in ("localhost", "127.0.0.1", "0.0.0.0")
+            ] or ["kucet.ac.in"]
+        return self
 
 
 settings = Settings()

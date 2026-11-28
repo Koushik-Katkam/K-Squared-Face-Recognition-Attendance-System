@@ -10,7 +10,7 @@ from app.core.errors import PermissionDeniedError
 from app.domain.models.academic import Faculty
 from app.schemas.capture import FrameUploadResponse
 from app.schemas.common import ResponseEnvelope
-from app.services.ingress_service import IngressService
+from app.services.ingress_service import IngressService, read_upload_bounded
 from app.services.session_service import SessionService
 
 router = APIRouter(prefix="/sessions", tags=["Photo Ingress & Batches"])
@@ -46,7 +46,7 @@ def upload_frame(
             reason_code="FACULTY_MISMATCH",
         )
 
-    raw_bytes = file.file.read()
+    raw_bytes = read_upload_bounded(file.file)
     frame = IngressService.process_frame_upload(
         db=db,
         session_id=session_id,
