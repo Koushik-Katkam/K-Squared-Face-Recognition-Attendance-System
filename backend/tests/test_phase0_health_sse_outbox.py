@@ -50,15 +50,19 @@ def test_sse_releases_db_session_before_streaming_and_supports_ticket(db_session
     assert len(closed_flags) >= 1
 
 
-def test_readiness_fails_closed_for_missing_or_stale_worker_and_corrupted_models(db_session: Session):
+def test_readiness_fails_closed_for_missing_or_stale_worker_and_corrupted_models(db_session: Session, tmp_path):
     reset_health_model_cache()
     app = create_application()
     app.dependency_overrides[get_db] = lambda: db_session
     client = TestClient(app)
 
     orig_env = settings.ENVIRONMENT
+    orig_provider = settings.IMAGE_STORAGE_PROVIDER
+    orig_storage = settings.STORAGE_DIR
     try:
         settings.ENVIRONMENT = "production"
+        settings.IMAGE_STORAGE_PROVIDER = "local"
+        settings.STORAGE_DIR = str(tmp_path / "frames")
 
         # 1. Missing worker heartbeat & unseeded registry -> 503 DEGRADED
         res_no_worker = client.get("/api/v1/health/readiness")
@@ -99,6 +103,8 @@ def test_readiness_fails_closed_for_missing_or_stale_worker_and_corrupted_models
             assert res_bad_hash.json()["data"]["models_runtime"]["runtime_ready"] is False
     finally:
         settings.ENVIRONMENT = orig_env
+        settings.IMAGE_STORAGE_PROVIDER = orig_provider
+        settings.STORAGE_DIR = orig_storage
         reset_health_model_cache()
 
 
