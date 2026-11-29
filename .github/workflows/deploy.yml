@@ -153,13 +153,31 @@ jobs:
           fi
           echo "Release APK generated successfully: $(ls -lh $APK_FILE)"
 
-          # Authoritative apksigner verification (v1, v2, v3, v4 schemes) (NEW-04)
+          # Authoritative apksigner verification (v1, v2, v3, v4 schemes) (NEW-04, NEW-21)
           APKSIGNER=$(find $ANDROID_HOME/build-tools -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ] && command -v apksigner >/dev/null 2>&1; then
+            APKSIGNER=$(command -v apksigner)
+          fi
+
           if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
             echo "Executing apksigner verification ($APKSIGNER)..."
-            "$APKSIGNER" verify --verbose --print-certs "$APK_FILE"
+            CERT_OUTPUT=$("$APKSIGNER" verify --verbose --print-certs "$APK_FILE")
+            echo "$CERT_OUTPUT"
+
+            # Verify institutional signer certificate fingerprint if configured
+            if [ -n "${{ secrets.EXPECTED_SIGNER_SHA256 }}" ]; then
+              if echo "$CERT_OUTPUT" | grep -qi "${{ secrets.EXPECTED_SIGNER_SHA256 }}"; then
+                echo "✓ Institutional certificate SHA-256 fingerprint matched."
+              else
+                echo "::error::Signer certificate fingerprint mismatch! Expected: ${{ secrets.EXPECTED_SIGNER_SHA256 }}"
+                exit 1
+              fi
+            fi
+          elif [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "::error::Official production releases require apksigner to verify signature integrity. keytool fallback is forbidden."
+            exit 1
           else
-            echo "Falling back to keytool certificate inspection..."
+            echo "::warning::apksigner not found; inspect certificate via keytool for ephemeral CI validation."
             keytool -printcert -jarfile "$APK_FILE"
           fi
 

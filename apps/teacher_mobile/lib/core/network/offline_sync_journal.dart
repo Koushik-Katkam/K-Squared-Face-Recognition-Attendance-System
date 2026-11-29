@@ -136,6 +136,9 @@ class FileJournalStorage implements JournalStorage {
 
 /// Key provider interface for hardware keystore / secure storage key isolation (NEW-19).
 abstract class JournalKeyProvider {
+  Future<String?> readKey();
+  Future<void> writeKey(String key);
+  Future<void> deleteKey();
   String? readKeySync();
   void writeKeySync(String key);
   void deleteKeySync();
@@ -152,10 +155,24 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
       : _storage = storage ?? const FlutterSecureStorage(),
         _cachedKey = initialKey;
 
+  static Future<SecureStorageJournalKeyProvider> create({FlutterSecureStorage? storage}) async {
+    final s = storage ?? const FlutterSecureStorage();
+    var key = await s.read(key: _storageKey);
+    if (key == null || key.length < 32) {
+      key = EncryptedFileJournalStorage.generateEphemeralSecureKey();
+      await s.write(key: _storageKey, value: key);
+    }
+    return SecureStorageJournalKeyProvider(storage: s, initialKey: key);
+  }
+
   @override
   String? readKeySync() => _cachedKey;
 
-  Future<String?> loadFromKeystore() async {
+  @override
+  Future<String?> readKey() async {
+    if (_cachedKey != null && _cachedKey!.length >= 32) {
+      return _cachedKey;
+    }
     _cachedKey = await _storage.read(key: _storageKey);
     return _cachedKey;
   }
@@ -163,13 +180,33 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
   @override
   void writeKeySync(String key) {
     _cachedKey = key;
-    _storage.write(key: _storageKey, value: key);
+    try {
+      _storage.write(key: _storageKey, value: key).catchError((_) {});
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> writeKey(String key) async {
+    _cachedKey = key;
+    try {
+      await _storage.write(key: _storageKey, value: key);
+    } catch (_) {}
   }
 
   @override
   void deleteKeySync() {
     _cachedKey = null;
-    _storage.delete(key: _storageKey);
+    try {
+      _storage.delete(key: _storageKey).catchError((_) {});
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> deleteKey() async {
+    _cachedKey = null;
+    try {
+      await _storage.delete(key: _storageKey);
+    } catch (_) {}
   }
 }
 
@@ -181,7 +218,7 @@ class EncryptedFileJournalStorage implements JournalStorage {
   final File? keyFile;
   final JournalKeyProvider? keyProvider;
 
-  static String _generateEphemeralSecureKey() {
+  static String generateEphemeralSecureKey() {
     final random = Random.secure();
     final bytes = Uint8List(32);
     for (int i = 0; i < 32; i++) {
@@ -193,39 +230,44 @@ class EncryptedFileJournalStorage implements JournalStorage {
   static String _resolveOrGeneratePersistentKey(
     File journalFile,
     File? customKeyFile,
-    JournalKeyProvider? provider,
-  ) {
+    JournalKeyProvider? provider, {
+    bool allowKeyFileFallback = false,
+  }) {
     // 1. Prefer Hardware Keystore Key Provider if available (NEW-19)
     if (provider != null) {
       final existingFromProvider = provider.readKeySync();
       if (existingFromProvider != null && existingFromProvider.length >= 32) {
         return existingFromProvider;
       }
-      final newKey = _generateEphemeralSecureKey();
+      final newKey = generateEphemeralSecureKey();
       provider.writeKeySync(newKey);
       return newKey;
     }
 
-    // 2. Custom companion key file (for isolated test harnesses)
-    try {
+    // 2. Custom companion key file strictly when explicitly requested
+    if (customKeyFile != null || allowKeyFileFallback) {
       final kFile = customKeyFile ?? File('${journalFile.path}.key');
-      if (kFile.existsSync()) {
-        final existing = kFile.readAsStringSync().trim();
-        if (existing.isNotEmpty && existing.length >= 32) {
-          return existing;
+      try {
+        if (kFile.existsSync()) {
+          final existing = kFile.readAsStringSync().trim();
+          if (existing.isNotEmpty && existing.length >= 32) {
+            return existing;
+          }
         }
+        final newKey = generateEphemeralSecureKey();
+        final parentDir = kFile.parent;
+        if (!parentDir.existsSync()) {
+          parentDir.createSync(recursive: true);
+        }
+        kFile.writeAsStringSync(newKey, flush: true);
+        return newKey;
+      } catch (e) {
+        debugPrint('Failed to resolve test harness custom key: $e');
       }
-      final newKey = _generateEphemeralSecureKey();
-      final parentDir = kFile.parent;
-      if (!parentDir.existsSync()) {
-        parentDir.createSync(recursive: true);
-      }
-      kFile.writeAsStringSync(newKey, flush: true);
-      return newKey;
-    } catch (e) {
-      debugPrint('Failed to resolve persistent journal key: $e');
-      return _generateEphemeralSecureKey();
     }
+
+    // 3. In-memory ephemeral key: Plaintext companion key files on disk are strictly eliminated by default
+    return generateEphemeralSecureKey();
   }
 
   EncryptedFileJournalStorage(
@@ -233,9 +275,15 @@ class EncryptedFileJournalStorage implements JournalStorage {
     String? secretKey,
     this.keyFile,
     this.keyProvider,
+    bool allowKeyFileFallback = false,
   }) : secretKey = (secretKey != null && secretKey.isNotEmpty)
             ? secretKey
-            : _resolveOrGeneratePersistentKey(file, keyFile, keyProvider);
+            : _resolveOrGeneratePersistentKey(
+                file,
+                keyFile,
+                keyProvider,
+                allowKeyFileFallback: allowKeyFileFallback || keyFile != null,
+              );
 
   List<int> _deriveKeyStream(List<int> nonce, int length) {
     final keyBytes = utf8.encode(secretKey);
@@ -379,8 +427,21 @@ class OfflineSyncJournal extends ChangeNotifier {
   int get syncedCount =>
       _queue.values.where((m) => m.status == MutationSyncStatus.synced).length;
 
-  OfflineSyncJournal({JournalStorage? storage, File? file, String? secretKey, File? keyFile})
-      : storage = storage ?? (file != null ? EncryptedFileJournalStorage(file, secretKey: secretKey, keyFile: keyFile) : null) {
+  OfflineSyncJournal({
+    JournalStorage? storage,
+    File? file,
+    String? secretKey,
+    File? keyFile,
+    JournalKeyProvider? keyProvider,
+  }) : storage = storage ??
+            (file != null
+                ? EncryptedFileJournalStorage(
+                    file,
+                    secretKey: secretKey,
+                    keyFile: keyFile,
+                    keyProvider: keyProvider,
+                  )
+                : null) {
     if (this.storage != null) {
       final raw = this.storage!.readJournalSync();
       if (raw != null && raw.trim().isNotEmpty) {

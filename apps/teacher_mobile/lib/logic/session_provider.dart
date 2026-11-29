@@ -66,9 +66,11 @@ class SessionWorkflowState {
 }
 
 final apiProvider = Provider<FrsApiService>((ref) => FrsApiService());
+final journalKeyProvider = Provider<JournalKeyProvider>((ref) => SecureStorageJournalKeyProvider());
 final offlineSyncJournalProvider = ChangeNotifierProvider<OfflineSyncJournal>((ref) {
   final file = OfflineSyncJournal.defaultJournalFile();
-  final storage = EncryptedFileJournalStorage(file);
+  final keyProvider = ref.watch(journalKeyProvider);
+  final storage = EncryptedFileJournalStorage(file, keyProvider: keyProvider);
   return OfflineSyncJournal(storage: storage);
 });
 

@@ -212,16 +212,16 @@ void main() {
       final journalFile = File('${tempDir.path}/offline_queue_auto.wal');
 
       try {
-        // First app run: no key passed, storage resolves/persists key in companion file
-        final storage1 = EncryptedFileJournalStorage(journalFile);
+        // First app run: explicitly enabled key fallback resolves/persists key in companion file
+        final storage1 = EncryptedFileJournalStorage(journalFile, allowKeyFileFallback: true);
         storage1.writeJournalSync('{"secret_test": "persisted_value"}');
 
-        // Companion key file must exist
+        // Companion key file must exist when explicitly permitted
         final keyFile = File('${journalFile.path}.key');
         expect(keyFile.existsSync(), isTrue);
 
-        // Second app run: brand new storage instance with no key passed
-        final storage2 = EncryptedFileJournalStorage(journalFile);
+        // Second app run: brand new storage instance with fallback permitted
+        final storage2 = EncryptedFileJournalStorage(journalFile, allowKeyFileFallback: true);
         final readBack = storage2.readJournalSync();
         expect(readBack, isNotNull);
         expect(readBack, contains('persisted_value'));
@@ -334,12 +334,25 @@ class _MockJournalKeyProvider implements JournalKeyProvider {
   String? readKeySync() => storedKey;
 
   @override
+  Future<String?> readKey() async => storedKey;
+
+  @override
   void writeKeySync(String key) {
     storedKey = key;
   }
 
   @override
+  Future<void> writeKey(String key) async {
+    storedKey = key;
+  }
+
+  @override
   void deleteKeySync() {
+    storedKey = null;
+  }
+
+  @override
+  Future<void> deleteKey() async {
     storedKey = null;
   }
 }

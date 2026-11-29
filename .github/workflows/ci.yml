@@ -92,9 +92,28 @@ jobs:
     name: Backend Control Plane CI
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgrespassword
+          POSTGRES_DB: k2_test_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         working-directory: backend
+    env:
+      DATABASE_URL: postgresql+psycopg2://postgres:postgrespassword@localhost:5432/k2_test_db
+      TEST_POSTGRES_URL: postgresql+psycopg2://postgres:postgrespassword@localhost:5432/k2_test_db
+      APP_DB_PASSWORD: test_app_password_123
+      APP_DB_WORKER_PASSWORD: test_worker_password_123
 
     steps:
       - name: Checkout Source
@@ -116,8 +135,14 @@ jobs:
       - name: Download Approved Vision Models
         run: python ../scripts/download_vision_models.py
 
+      - name: Run Database Migrations
+        run: alembic upgrade head
+
       - name: Run Pytest Suite
         run: python -m pytest tests/ -v -m "not playwright"
+
+      - name: Verify PostgreSQL 16 FORCE RLS & Non-Superuser Isolation
+        run: python -m pytest tests/test_postgresql_rls_isolation.py -v
 
       - name: Run Acceptance & Invariant Verification Suite
         run: python verify_backend.py

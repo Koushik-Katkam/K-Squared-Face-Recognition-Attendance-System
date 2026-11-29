@@ -18,6 +18,33 @@ def upgrade() -> None:
     if bind.dialect.name != "postgresql":
         return
 
+    # 0. Table-specific permissions applied safely after table creation (NEW-15)
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'k2_app') THEN
+                GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO k2_app;
+                GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO k2_app;
+            END IF;
+
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'k2_worker') THEN
+                GRANT SELECT ON public.users, public.departments, public.cohorts, public.academic_years,
+                                public.terms, public.subjects, public.subject_offerings, public.roster_snapshots,
+                                public.snapshot_student_items, public.capture_batches, public.enrollment_profiles,
+                                public.model_artifacts, public.policy_versions
+                TO k2_worker;
+
+                GRANT SELECT, INSERT, UPDATE ON public.vision_jobs, public.frames, public.face_evidences,
+                                                public.worker_heartbeats, public.attendance_sessions
+                TO k2_worker;
+
+                GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO k2_worker;
+            END IF;
+        END $$;
+        """
+    )
+
     # 1. Allow k2_app to SELECT from users for authentication bootstrapping (NEW-16)
     op.execute(
         """

@@ -176,14 +176,14 @@ scratch_real_detections.json
 # ==============================================================================
 # Biometric Datasets, Enrollment Images & Student Face Embeddings (Zero-Trust Privacy)
 # ==============================================================================
-backend/data/option*.json
+backend/data/*.json
 backend/data/*_student_embeddings.json
-!backend/data/finetuned_student_embeddings.json
 backend/data/enrollments/
 /data/enrollments/
 /data/frames/
 *.embedding
 *.embeddings
+apps/teacher_mobile/assets/packs/
 
 # ==============================================================================
 # Rust Build Outputs & Compiled Binaries
