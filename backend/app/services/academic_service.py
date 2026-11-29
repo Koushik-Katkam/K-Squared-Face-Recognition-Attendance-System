@@ -310,33 +310,14 @@ class AcademicService:
         subj_code = subject.code if subject else "CS101"
         subj_name = subject.name if subject else "Subject"
 
-        # 4. Cryptographic integrity protection: HMAC-SHA256 of canonical student payload
-        canonical_payload = json.dumps(students_data, sort_keys=True).encode("utf-8")
-        integrity_hmac = hmac.new(settings.SECRET_KEY.encode("utf-8"), canonical_payload, hashlib.sha256).hexdigest()
+        # 4. Complete canonical pack assembly & asymmetric ECDSA P-256 signature (NEW-32)
+        from app.core.class_pack_crypto import canonical_pack_bytes, sign_class_pack
 
-        # 5. Audit trail emission for biometric data export (Section 4.4)
-        audit = AuditEvent(
-            session_id=None,
-            actor_id=user.id,
-            action=AuditAction.CLASS_PACK_EXPORTED,
-            reason=f"Class pack downloaded for offering {offering.id} ({subj_code}) by {user.role.value} {user.email}",
-            before_state={"offering_id": offering.id, "subject_code": subj_code},
-            after_state={
-                "student_count": len(students_data),
-                "embeddings_count": total_embeddings,
-                "expires_at": expires_at.isoformat(),
-                "integrity_hmac": integrity_hmac[:16],
-            },
-            correlation_id=correlation_id or "audit-class-pack-export",
-            timestamp=now,
-        )
-        db.add(audit)
-        db.flush()
-
-        return {
+        pack_payload = {
             "schema_version": "1.0.0",
             "pack_id": offering.id,
             "offering_id": offering.id,
+            "faculty_id": user.id,
             "title": f"B.Tech {dept_code} — {subj_code}",
             "department": dept_code,
             "academic_year": year_str,
@@ -351,9 +332,37 @@ class AcademicService:
             "consent_version": "DPDP_ACT_2023_V1",
             "issued_at": now.isoformat(),
             "expires_at": expires_at.isoformat(),
-            "integrity_hmac_sha256": integrity_hmac,
             "students": students_data,
         }
+
+        canonical_bytes = canonical_pack_bytes(pack_payload)
+        integrity_hmac = hmac.new(settings.SECRET_KEY.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
+        signature = sign_class_pack(pack_payload)
+
+        # 5. Audit trail emission for biometric data export (Section 4.4)
+        audit = AuditEvent(
+            session_id=None,
+            actor_id=user.id,
+            action=AuditAction.CLASS_PACK_EXPORTED,
+            reason=f"Class pack downloaded for offering {offering.id} ({subj_code}) by {user.role.value} {user.email}",
+            before_state={"offering_id": offering.id, "subject_code": subj_code},
+            after_state={
+                "student_count": len(students_data),
+                "embeddings_count": total_embeddings,
+                "expires_at": expires_at.isoformat(),
+                "integrity_hmac": integrity_hmac[:16],
+                "signature_prefix": signature[:16],
+            },
+            correlation_id=correlation_id or "audit-class-pack-export",
+            timestamp=now,
+        )
+        db.add(audit)
+        db.flush()
+
+        pack_payload["signature_algorithm"] = "ECDSA-P256-SHA256"
+        pack_payload["signature"] = signature
+        pack_payload["integrity_hmac_sha256"] = integrity_hmac
+        return pack_payload
 
     @staticmethod
     def create_authorized_group(db: Session, data: AuthorizedClassGroupCreate) -> AuthorizedClassGroup:

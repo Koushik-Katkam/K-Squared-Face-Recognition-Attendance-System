@@ -6,14 +6,22 @@ import 'package:frs_teacher_app/logic/session_provider.dart';
 class MockHardwareDelegate implements DeviceHardwareDelegate {
   int mockBattery;
   int mockStorageMb;
+  String mockThermal;
 
-  MockHardwareDelegate({this.mockBattery = 80, this.mockStorageMb = 1024});
+  MockHardwareDelegate({
+    this.mockBattery = 80,
+    this.mockStorageMb = 1024,
+    this.mockThermal = 'NOMINAL',
+  });
 
   @override
   Future<int> getBatteryPercent() async => mockBattery;
 
   @override
   Future<int> getFreeStorageMb() async => mockStorageMb;
+
+  @override
+  Future<String> getThermalStatus() async => mockThermal;
 }
 
 void main() {
@@ -64,6 +72,19 @@ void main() {
 
       final state = container.read(sessionProvider);
       expect(state.errorMessage, contains('Battery level is critically low'));
+    });
+
+    test('fails when device is severely throttled thermally', () async {
+      final delegate = MockHardwareDelegate(
+        mockBattery: 90,
+        mockStorageMb: 2048,
+        mockThermal: 'SEVERE',
+      );
+      final checker = DeviceHardwareChecker(delegate: delegate);
+      final res = await checker.checkReadiness();
+      expect(res.isReady, isFalse);
+      expect(res.thermalStatus, 'SEVERE');
+      expect(res.warningMessage, contains('thermal throttling'));
     });
   });
 }

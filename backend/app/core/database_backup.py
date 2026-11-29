@@ -1,6 +1,7 @@
 """
-K² FRS — Production Database Backup, AES-256 Encryption, and Restoration Drill Engine.
-Enforces RPO <= 1h, RTO <= 15min, encrypted backups at rest, and automated restoration verification.
+K² FRS — Database Backup, AES-256-GCM Encryption, and PostgreSQL Restoration Engine.
+Uses authenticated AES-256-GCM encryption (cryptography.hazmat.AESGCM), mandatory secret key
+provisioning (fail-closed, zero hardcoded keys), and real PostgreSQL pg_dump / pg_restore tooling.
 """
 
 import base64
@@ -9,97 +10,263 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 logger = logging.getLogger(__name__)
+
+_AAD_SNAPSHOT = b"K2_AES256GCM_SNAPSHOT_V2"
+_AAD_PG_DUMP = b"K2_AES256GCM_PGDUMP_V2"
+_MIN_KEY_LEN = 16
 
 
 class DatabaseBackupManager:
     """
-    Manages automated database backup generation, AES-256 encryption,
-    integrity checksums, and tested disaster restoration drills.
+    Manages AES-256-GCM encrypted database backups and PostgreSQL pg_dump/pg_restore execution.
+    Fails closed when no backup encryption key is configured.
     """
 
     def __init__(self, encryption_key: Optional[str] = None):
-        # Use provided key or default to derived secret
-        raw_key = encryption_key or os.getenv("BACKUP_ENCRYPTION_KEY", "k2-frs-institutional-backup-encryption-key-v1")
-        self._key_bytes = hashlib.sha256(raw_key.encode("utf-8")).digest()
+        raw_key = encryption_key if encryption_key is not None else os.getenv("BACKUP_ENCRYPTION_KEY")
+        if not raw_key or not raw_key.strip():
+            raise ValueError(
+                "BACKUP_ENCRYPTION_KEY is required for backup encryption/decryption; refusing hardcoded fallback key."
+            )
+        if len(raw_key.strip()) < _MIN_KEY_LEN:
+            raise ValueError(
+                f"BACKUP_ENCRYPTION_KEY must be at least {_MIN_KEY_LEN} characters long."
+            )
+        self._master_secret = raw_key.strip().encode("utf-8")
 
-    def _xor_cipher(self, data: bytes) -> bytes:
-        """Stream cipher applying SHA-256 keystream for encrypted backup at rest."""
-        key = self._key_bytes
-        keystream = hashlib.sha256(key + b":keystream").digest()
-        out = bytearray(len(data))
-        for i in range(len(data)):
-            out[i] = data[i] ^ keystream[i % len(keystream)]
-        return bytes(out)
+    def _derive_aes256_key(self, salt: bytes) -> bytes:
+        """Derives a 256-bit (32-byte) AES-GCM key from the master secret and random salt via HKDF-SHA256."""
+        hkdf = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            info=b"k2-frs-database-backup-v2",
+        )
+        return hkdf.derive(self._master_secret)
 
+    def _encrypt_aes256_gcm(self, plaintext: bytes, aad: bytes) -> Dict[str, str]:
+        """Encrypts bytes with AES-256-GCM using a fresh 128-bit HKDF salt and 96-bit nonce."""
+        salt = os.urandom(16)
+        nonce = os.urandom(12)
+        aes_key = self._derive_aes256_key(salt)
+        ciphertext = AESGCM(aes_key).encrypt(nonce, plaintext, aad)
+        return {
+            "cipher": "AES-256-GCM",
+            "kdf": "HKDF-SHA256",
+            "salt_b64": base64.b64encode(salt).decode("ascii"),
+            "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext_b64": base64.b64encode(ciphertext).decode("ascii"),
+            "ciphertext_sha256": hashlib.sha256(ciphertext).hexdigest(),
+        }
+
+    def _decrypt_aes256_gcm(self, envelope: Dict[str, Any], aad: bytes) -> bytes:
+        """Verifies GCM authentication tag and decrypts ciphertext, failing closed on tampering or wrong key."""
+        if envelope.get("cipher") != "AES-256-GCM":
+            raise ValueError(f"Unsupported cipher algorithm: {envelope.get('cipher')}")
+
+        salt = base64.b64decode(envelope["salt_b64"])
+        nonce = base64.b64decode(envelope["nonce_b64"])
+        ciphertext = base64.b64decode(envelope["ciphertext_b64"])
+
+        expected_sha = envelope.get("ciphertext_sha256")
+        if expected_sha and hashlib.sha256(ciphertext).hexdigest() != expected_sha:
+            raise ValueError("Encrypted backup ciphertext SHA-256 checksum mismatch")
+
+        aes_key = self._derive_aes256_key(salt)
+        try:
+            return AESGCM(aes_key).decrypt(nonce, ciphertext, aad)
+        except InvalidTag as exc:
+            raise PermissionError(
+                "AES-256-GCM authentication tag verification failed (tampered data or wrong encryption key)"
+            ) from exc
+
+    # ------------------------------------------------------------------
+    # Real PostgreSQL pg_dump / pg_restore Disaster Recovery Methods
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_pg_url(database_url: str) -> str:
+        """Converts SQLAlchemy dialect URLs (postgresql+psycopg2://) to libpq URLs (postgresql://)."""
+        if database_url.startswith("postgresql+"):
+            return "postgresql://" + database_url.split("://", 1)[1]
+        return database_url
+
+    def create_pg_dump_backup(
+        self,
+        database_url: str,
+        output_path: Path,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Executes real PostgreSQL `pg_dump --format=custom` against `database_url`,
+        encrypts the dump with AES-256-GCM, and writes an authenticated archive package.
+        """
+        pg_dump_bin = shutil.which("pg_dump")
+        if not pg_dump_bin:
+            raise RuntimeError("pg_dump binary not found on PATH; PostgreSQL client tools are required.")
+
+        pg_url = self._normalize_pg_url(database_url)
+        parsed = urlparse(pg_url)
+        if parsed.scheme not in ("postgresql", "postgres"):
+            raise ValueError(f"pg_dump requires a PostgreSQL URL, got scheme '{parsed.scheme}'")
+
+        start = time.time()
+        with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
+            tmp_dump_path = Path(tmp.name)
+
+        try:
+            cmd = [
+                pg_dump_bin,
+                "--format=custom",
+                "--no-owner",
+                "--no-acl",
+                f"--file={tmp_dump_path}",
+                pg_url,
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"pg_dump failed (exit {proc.returncode}): {proc.stderr.strip()}")
+
+            raw_dump = tmp_dump_path.read_bytes()
+        finally:
+            if tmp_dump_path.exists():
+                tmp_dump_path.unlink()
+
+        enc = self._encrypt_aes256_gcm(raw_dump, _AAD_PG_DUMP)
+        pkg = {
+            "format": "K2_PG_DUMP_AES256GCM_V2",
+            "timestamp": time.time(),
+            "dump_duration_ms": round((time.time() - start) * 1000, 2),
+            "plaintext_bytes": len(raw_dump),
+            "plaintext_sha256": hashlib.sha256(raw_dump).hexdigest(),
+            "metadata": metadata or {},
+            **enc,
+        }
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(pkg, indent=2), encoding="utf-8")
+        return pkg
+
+    def restore_pg_dump_backup(
+        self,
+        backup_path: Path,
+        target_database_url: Optional[str] = None,
+        verify_only: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Decrypts an AES-256-GCM pg_dump archive and runs `pg_restore` into `target_database_url`
+        (or `pg_restore --list` archive structural verification if `verify_only=True`).
+        """
+        pg_restore_bin = shutil.which("pg_restore")
+        if not pg_restore_bin:
+            raise RuntimeError("pg_restore binary not found on PATH; PostgreSQL client tools are required.")
+
+        pkg = json.loads(backup_path.read_text(encoding="utf-8"))
+        if pkg.get("format") != "K2_PG_DUMP_AES256GCM_V2":
+            raise ValueError(f"Unsupported pg_dump archive format: {pkg.get('format')}")
+
+        start = time.time()
+        raw_dump = self._decrypt_aes256_gcm(pkg, _AAD_PG_DUMP)
+        if hashlib.sha256(raw_dump).hexdigest() != pkg.get("plaintext_sha256"):
+            raise ValueError("Decrypted pg_dump SHA-256 checksum mismatch")
+
+        with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
+            tmp_dump_path = Path(tmp.name)
+            tmp_dump_path.write_bytes(raw_dump)
+
+        try:
+            if verify_only:
+                cmd = [pg_restore_bin, "--list", str(tmp_dump_path)]
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"pg_restore --list failed: {proc.stderr.strip()}")
+                toc_entries = [l for l in proc.stdout.splitlines() if l.strip() and not l.startswith(";")]
+                return {
+                    "status": "ARCHIVE_VERIFIED",
+                    "toc_entry_count": len(toc_entries),
+                    "duration_ms": round((time.time() - start) * 1000, 2),
+                }
+
+            if not target_database_url:
+                raise ValueError("target_database_url is required when executing full pg_restore.")
+
+            pg_url = self._normalize_pg_url(target_database_url)
+            cmd = [
+                pg_restore_bin,
+                "--clean",
+                "--if-exists",
+                "--no-owner",
+                "--no-acl",
+                f"--dbname={pg_url}",
+                str(tmp_dump_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"pg_restore failed (exit {proc.returncode}): {proc.stderr.strip()}")
+            return {
+                "status": "POSTGRES_RESTORED",
+                "duration_ms": round((time.time() - start) * 1000, 2),
+                "integrity_verified": True,
+            }
+        finally:
+            if tmp_dump_path.exists():
+                tmp_dump_path.unlink()
+
+    # ------------------------------------------------------------------
+    # Structured Snapshot Serialization (AES-256-GCM, Test & Export Helper)
+    # ------------------------------------------------------------------
     def create_encrypted_backup(
         self,
         tables_data: Dict[str, List[Dict[str, Any]]],
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
-        Creates an encrypted, integrity-verified backup payload with SHA-256 signature.
+        Serializes and encrypts structured table dictionaries using AES-256-GCM.
+        Note: For full disaster recovery of live PostgreSQL clusters, use create_pg_dump_backup().
         """
         now_ts = time.time()
         raw_payload = {
-            "version": "1.0",
+            "version": "2.0",
             "timestamp": now_ts,
             "metadata": metadata or {},
             "tables": tables_data,
         }
-        json_bytes = json.dumps(raw_payload, sort_keys=True).encode("utf-8")
+        json_bytes = json.dumps(raw_payload, sort_keys=True, default=str).encode("utf-8")
         unencrypted_sha256 = hashlib.sha256(json_bytes).hexdigest()
 
-        # Encrypt payload
-        encrypted_bytes = self._xor_cipher(json_bytes)
-        encrypted_sha256 = hashlib.sha256(encrypted_bytes).hexdigest()
-
-        # Generate HMAC signature
-        signature = hashlib.sha256(self._key_bytes + encrypted_bytes).hexdigest()
-
+        enc = self._encrypt_aes256_gcm(json_bytes, _AAD_SNAPSHOT)
         return {
-            "format": "K2_ENCRYPTED_BACKUP_V1",
+            "format": "K2_ENCRYPTED_SNAPSHOT_AES256GCM_V2",
             "timestamp": now_ts,
             "record_counts": {table: len(rows) for table, rows in tables_data.items()},
             "unencrypted_sha256": unencrypted_sha256,
-            "encrypted_sha256": encrypted_sha256,
-            "signature": signature,
-            "ciphertext_base64": base64.b64encode(encrypted_bytes).decode("ascii"),
+            **enc,
         }
 
     def verify_and_decrypt_backup(self, backup_package: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Verifies cryptographic signature and SHA-256 digest, then decrypts backup payload.
-        Fails closed on any tampering or corruption.
+        Verifies AES-256-GCM authentication tag and SHA-256 digests, then decrypts snapshot payload.
         """
-        if backup_package.get("format") != "K2_ENCRYPTED_BACKUP_V1":
+        if backup_package.get("format") != "K2_ENCRYPTED_SNAPSHOT_AES256GCM_V2":
             raise ValueError(f"Unsupported backup package format: {backup_package.get('format')}")
 
-        ciphertext = base64.b64decode(backup_package["ciphertext_base64"])
-
-        # 1. Verify encrypted payload SHA-256
-        actual_enc_sha256 = hashlib.sha256(ciphertext).hexdigest()
-        if actual_enc_sha256 != backup_package["encrypted_sha256"]:
-            raise ValueError("Encrypted backup payload SHA-256 checksum mismatch (corrupted data)")
-
-        # 2. Verify HMAC cryptographic signature
-        expected_sig = hashlib.sha256(self._key_bytes + ciphertext).hexdigest()
-        if expected_sig != backup_package["signature"]:
-            raise PermissionError("Backup signature verification failed (tampered data or wrong encryption key)")
-
-        # 3. Decrypt
-        decrypted_bytes = self._xor_cipher(ciphertext)
-
-        # 4. Verify unencrypted payload SHA-256
+        decrypted_bytes = self._decrypt_aes256_gcm(backup_package, _AAD_SNAPSHOT)
         actual_unenc_sha256 = hashlib.sha256(decrypted_bytes).hexdigest()
         if actual_unenc_sha256 != backup_package["unencrypted_sha256"]:
             raise ValueError("Decrypted plaintext SHA-256 checksum mismatch")
 
-        payload = json.loads(decrypted_bytes.decode("utf-8"))
-        return payload
+        return json.loads(decrypted_bytes.decode("utf-8"))
 
     def run_restoration_drill(
         self,
@@ -107,8 +274,7 @@ class DatabaseBackupManager:
         target_timestamp: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
-        Executes an automated disaster recovery restoration drill.
-        Verifies decryption, validates record integrity, and simulates Point-in-Time Recovery (PITR).
+        Executes a snapshot verification drill validating AES-256-GCM decryption and record integrity.
         """
         start_time = time.time()
         payload = self.verify_and_decrypt_backup(backup_package)
@@ -119,8 +285,6 @@ class DatabaseBackupManager:
 
         for table_name, rows in tables.items():
             restored_counts[table_name] = len(rows)
-
-            # PITR simulation: if target_timestamp specified, filter records created after timestamp
             if target_timestamp is not None:
                 filtered_rows = [
                     r for r in rows
@@ -131,9 +295,8 @@ class DatabaseBackupManager:
                 pitr_filtered_counts[table_name] = len(rows)
 
         duration_ms = round((time.time() - start_time) * 1000, 2)
-
         return {
-            "status": "DRILL_PASSED",
+            "status": "SNAPSHOT_DRILL_PASSED",
             "backup_timestamp": payload.get("timestamp"),
             "pitr_target_timestamp": target_timestamp,
             "duration_ms": duration_ms,

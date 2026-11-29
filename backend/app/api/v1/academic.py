@@ -228,6 +228,21 @@ def list_offerings(
     return ResponseEnvelope(data=items, correlation_id=correlation_id)
 
 
+@router.get("/class-packs/public-key", response_model=ResponseEnvelope[dict])
+def get_class_pack_signing_public_key(
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Returns the ECDSA P-256 public key (Uncompressed SEC1 Base64) used to verify downloaded class packs."""
+    from app.core.class_pack_crypto import get_public_key_uncompressed_b64
+    return ResponseEnvelope(
+        data={
+            "algorithm": "ECDSA-P256-SHA256",
+            "public_key_uncompressed_b64": get_public_key_uncompressed_b64(),
+        },
+        correlation_id=correlation_id,
+    )
+
+
 @router.get("/offerings/{offering_id}/class-pack", response_model=ResponseEnvelope[dict])
 def get_offering_class_pack(
     offering_id: str,

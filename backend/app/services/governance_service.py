@@ -7,6 +7,7 @@ and cryptographic/physical purging of raw classroom photo frames.
 from datetime import datetime, timezone, timedelta
 import logging
 import os
+from pathlib import Path
 import tempfile
 from typing import Optional, List
 from sqlalchemy import select, func, and_, delete
@@ -245,14 +246,17 @@ class GovernanceService:
                 requested_by_user_id=user_id,
             )
             db.add(rec)
-            db.flush()
+            # Commit PENDING record durably BEFORE external storage mutation (NEW-36)
+            db.commit()
         elif rec.storage_path != storage_path:
             rec.storage_path = storage_path
             rec.status = BiometricDeletionStatus.PENDING.value
             rec.attempt_count = 0
             rec.confirmed_deleted_at = None
+            db.commit()
 
         rec.attempt_count += 1
+        db.commit()
         deleted_ok = False
         last_err = None
 
@@ -262,15 +266,14 @@ class GovernanceService:
                 if not deleted_ok:
                     last_err = "CloudinaryStorageService.delete_image returned False"
             elif os.path.exists(storage_path):
-                base_storage = os.path.abspath(settings.STORAGE_DIR)
-                temp_storage = os.path.abspath(tempfile.gettempdir())
-                target_path = os.path.abspath(storage_path)
-                if not (target_path.startswith(base_storage) or target_path.startswith(temp_storage)):
-                    last_err = f"Storage path {storage_path} is outside allowed storage directory {base_storage}"
+                allowed_root = Path(settings.STORAGE_DIR).resolve()
+                target_path = Path(storage_path).resolve()
+                if not target_path.is_relative_to(allowed_root):
+                    last_err = f"Storage path {storage_path} is outside authorized storage root {allowed_root}"
                     logger.warning(last_err)
                     deleted_ok = False
                 else:
-                    os.unlink(target_path)
+                    target_path.unlink()
                     deleted_ok = True
             else:
                 # File path already absent from disk
@@ -288,13 +291,13 @@ class GovernanceService:
             rec.status = BiometricDeletionStatus.FAILED.value
             rec.last_error = last_err
 
-        db.flush()
+        db.commit()
         return deleted_ok
 
     @staticmethod
     def process_pending_biometric_deletions(db: Session, limit: int = 50) -> dict:
         """
-        Bounded retry engine for pending or failed biometric deletions (Section 4.1).
+        Bounded retry engine for pending or failed biometric deletions with concurrent row claiming (NEW-37).
         """
         stmt = (
             select(BiometricDeletionRecord)
@@ -309,6 +312,8 @@ class GovernanceService:
             )
             .limit(limit)
         )
+        if db.bind and db.bind.dialect.name == "postgresql":
+            stmt = stmt.with_for_update(skip_locked=True)
         records = list(db.execute(stmt).scalars().all())
         confirmed_count = 0
         failed_count = 0

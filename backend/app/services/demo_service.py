@@ -82,16 +82,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "ml_kit_v1": {
         "id": "ml_kit_v1",
-        "name": "Google ML Kit + MobileFaceNet (512-D High Accuracy)",
-        "short_name": "Google ML Kit (512-D)",
+        "name": "Google ML Kit Parity (SCRFD Backend + MobileFaceNet 512-D)",
+        "short_name": "ML Kit Parity (512-D)",
         "dimension": 512,
-        "detector": "Google ML Kit Face Detection",
+        "detector": "SCRFD-500M-KPS (Backend parity; mobile runs native Google ML Kit)",
         "recognizer": "MobileFaceNet 512-D Embeddings",
         "default_threshold": 0.450,
         "default_margin_threshold": 0.080,
         "namespace": "mobilefacenet_512d_v1",
-        "badge": "512-D Google ML Kit",
-        "description": "Google ML Kit on-device face detector coupled with 512-D high-accuracy MobileFaceNet embeddings.",
+        "badge": "512-D Mobile Parity",
+        "description": "Backend evaluation parity for the Android Google ML Kit + MobileFaceNet 512-D pipeline (runs SCRFD-500M detection server-side).",
     },
 }
 

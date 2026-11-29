@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """
-K² FRS — Automated Database Backup, Encryption, and Restoration Drill CLI.
+K² FRS — Production PostgreSQL Backup, AES-256-GCM Encryption, and Restoration CLI.
 Usage:
-    python scripts/database_backup_restore.py backup --out backup.json
-    python scripts/database_backup_restore.py verify-drill --in backup.json
-    python scripts/database_backup_restore.py pitr-drill --in backup.json --target-ts 1700000000
+    BACKUP_ENCRYPTION_KEY=... DATABASE_URL=postgresql://... python scripts/database_backup_restore.py pg-backup --out backups/prod.k2bak
+    BACKUP_ENCRYPTION_KEY=... python scripts/database_backup_restore.py pg-verify --in backups/prod.k2bak
+    BACKUP_ENCRYPTION_KEY=... python scripts/database_backup_restore.py pg-restore --in backups/prod.k2bak --target-db-url postgresql://...
+    BACKUP_ENCRYPTION_KEY=... DATABASE_URL=... python scripts/database_backup_restore.py snapshot-backup --out backups/snapshot.json
 """
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
-import time
+from sqlalchemy import create_engine, inspect, text
 
 # Ensure backend is on PYTHONPATH
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "backend"))
 
+from app.core.config import settings
 from app.core.database_backup import DatabaseBackupManager
 
 
@@ -33,10 +36,7 @@ def _validate_safe_path(user_supplied_path: str, allow_create_parent: bool = Fal
         raise ValueError(f"Path traversal sequence '..' forbidden in path: {user_supplied_path}")
 
     candidate = Path(user_supplied_path)
-    if candidate.is_absolute():
-        resolved = candidate.resolve()
-    else:
-        resolved = (REPO_ROOT / candidate).resolve()
+    resolved = candidate.resolve() if candidate.is_absolute() else (REPO_ROOT / candidate).resolve()
 
     if not resolved.is_relative_to(REPO_ROOT):
         raise ValueError(
@@ -49,70 +49,91 @@ def _validate_safe_path(user_supplied_path: str, allow_create_parent: bool = Fal
     return resolved
 
 
+def _export_real_sql_tables(db_url: str) -> dict:
+    """Exports actual live rows from all tables in the configured SQL database (PostgreSQL or SQLite)."""
+    engine = create_engine(db_url)
+    insp = inspect(engine)
+    tables_data = {}
+    with engine.connect() as conn:
+        for table_name in insp.get_table_names():
+            # Quote identifier safely using dialect preparer
+            quoted = engine.dialect.identifier_preparer.quote(table_name)
+            result = conn.execute(text(f"SELECT * FROM {quoted}"))
+            rows = [dict(row._mapping) for row in result]
+            tables_data[table_name] = rows
+    return tables_data
+
+
 def main():
-    parser = argparse.ArgumentParser(description="K² FRS Database Backup & DR Drill Engine")
+    parser = argparse.ArgumentParser(description="K² FRS Encrypted Database Backup & Restoration CLI")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # Backup subcommand
-    backup_parser = subparsers.add_parser("backup", help="Create encrypted backup package")
-    backup_parser.add_argument("--out", type=str, default="backups/frs_encrypted_backup.json")
-    backup_parser.add_argument("--key", type=str, default=None)
+    # Real pg_dump encrypted backup
+    pg_backup_parser = subparsers.add_parser("pg-backup", help="Run pg_dump and encrypt with AES-256-GCM")
+    pg_backup_parser.add_argument("--out", type=str, default="backups/k2_pg_backup.k2bak")
+    pg_backup_parser.add_argument("--db-url", type=str, default=None)
+    pg_backup_parser.add_argument("--key", type=str, default=None)
 
-    # Verify drill subcommand
-    verify_parser = subparsers.add_parser("verify-drill", help="Execute disaster restoration drill")
-    verify_parser.add_argument("--in", dest="input_file", type=str, required=True)
-    verify_parser.add_argument("--key", type=str, default=None)
+    # Verify pg_dump archive via AES-256-GCM + pg_restore --list
+    pg_verify_parser = subparsers.add_parser("pg-verify", help="Decrypt archive and verify pg_restore table of contents")
+    pg_verify_parser.add_argument("--in", dest="input_file", type=str, required=True)
+    pg_verify_parser.add_argument("--key", type=str, default=None)
 
-    # PITR drill subcommand
-    pitr_parser = subparsers.add_parser("pitr-drill", help="Execute Point-In-Time-Recovery drill")
-    pitr_parser.add_argument("--in", dest="input_file", type=str, required=True)
-    pitr_parser.add_argument("--target-ts", type=float, required=True)
-    pitr_parser.add_argument("--key", type=str, default=None)
+    # Restore pg_dump archive into target database
+    pg_restore_parser = subparsers.add_parser("pg-restore", help="Decrypt and execute pg_restore into target DB")
+    pg_restore_parser.add_argument("--in", dest="input_file", type=str, required=True)
+    pg_restore_parser.add_argument("--target-db-url", type=str, required=True)
+    pg_restore_parser.add_argument("--key", type=str, default=None)
+
+    # Live SQLAlchemy snapshot export (no hardcoded demo records)
+    snap_backup_parser = subparsers.add_parser("snapshot-backup", help="Export live SQL tables and encrypt with AES-256-GCM")
+    snap_backup_parser.add_argument("--out", type=str, default="backups/k2_snapshot.json")
+    snap_backup_parser.add_argument("--db-url", type=str, default=None)
+    snap_backup_parser.add_argument("--key", type=str, default=None)
+
+    snap_verify_parser = subparsers.add_parser("snapshot-verify", help="Verify and decrypt AES-256-GCM SQL snapshot")
+    snap_verify_parser.add_argument("--in", dest="input_file", type=str, required=True)
+    snap_verify_parser.add_argument("--key", type=str, default=None)
 
     args = parser.parse_args()
     mgr = DatabaseBackupManager(encryption_key=args.key)
 
-    if args.command == "backup":
-        # Institutional schema demo snapshot
-        demo_tables = {
-            "students": [
-                {"id": "s1", "roll_number": "25567T0001", "name": "A. Ramesh", "created_at_ts": time.time() - 3600},
-                {"id": "s2", "roll_number": "25567T0002", "name": "B. Varshini", "created_at_ts": time.time() - 1800},
-            ],
-            "attendance_records": [
-                {"id": "a1", "student_id": "s1", "status": "PRESENT_CONFIRMED", "created_at_ts": time.time() - 1200},
-            ],
-            "biometric_deletion_records": [],
-        }
-        pkg = mgr.create_encrypted_backup(demo_tables, metadata={"environment": "production", "dr_tier": "tier_1"})
-        safe_out_path = _validate_safe_path(args.out, allow_create_parent=True)
-        with open(safe_out_path, "w", encoding="utf-8") as f:
-            json.dump(pkg, f, indent=2)
-        print(f"[OK] Encrypted backup generated successfully at: {safe_out_path}")
-        print(f"     SHA-256 Digest: {pkg['encrypted_sha256']}")
+    if args.command == "pg-backup":
+        db_url = args.db_url or os.getenv("DATABASE_URL") or settings.DATABASE_URL
+        safe_out = _validate_safe_path(args.out, allow_create_parent=True)
+        pkg = mgr.create_pg_dump_backup(db_url, safe_out, metadata={"source": "pg_dump"})
+        print(f"[OK] AES-256-GCM pg_dump backup created at {safe_out} ({pkg['plaintext_bytes']} raw bytes)")
+
+    elif args.command == "pg-verify":
+        safe_in = _validate_safe_path(args.input_file)
+        if not safe_in.is_file():
+            raise FileNotFoundError(f"Backup archive not found: {safe_in}")
+        res = mgr.restore_pg_dump_backup(safe_in, verify_only=True)
+        print(f"[PASS] Archive decrypted and verified via pg_restore --list: {res}")
+
+    elif args.command == "pg-restore":
+        safe_in = _validate_safe_path(args.input_file)
+        if not safe_in.is_file():
+            raise FileNotFoundError(f"Backup archive not found: {safe_in}")
+        res = mgr.restore_pg_dump_backup(safe_in, target_database_url=args.target_db_url, verify_only=False)
+        print(f"[PASS] Full PostgreSQL restore completed in {res['duration_ms']} ms")
+
+    elif args.command == "snapshot-backup":
+        db_url = args.db_url or os.getenv("DATABASE_URL") or settings.DATABASE_URL
+        safe_out = _validate_safe_path(args.out, allow_create_parent=True)
+        tables_data = _export_real_sql_tables(db_url)
+        pkg = mgr.create_encrypted_backup(tables_data, metadata={"source": "live_sql_export"})
+        safe_out.write_text(json.dumps(pkg, indent=2), encoding="utf-8")
+        print(f"[OK] Live SQL snapshot encrypted with AES-256-GCM at {safe_out}")
         print(f"     Tables Backed Up: {list(pkg['record_counts'].keys())}")
 
-    elif args.command == "verify-drill":
-        safe_in_path = _validate_safe_path(args.input_file)
-        if not safe_in_path.is_file():
-            raise FileNotFoundError(f"Backup file not found: {safe_in_path}")
-        with open(safe_in_path, "r", encoding="utf-8") as f:
-            pkg = json.load(f)
+    elif args.command == "snapshot-verify":
+        safe_in = _validate_safe_path(args.input_file)
+        if not safe_in.is_file():
+            raise FileNotFoundError(f"Snapshot file not found: {safe_in}")
+        pkg = json.loads(safe_in.read_text(encoding="utf-8"))
         drill_res = mgr.run_restoration_drill(pkg)
-        print(f"[PASS] Disaster Recovery Restoration Drill Completed in {drill_res['duration_ms']} ms")
-        print(f"       Verified Tables: {drill_res['total_tables_verified']}")
-        print(f"       Record Counts: {drill_res['restored_record_counts']}")
-
-    elif args.command == "pitr-drill":
-        safe_in_path = _validate_safe_path(args.input_file)
-        if not safe_in_path.is_file():
-            raise FileNotFoundError(f"Backup file not found: {safe_in_path}")
-        with open(safe_in_path, "r", encoding="utf-8") as f:
-            pkg = json.load(f)
-        drill_res = mgr.run_restoration_drill(pkg, target_timestamp=args.target_ts)
-        print(f"[PASS] Point-in-Time Recovery Drill Completed in {drill_res['duration_ms']} ms")
-        print(f"       Target Timestamp: {args.target_ts}")
-        print(f"       PITR Effective Counts: {drill_res['pitr_effective_counts']}")
+        print(f"[PASS] Snapshot verified in {drill_res['duration_ms']} ms: {drill_res['restored_record_counts']}")
 
 
 if __name__ == "__main__":

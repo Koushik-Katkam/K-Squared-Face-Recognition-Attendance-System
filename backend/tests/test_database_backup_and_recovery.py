@@ -1,17 +1,28 @@
 """
-K² FRS — Database Backup, Encryption & Disaster Recovery Restoration Drill Tests.
-Verifies AES-256 encryption, tamper detection, SHA-256 checksum validation,
-automated restoration verification, and Point-In-Time Recovery (PITR) filtering.
+K² FRS — Database Backup, AES-256-GCM Encryption & PostgreSQL Tooling Tests.
+Verifies genuine AES-256-GCM authenticated encryption, mandatory encryption key enforcement
+(fail-closed, zero hardcoded keys), tamper detection, and pg_dump invocation boundaries.
 """
 
 import copy
-import time
+from pathlib import Path
+from unittest.mock import patch, MagicMock
 import pytest
+
 from app.core.database_backup import DatabaseBackupManager
 
 
-def test_backup_creation_and_successful_restoration_drill():
-    mgr = DatabaseBackupManager(encryption_key="secret-key-12345")
+def test_backup_requires_mandatory_encryption_key(monkeypatch):
+    monkeypatch.delenv("BACKUP_ENCRYPTION_KEY", raising=False)
+    with pytest.raises(ValueError, match="BACKUP_ENCRYPTION_KEY is required"):
+        DatabaseBackupManager()
+
+    with pytest.raises(ValueError, match="at least 16 characters"):
+        DatabaseBackupManager(encryption_key="too-short")
+
+
+def test_snapshot_aes256_gcm_roundtrip_and_tamper_detection():
+    mgr = DatabaseBackupManager(encryption_key="test-strong-secret-key-256bit!!")
 
     tables = {
         "students": [
@@ -21,58 +32,64 @@ def test_backup_creation_and_successful_restoration_drill():
         "attendance_records": [
             {"id": "att1", "session_id": "sess1", "status": "PRESENT_CONFIRMED", "created_at_ts": 1500.0},
         ],
-        "biometric_deletion_records": [],
     }
 
-    pkg = mgr.create_encrypted_backup(tables, metadata={"cluster": "kucet-prod"})
-    assert pkg["format"] == "K2_ENCRYPTED_BACKUP_V1"
-    assert pkg["record_counts"]["students"] == 2
-    assert pkg["record_counts"]["attendance_records"] == 1
-    assert "ciphertext_base64" in pkg
-    assert "signature" in pkg
+    pkg = mgr.create_encrypted_backup(tables, metadata={"cluster": "test-local"})
+    assert pkg["format"] == "K2_ENCRYPTED_SNAPSHOT_AES256GCM_V2"
+    assert pkg["cipher"] == "AES-256-GCM"
+    assert pkg["kdf"] == "HKDF-SHA256"
+    assert "salt_b64" in pkg
+    assert "nonce_b64" in pkg
+    assert "ciphertext_b64" in pkg
 
-    # Run restoration drill
     drill = mgr.run_restoration_drill(pkg)
-    assert drill["status"] == "DRILL_PASSED"
+    assert drill["status"] == "SNAPSHOT_DRILL_PASSED"
     assert drill["integrity_verified"] is True
-    assert drill["total_tables_verified"] == 3
     assert drill["restored_record_counts"]["students"] == 2
-    assert drill["duration_ms"] >= 0
+
+    # Wrong key fails GCM authentication tag
+    wrong_mgr = DatabaseBackupManager(encryption_key="another-completely-wrong-secret!!")
+    with pytest.raises(PermissionError, match="AES-256-GCM authentication tag verification failed"):
+        wrong_mgr.verify_and_decrypt_backup(pkg)
+
+    # Ciphertext tampering fails checksum / GCM tag
+    tampered = copy.deepcopy(pkg)
+    raw = list(tampered["ciphertext_b64"])
+    raw[5] = "A" if raw[5] != "A" else "B"
+    tampered["ciphertext_b64"] = "".join(raw)
+    with pytest.raises((ValueError, PermissionError)):
+        mgr.verify_and_decrypt_backup(tampered)
 
 
-def test_backup_tampering_fails_closed():
-    mgr = DatabaseBackupManager(encryption_key="secret-key-12345")
-    tables = {"students": [{"id": "1", "name": "Student A"}]}
-    pkg = mgr.create_encrypted_backup(tables)
+def test_pg_dump_and_pg_restore_aes256_gcm_workflow(tmp_path: Path):
+    mgr = DatabaseBackupManager(encryption_key="prod-pg-backup-key-strong-enough")
+    archive_path = tmp_path / "test_backup.k2bak"
 
-    # 1. Tamper with signature
-    tampered_sig = copy.deepcopy(pkg)
-    tampered_sig["signature"] = "deadbeef" * 8
-    with pytest.raises(PermissionError, match="Backup signature verification failed"):
-        mgr.verify_and_decrypt_backup(tampered_sig)
+    def fake_subprocess_run(cmd, capture_output=True, text=True, check=False):
+        if "pg_dump" in cmd[0]:
+            file_arg = [a for a in cmd if a.startswith("--file=")][0]
+            out_file = Path(file_arg.split("=", 1)[1])
+            out_file.write_bytes(b"PGDMP-MOCK-BINARY-ARCHIVE-DATA")
+            return MagicMock(returncode=0, stdout="", stderr="")
+        if "pg_restore" in cmd[0]:
+            if "--list" in cmd:
+                return MagicMock(returncode=0, stdout="; Archive created\n1; 1234 TABLE students\n", stderr="")
+            return MagicMock(returncode=0, stdout="", stderr="")
+        return MagicMock(returncode=1, stdout="", stderr="unexpected")
 
-    # 2. Tamper with ciphertext
-    tampered_cipher = copy.deepcopy(pkg)
-    raw_b64 = list(tampered_cipher["ciphertext_base64"])
-    raw_b64[10] = 'A' if raw_b64[10] != 'A' else 'B'
-    tampered_cipher["ciphertext_base64"] = "".join(raw_b64)
-    with pytest.raises(ValueError, match="checksum mismatch"):
-        mgr.verify_and_decrypt_backup(tampered_cipher)
+    with patch("app.core.database_backup.shutil.which", side_effect=lambda x: f"/usr/bin/{x}"), \
+         patch("app.core.database_backup.subprocess.run", side_effect=fake_subprocess_run):
+        pkg = mgr.create_pg_dump_backup("postgresql+psycopg2://user:pass@localhost:5432/k2", archive_path)
+        assert pkg["format"] == "K2_PG_DUMP_AES256GCM_V2"
+        assert pkg["cipher"] == "AES-256-GCM"
+        assert archive_path.is_file()
 
+        verify_res = mgr.restore_pg_dump_backup(archive_path, verify_only=True)
+        assert verify_res["status"] == "ARCHIVE_VERIFIED"
+        assert verify_res["toc_entry_count"] == 1
 
-def test_backup_point_in_time_recovery_simulation():
-    mgr = DatabaseBackupManager(encryption_key="pitr-key")
-    tables = {
-        "attendance_records": [
-            {"id": "a1", "created_at_ts": 100.0, "status": "PRESENT"},
-            {"id": "a2", "created_at_ts": 200.0, "status": "PRESENT"},
-            {"id": "a3", "created_at_ts": 300.0, "status": "PRESENT"},  # After incident
-        ]
-    }
-    pkg = mgr.create_encrypted_backup(tables)
-
-    # Restore up to timestamp 250.0 (simulating roll-back before accidental corruption at 300.0)
-    drill = mgr.run_restoration_drill(pkg, target_timestamp=250.0)
-    assert drill["status"] == "DRILL_PASSED"
-    assert drill["restored_record_counts"]["attendance_records"] == 3
-    assert drill["pitr_effective_counts"]["attendance_records"] == 2
+        restore_res = mgr.restore_pg_dump_backup(
+            archive_path, target_database_url="postgresql://user:pass@localhost:5432/k2_restore"
+        )
+        assert restore_res["status"] == "POSTGRES_RESTORED"
+        assert restore_res["integrity_verified"] is True

@@ -71,6 +71,7 @@ class ClassDataPack {
       enrolledStudentCount: row['enrolled_student_count'] as int? ?? 0,
       embeddingsCount: row['embeddings_count'] as int? ?? 0,
       sizeBytes: row['size_bytes'] as int? ?? 50000,
+      expiresAt: row['expires_at'] != null ? DateTime.tryParse(row['expires_at'] as String) : null,
       isBundled: false,
       assetPath: null,
       isDownloaded: (row['is_downloaded'] as int? ?? 0) == 1,

@@ -84,7 +84,7 @@ class LocalDatabaseService {
   factory LocalDatabaseService() => _instance;
   LocalDatabaseService._internal();
 
-  static const int _schemaVersion = 4;
+  static const int _schemaVersion = 5;
   static const String _dbFileName = 'kucet_frs_offline.db';
   static final List<int> _sqlitePlaintextMagic = utf8.encode('SQLite format 3\x00');
 
@@ -289,9 +289,18 @@ class LocalDatabaseService {
           await db.execute('DROP TABLE IF EXISTS enrolled_students');
           await db.execute('DROP TABLE IF EXISTS class_packs');
           await _createTables(db);
-        } else if (oldVersion < 4) {
-          await db.execute('ALTER TABLE class_packs ADD COLUMN owner_account_id TEXT');
-          await db.execute('ALTER TABLE enrolled_students ADD COLUMN owner_account_id TEXT');
+        } else {
+          if (oldVersion < 4) {
+            await db.execute('ALTER TABLE class_packs ADD COLUMN owner_account_id TEXT');
+            await db.execute('ALTER TABLE enrolled_students ADD COLUMN owner_account_id TEXT');
+          }
+          if (oldVersion < 5) {
+            await db.execute('ALTER TABLE class_packs ADD COLUMN expires_at TEXT');
+            await db.execute('ALTER TABLE class_packs ADD COLUMN faculty_id TEXT');
+            await db.execute('ALTER TABLE class_packs ADD COLUMN model_artifact_id TEXT');
+            await db.execute('ALTER TABLE class_packs ADD COLUMN embedding_namespace TEXT');
+            await db.execute('ALTER TABLE class_packs ADD COLUMN consent_version TEXT');
+          }
         }
       },
     );
@@ -315,6 +324,11 @@ class LocalDatabaseService {
         size_bytes INTEGER NOT NULL,
         is_downloaded INTEGER NOT NULL DEFAULT 0,
         downloaded_at TEXT,
+        expires_at TEXT,
+        faculty_id TEXT,
+        model_artifact_id TEXT,
+        embedding_namespace TEXT,
+        consent_version TEXT,
         owner_account_id TEXT
       )
     ''');
@@ -398,6 +412,11 @@ class LocalDatabaseService {
           'size_bytes': packData['size_bytes'] ?? 485990,
           'is_downloaded': 1,
           'downloaded_at': DateTime.now().toIso8601String(),
+          'expires_at': packData['expires_at'],
+          'faculty_id': packData['faculty_id'],
+          'model_artifact_id': packData['model_artifact_id'],
+          'embedding_namespace': packData['embedding_namespace'],
+          'consent_version': packData['consent_version'],
           'owner_account_id': _activeAccountId,
         },
         conflictAlgorithm: ConflictAlgorithm.replace,

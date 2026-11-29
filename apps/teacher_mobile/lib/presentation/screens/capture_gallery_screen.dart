@@ -174,28 +174,38 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                             style: theme.textTheme.bodySmall?.copyWith(color: AppTheme.textMutedLight),
                           ),
                           const SizedBox(height: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: AppTheme.statusMatched.withValues(alpha: 0.1),
-                              borderRadius: BorderRadius.circular(4),
-                              border: Border.all(color: AppTheme.statusMatched.withValues(alpha: 0.3)),
-                            ),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.screen_rotation_outlined, color: AppTheme.statusMatched, size: 14),
-                                SizedBox(width: 5),
-                                Text(
-                                  'Level Landscape Sweep Active',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.bold,
-                                    color: AppTheme.statusMatched,
-                                  ),
+                          Builder(
+                            builder: (context) {
+                              final isLandscape =
+                                  MediaQuery.of(context).orientation == Orientation.landscape;
+                              final badgeColor =
+                                  isLandscape ? AppTheme.statusMatched : Colors.orange.shade700;
+                              return Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: badgeColor.withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(4),
+                                  border: Border.all(color: badgeColor.withValues(alpha: 0.3)),
                                 ),
-                              ],
-                            ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.screen_rotation_outlined, color: badgeColor, size: 14),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      isLandscape
+                                          ? 'Landscape Orientation Confirmed'
+                                          : 'Portrait Detected — Rotate to Landscape',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                        color: badgeColor,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
                           ),
                         ],
                       ),

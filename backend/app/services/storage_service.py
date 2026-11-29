@@ -20,9 +20,11 @@ import uuid
 
 import cloudinary
 import cloudinary.uploader
+from app.core.circuit_breaker import get_circuit_breaker, CircuitBreakerOpenException
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+_cloudinary_breaker = get_circuit_breaker("cloudinary-storage", failure_threshold=5, recovery_timeout=30.0)
 
 _MAX_REMOTE_IMAGE_BYTES = 25 * 1024 * 1024
 _ALLOWED_REMOTE_HOST_SUFFIXES = (".cloudinary.com", "res.cloudinary.com")
@@ -137,7 +139,7 @@ class CloudinaryStorageService:
                 if tags:
                     options["tags"] = tags
 
-                res = cloudinary.uploader.upload(buf, **options)
+                res = _cloudinary_breaker.call(cloudinary.uploader.upload, buf, **options)
                 secure_url = res.get("secure_url") or res.get("url")
                 if not secure_url:
                     raise RuntimeError("Cloudinary upload response omitted secure_url.")
@@ -235,7 +237,7 @@ class CloudinaryStorageService:
             try:
                 public_id = cls._extract_cloudinary_public_id(public_id_or_path)
                 options = {"type": "authenticated"} if is_authenticated else {}
-                res = cloudinary.uploader.destroy(public_id, invalidate=True, **options)
+                res = _cloudinary_breaker.call(cloudinary.uploader.destroy, public_id, invalidate=True, **options)
                 return res.get("result") in ("ok", "not found")
             except Exception as exc:
                 logger.error("Failed to delete Cloudinary asset '%s': %s", public_id_or_path, exc)
