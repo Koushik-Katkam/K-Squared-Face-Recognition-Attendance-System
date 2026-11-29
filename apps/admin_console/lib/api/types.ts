@@ -92,6 +92,13 @@ export interface GovernanceSummary {
   retention_policy_days: number;
 }
 
+export interface BiometricDeletionSummary {
+  pending_count: number;
+  confirmed_count: number;
+  failed_count: number;
+  total_records: number;
+}
+
 export interface PurgeResult {
   purged_frames_count: number;
   freed_bytes: number;

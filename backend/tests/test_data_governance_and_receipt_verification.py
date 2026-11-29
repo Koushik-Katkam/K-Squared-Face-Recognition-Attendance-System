@@ -600,4 +600,63 @@ def test_biometric_physical_purge_on_consent_revocation_and_graduation(db_sessio
     assert db_session.query(EnrollmentProfile).filter(EnrollmentProfile.student_id == student.id).count() == 0
 
 
+def test_biometric_deletion_summary_and_process_endpoints(db_session, seed_data):
+    """
+    Verifies GET /governance/biometric-deletions/summary and POST /governance/biometric-deletions/process
+    with strict role-based access control and state execution.
+    """
+    from fastapi.testclient import TestClient
+    from app.main import create_application
+    from app.core.database import get_db
+    from app.core.security import create_access_token
+    from app.domain.models.academic import User
+    from app.domain.enums import UserRole
+
+    app = create_application()
+    app.dependency_overrides[get_db] = lambda: db_session
+
+    admin_user = seed_data["admin_user"]
+    faculty_user = seed_data["faculty_user"]
+    student_user = User(
+        id="u-student-0099",
+        email="stu0099@kucet.ac.in",
+        hashed_password="hashed_pw_test",
+        role=UserRole.STUDENT,
+        is_active=True,
+    )
+    db_session.add(student_user)
+    db_session.commit()
+
+    admin_token = create_access_token(subject=str(admin_user.id), role="ADMIN")
+    faculty_token = create_access_token(subject=str(faculty_user.id), role="FACULTY")
+    student_token = create_access_token(subject=str(student_user.id), role="STUDENT")
+
+    client = TestClient(app)
+
+    # 1. Faculty / Student should be rejected (403)
+    resp_fac = client.get("/api/v1/governance/biometric-deletions/summary", headers={"Authorization": f"Bearer {faculty_token}"})
+    assert resp_fac.status_code == 403
+
+    resp_stu = client.post("/api/v1/governance/biometric-deletions/process", headers={"Authorization": f"Bearer {student_token}"})
+    assert resp_stu.status_code == 403
+
+    # 2. Admin can retrieve summary
+    resp_adm = client.get("/api/v1/governance/biometric-deletions/summary", headers={"Authorization": f"Bearer {admin_token}"})
+    assert resp_adm.status_code == 200
+    data = resp_adm.json()["data"]
+    assert "pending_count" in data
+    assert "confirmed_count" in data
+    assert "failed_count" in data
+    assert "total_records" in data
+
+    # 3. Admin can trigger batch processing
+    resp_proc = client.post("/api/v1/governance/biometric-deletions/process?limit=10", headers={"Authorization": f"Bearer {admin_token}"})
+    assert resp_proc.status_code == 200
+    proc_data = resp_proc.json()["data"]
+    assert "processed" in proc_data
+    assert "confirmed" in proc_data
+    assert "failed" in proc_data
+
+
+
 

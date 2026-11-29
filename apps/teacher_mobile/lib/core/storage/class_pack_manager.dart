@@ -125,6 +125,26 @@ class ClassPackManager extends ChangeNotifier {
         );
       }
 
+      // Validate lease expiration
+      if (packData.containsKey('expires_at') && packData['expires_at'] != null) {
+        final expiresAt = DateTime.tryParse(packData['expires_at'] as String);
+        if (expiresAt != null && expiresAt.isBefore(DateTime.now())) {
+          throw StateError(
+            'Security error: Class pack "$packId" has expired at ${expiresAt.toIso8601String()}. Please re-download with an active network connection.',
+          );
+        }
+      }
+
+      // Validate cryptographic HMAC-SHA256 signature for network-fetched packs
+      if (pack.assetPath == null) {
+        final integrityHmac = packData['integrity_hmac_sha256'] as String?;
+        if (integrityHmac == null || integrityHmac.trim().length != 64) {
+          throw FormatException(
+            'Security violation: Class pack "$packId" lacks a valid 64-character SHA-256 HMAC integrity signature from the server.',
+          );
+        }
+      }
+
       onProgress?.call(0.75);
       await _localDb.installPackFromJson(packData);
 

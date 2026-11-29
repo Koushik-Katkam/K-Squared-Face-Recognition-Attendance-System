@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import '../core/network/api_service.dart';
 import '../core/network/offline_sync_journal.dart';
+import '../core/hardware/device_hardware_checker.dart';
 import '../data/models/domain_contracts.dart';
 
 class SessionWorkflowState {
@@ -125,6 +126,15 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
         errorMessage: 'Pending offline draft (${e.toString().replaceFirst('Exception: ', '')}). Reconnect before online photo upload.',
       );
     }
+  }
+
+  Future<HardwareReadinessResult> checkHardwareReadiness({DeviceHardwareChecker? checker}) async {
+    final activeChecker = checker ?? const DeviceHardwareChecker();
+    final result = await activeChecker.checkReadiness();
+    if (!result.isReady) {
+      state = state.copyWith(errorMessage: result.warningMessage);
+    }
+    return result;
   }
 
   void setConductedUnits(int count) {

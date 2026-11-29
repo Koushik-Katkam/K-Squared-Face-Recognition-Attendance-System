@@ -17,6 +17,7 @@ from app.schemas.governance import (
     StudentConsentStatus,
     ConsentToggleRequest,
     GovernanceSummaryResponse,
+    BiometricDeletionSummaryResponse,
 )
 from app.services.governance_service import GovernanceService
 
@@ -83,4 +84,41 @@ def toggle_student_consent(
         correlation_id=correlation_id,
     )
     return ResponseEnvelope(data=result, correlation_id=correlation_id)
+
+
+@router.get(
+    "/biometric-deletions/summary",
+    response_model=ResponseEnvelope[BiometricDeletionSummaryResponse],
+    status_code=status.HTTP_200_OK,
+)
+def get_biometric_deletion_summary(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """
+    Returns counts of pending, confirmed, and failed biometric physical deletions.
+    """
+    summary = GovernanceService.get_biometric_deletion_summary(db)
+    return ResponseEnvelope(data=summary, correlation_id=correlation_id)
+
+
+@router.post(
+    "/biometric-deletions/process",
+    response_model=ResponseEnvelope[dict],
+    status_code=status.HTTP_200_OK,
+)
+def process_biometric_deletions(
+    limit: int = 50,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """
+    Manually triggers an immediate batch sweep of pending durable biometric deletions.
+    """
+    result = GovernanceService.process_pending_biometric_deletions(db=db, limit=limit)
+    db.commit()
+    return ResponseEnvelope(data=result, correlation_id=correlation_id)
+
 

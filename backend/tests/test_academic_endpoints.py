@@ -135,6 +135,24 @@ def test_academic_offering_class_pack_endpoint(auth_client, db_session, seed_dat
     res_unauth = unauth_client.get(f"/api/v1/academic/offerings/{offering_id}/class-pack")
     assert res_unauth.status_code == 401
 
+    # Negative test 3: Faculty with expired assignment date range strictly rejected (403)
+    from datetime import date, timedelta
+    from app.domain.models.academic import FacultyAssignment
+    assignment = db_session.query(FacultyAssignment).filter_by(offering_id=offering_id).first()
+    assert assignment is not None
+    # Expire the assignment in the past
+    assignment.start_date = date.today() - timedelta(days=60)
+    assignment.end_date = date.today() - timedelta(days=1)
+    db_session.commit()
+
+    faculty_user = seed_data["faculty_user"]
+    faculty_token = create_access_token(subject=str(faculty_user.id), role="FACULTY")
+    fac_client = TestClient(auth_client.app)
+    fac_client.headers.update({"Authorization": f"Bearer {faculty_token}"})
+    res_expired = fac_client.get(f"/api/v1/academic/offerings/{offering_id}/class-pack")
+    assert res_expired.status_code == 403
+    assert res_expired.json()["error"]["reason_code"] == "ASSIGNMENT_DATE_OUT_OF_RANGE"
+
 
 def test_academic_students_endpoint(auth_client):
     response = auth_client.get("/api/v1/academic/students")

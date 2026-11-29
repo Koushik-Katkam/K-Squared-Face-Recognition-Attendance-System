@@ -241,7 +241,7 @@ class AcademicService:
                     reason_code="DEPARTMENT_ACCESS_RESTRICTED",
                 )
 
-        # 3. Faculty restriction: strictly actively assigned offerings
+        # 3. Faculty restriction: strictly actively assigned offerings with valid date range
         if user.role in (UserRole.FACULTY, UserRole.SUB_ADMIN):
             faculty = db.query(Faculty).filter_by(user_id=user.id).first()
             if not faculty:
@@ -254,6 +254,16 @@ class AcademicService:
                 raise PermissionDeniedError(
                     message="Not authorized to download class pack for unassigned offering.",
                     reason_code="OFFERING_ACCESS_RESTRICTED",
+                )
+            today = utc_now().date()
+            effective_assignment = any(
+                a.is_active and a.offering_id == offering_id and a.start_date <= today <= a.end_date
+                for a in faculty.assignments
+            )
+            if not effective_assignment:
+                raise PermissionDeniedError(
+                    message="Faculty assignment for this offering is not currently effective for today's date.",
+                    reason_code="ASSIGNMENT_DATE_OUT_OF_RANGE",
                 )
 
         term = db.get(Term, offering.term_id)

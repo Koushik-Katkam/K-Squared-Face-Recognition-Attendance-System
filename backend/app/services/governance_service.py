@@ -340,6 +340,23 @@ class GovernanceService:
         }
 
     @staticmethod
+    def get_biometric_deletion_summary(db: Session) -> dict:
+        stmt = select(
+            BiometricDeletionRecord.status,
+            func.count(BiometricDeletionRecord.id)
+        ).group_by(BiometricDeletionRecord.status)
+        counts = dict(db.execute(stmt).all())
+        pending = counts.get(BiometricDeletionStatus.PENDING.value, 0)
+        confirmed = counts.get(BiometricDeletionStatus.CONFIRMED.value, 0)
+        failed = counts.get(BiometricDeletionStatus.FAILED.value, 0)
+        return {
+            "pending_count": pending,
+            "confirmed_count": confirmed,
+            "failed_count": failed,
+            "total_records": sum(counts.values()),
+        }
+
+    @staticmethod
     def toggle_student_biometric_consent(
         db: Session,
         request: ConsentToggleRequest,

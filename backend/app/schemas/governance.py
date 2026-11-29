@@ -49,3 +49,11 @@ class GovernanceSummaryResponse(BaseModel):
     disk_usage_mb: float
     retention_policy_days: int
 
+
+class BiometricDeletionSummaryResponse(BaseModel):
+    pending_count: int
+    confirmed_count: int
+    failed_count: int
+    total_records: int
+
+

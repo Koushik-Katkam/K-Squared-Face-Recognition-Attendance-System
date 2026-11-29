@@ -68,8 +68,8 @@ export default function GovernancePage() {
             studentId: s.id,
             rollNumber: s.roll_number,
             fullName: s.full_name,
-            biometricConsentActive: s.consent_signed ?? true,
-            alternativeRollCallRequired: !(s.consent_signed ?? true),
+            biometricConsentActive: s.consent_signed ?? false,
+            alternativeRollCallRequired: !(s.consent_signed ?? false),
           }))
         );
         setIsLiveBackend(true);

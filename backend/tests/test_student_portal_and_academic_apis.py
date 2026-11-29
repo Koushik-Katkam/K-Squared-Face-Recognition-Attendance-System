@@ -262,6 +262,14 @@ def test_student_portal_and_academic_workflows(client, db):
     assert "text/csv" in export_res.headers.get("content-type", "")
     assert "Roll Number,Student Name,Attended Units,Conducted Units" in export_res.text
 
+    # 11b. Verify formula injection neutralization
+    from app.api.v1.attendance import _sanitize_cell
+    assert _sanitize_cell("=1+1") == "'=1+1"
+    assert _sanitize_cell("+cmd|' /C calc'!A0") == "'+cmd|' /C calc'!A0"
+    assert _sanitize_cell("-20") == "'-20"
+    assert _sanitize_cell("@SUM(A1:A5)") == "'@SUM(A1:A5)"
+    assert _sanitize_cell("SAFE_ROLL_01") == "SAFE_ROLL_01"
+
     # Teardown & Clean up test records
     try:
         db.query(AttendanceAppeal).filter(AttendanceAppeal.student_id == student.id).delete()

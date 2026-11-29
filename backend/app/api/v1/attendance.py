@@ -192,6 +192,13 @@ def get_offering_analytics(
     return ResponseEnvelope(data=analytics, correlation_id=correlation_id)
 
 
+def _sanitize_cell(val: any) -> any:
+    """Neutralizes CSV / Excel formula injection (OWASP / CWE-1236)."""
+    if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{val}"
+    return val
+
+
 @router.get("/offerings/{offering_id}/export/csv")
 def export_offering_attendance_csv(
     offering_id: str,
@@ -232,8 +239,8 @@ def export_offering_attendance_csv(
                 status_label = "DETENTION_RISK"
 
         writer.writerow([
-            stat.roll_number,
-            stat.full_name,
+            _sanitize_cell(stat.roll_number),
+            _sanitize_cell(stat.full_name),
             stat.attended_conducted_units,
             stat.eligible_conducted_units,
             pct_str,
@@ -317,8 +324,8 @@ def export_offering_attendance_xlsx(
                 status_label = "DETENTION_RISK"
 
         row = [
-            stat.roll_number,
-            stat.full_name,
+            _sanitize_cell(stat.roll_number),
+            _sanitize_cell(stat.full_name),
             stat.attended_conducted_units,
             stat.eligible_conducted_units,
             pct_str,

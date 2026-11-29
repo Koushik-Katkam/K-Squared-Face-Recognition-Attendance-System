@@ -28,6 +28,8 @@ class MockClassPackApiService extends FrsApiService {
     'subject_name': 'Operating Systems',
     'schema_version': '1.0.0',
     'consent_version': 'DPDP_ACT_2023_V1',
+    'integrity_hmac_sha256': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    'expires_at': DateTime.now().add(const Duration(hours: 24)).toIso8601String(),
     'students': [
       {
         'student_id': 'stud-001',
@@ -90,6 +92,33 @@ void main() {
       expect(pack.subtitle, 'CE201: Surveying I');
       expect(pack.enrolledStudentCount, 60);
       expect(pack.formattedSize, isNotEmpty);
+    });
+
+    test('downloadClassPack rejects payload lacking valid 64-char HMAC signature', () async {
+      final manager = ClassPackManager();
+      final badApi = MockClassPackApiService();
+      badApi.mockPackPayload['integrity_hmac_sha256'] = 'invalid-short-hmac';
+
+      await manager.fetchAssignedPacks(badApi);
+
+      expect(
+        () => manager.downloadClassPack('offering-test-001', apiService: badApi),
+        throwsA(isA<FormatException>()),
+      );
+    });
+
+    test('downloadClassPack rejects expired class pack', () async {
+      final manager = ClassPackManager();
+      final expiredApi = MockClassPackApiService();
+      expiredApi.mockPackPayload['integrity_hmac_sha256'] = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+      expiredApi.mockPackPayload['expires_at'] = DateTime.now().subtract(const Duration(minutes: 5)).toIso8601String();
+
+      await manager.fetchAssignedPacks(expiredApi);
+
+      expect(
+        () => manager.downloadClassPack('offering-test-001', apiService: expiredApi),
+        throwsA(isA<StateError>()),
+      );
     });
   });
 }

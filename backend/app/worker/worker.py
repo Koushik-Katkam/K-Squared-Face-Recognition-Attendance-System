@@ -438,6 +438,8 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
     last_purge_ts = 0.0
     purge_interval_sec = float(os.getenv("RETENTION_PURGE_INTERVAL_SECONDS", "3600"))
     retention_days = int(os.getenv("RAW_FRAME_RETENTION_DAYS", "7"))
+    last_deletion_ts = 0.0
+    deletion_interval_sec = float(os.getenv("BIOMETRIC_DELETION_INTERVAL_SECONDS", "60"))
 
     while running:
         db = SessionLocal()
@@ -479,6 +481,21 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                     db.rollback()
                     logger.warning(f"Scheduled retention purge skipped/failed: {purge_exc}")
                 last_purge_ts = now_mono
+
+            if now_mono - last_deletion_ts >= deletion_interval_sec:
+                try:
+                    from app.services.governance_service import GovernanceService
+
+                    del_res = GovernanceService.process_pending_biometric_deletions(db=db, limit=50)
+                    db.commit()
+                    if del_res.get("confirmed", 0) > 0 or del_res.get("failed", 0) > 0:
+                        logger.info(
+                            f"Periodic biometric deletion sweep: confirmed={del_res.get('confirmed')}, failed={del_res.get('failed')}"
+                        )
+                except Exception as del_exc:
+                    db.rollback()
+                    logger.warning(f"Periodic biometric deletion sweep failed: {del_exc}")
+                last_deletion_ts = now_mono
 
             claimed_jobs = QueueService.claim_jobs(db, worker_id=worker_id, limit=5)
             if claimed_jobs:

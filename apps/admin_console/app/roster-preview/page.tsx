@@ -23,8 +23,8 @@ export default async function LiveRosterPreviewPage() {
     rollNumber: s.roll_number,
     fullName: s.full_name,
     cohort: `Term ${s.current_term}`,
-    templateEnrolled: true,
-    consentSigned: s.consent_signed ?? true,
+    templateEnrolled: Boolean(s.consent_signed),
+    consentSigned: s.consent_signed ?? false,
     status: (s.status as "ACTIVE" | "ON_LEAVE") || "ACTIVE",
   }));
 
