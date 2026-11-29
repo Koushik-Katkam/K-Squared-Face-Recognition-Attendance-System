@@ -22,14 +22,17 @@ const REALTIME_EVENT_TYPES = [
 export function subscribeToRealtimeEvents(
   channels: string[],
   onEvent: (event: RealtimeEvent) => void,
-  onError?: (err: any) => void
+  onError?: (err: any) => void,
+  onStatusChange?: (status: "connected" | "reconnecting" | "offline") => void
 ): () => void {
   if (typeof window === "undefined" || !("EventSource" in window)) {
+    onStatusChange?.("offline");
     return () => {};
   }
 
   const token = getAuthToken();
   if (!token) {
+    onStatusChange?.("offline");
     return () => {};
   }
 
@@ -42,6 +45,7 @@ export function subscribeToRealtimeEvents(
     try {
       const data = JSON.parse(e.data) as RealtimeEvent;
       retryAttempt = 0;
+      onStatusChange?.("connected");
       onEvent(data);
     } catch {
       // Ignore heartbeat / non-JSON comment frames
@@ -51,9 +55,12 @@ export function subscribeToRealtimeEvents(
   const scheduleReconnect = (err?: any) => {
     if (onError && err !== undefined) onError(err);
     if (!closed && retryAttempt < 5) {
+      onStatusChange?.("reconnecting");
       const delayMs = Math.min(30000, 1000 * Math.pow(2, retryAttempt));
       retryAttempt += 1;
       reconnectTimer = setTimeout(connect, delayMs);
+    } else if (retryAttempt >= 5) {
+      onStatusChange?.("offline");
     }
   };
 
@@ -73,6 +80,10 @@ export function subscribeToRealtimeEvents(
       const streamUrl = `${getApiBase()}/events/stream?channels=${encodedChannels}&ticket=${encodedTicket}`;
 
       eventSource = new EventSource(streamUrl);
+      eventSource.onopen = () => {
+        retryAttempt = 0;
+        onStatusChange?.("connected");
+      };
       eventSource.onmessage = handleMessage;
       REALTIME_EVENT_TYPES.forEach((evtType) => {
         eventSource?.addEventListener(evtType, handleMessage as EventListener);

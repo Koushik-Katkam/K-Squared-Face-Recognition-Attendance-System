@@ -20,6 +20,20 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
   final _picker = ImagePicker();
 
   Future<void> _capturePhoto() async {
+    final hwResult = await ref.read(sessionProvider.notifier).checkHardwareReadiness();
+    if (!hwResult.isReady) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(hwResult.warningMessage ?? 'Hardware readiness check failed.'),
+            backgroundColor: AppTheme.errorRed,
+            duration: const Duration(seconds: 5),
+          ),
+        );
+      }
+      return;
+    }
+
     try {
       final photo = await _picker.pickImage(
         source: ImageSource.camera,
@@ -58,6 +72,20 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
   }
 
   Future<void> _pickGalleryPhotos() async {
+    final hwResult = await ref.read(sessionProvider.notifier).checkHardwareReadiness();
+    if (!hwResult.isReady) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(hwResult.warningMessage ?? 'Hardware readiness check failed.'),
+            backgroundColor: AppTheme.errorRed,
+            duration: const Duration(seconds: 5),
+          ),
+        );
+      }
+      return;
+    }
+
     try {
       final photos = await _picker.pickMultiImage(
         maxWidth: 3840,
@@ -144,6 +172,30 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                           Text(
                             'Hold device horizontally in landscape. Capture 2-3 overlapping sweeps to ensure full row-by-row coverage of all students.',
                             style: theme.textTheme.bodySmall?.copyWith(color: AppTheme.textMutedLight),
+                          ),
+                          const SizedBox(height: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: AppTheme.statusMatched.withValues(alpha: 0.1),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(color: AppTheme.statusMatched.withValues(alpha: 0.3)),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.screen_rotation_outlined, color: AppTheme.statusMatched, size: 14),
+                                SizedBox(width: 5),
+                                Text(
+                                  'Level Landscape Sweep Active',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: AppTheme.statusMatched,
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ],
                       ),
