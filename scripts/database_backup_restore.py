@@ -14,9 +14,39 @@ import sys
 import time
 
 # Ensure backend is on PYTHONPATH
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "backend"))
 
 from app.core.database_backup import DatabaseBackupManager
+
+
+def _validate_safe_path(user_supplied_path: str, allow_create_parent: bool = False) -> Path:
+    """
+    Sanitizes and resolves CLI path inputs to prevent path traversal vulnerabilities (CWE-22 / SonarCloud S2083).
+    Ensures all input and output files strictly reside within the trusted workspace root directory tree.
+    """
+    if "\0" in user_supplied_path:
+        raise ValueError("Null byte injection detected in path argument")
+
+    parts = Path(user_supplied_path).parts
+    if ".." in parts:
+        raise ValueError(f"Path traversal sequence '..' forbidden in path: {user_supplied_path}")
+
+    candidate = Path(user_supplied_path)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+    else:
+        resolved = (REPO_ROOT / candidate).resolve()
+
+    if not resolved.is_relative_to(REPO_ROOT):
+        raise ValueError(
+            f"Path traversal violation: '{user_supplied_path}' resolves outside allowed workspace root: {REPO_ROOT}"
+        )
+
+    if allow_create_parent:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+
+    return resolved
 
 
 def main():
@@ -55,17 +85,18 @@ def main():
             "biometric_deletion_records": [],
         }
         pkg = mgr.create_encrypted_backup(demo_tables, metadata={"environment": "production", "dr_tier": "tier_1"})
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_path, "w", encoding="utf-8") as f:
+        safe_out_path = _validate_safe_path(args.out, allow_create_parent=True)
+        with open(safe_out_path, "w", encoding="utf-8") as f:
             json.dump(pkg, f, indent=2)
-        print(f"[OK] Encrypted backup generated successfully at: {out_path}")
+        print(f"[OK] Encrypted backup generated successfully at: {safe_out_path}")
         print(f"     SHA-256 Digest: {pkg['encrypted_sha256']}")
         print(f"     Tables Backed Up: {list(pkg['record_counts'].keys())}")
 
     elif args.command == "verify-drill":
-        in_path = Path(args.input_file)
-        with open(in_path, "r", encoding="utf-8") as f:
+        safe_in_path = _validate_safe_path(args.input_file)
+        if not safe_in_path.is_file():
+            raise FileNotFoundError(f"Backup file not found: {safe_in_path}")
+        with open(safe_in_path, "r", encoding="utf-8") as f:
             pkg = json.load(f)
         drill_res = mgr.run_restoration_drill(pkg)
         print(f"[PASS] Disaster Recovery Restoration Drill Completed in {drill_res['duration_ms']} ms")
@@ -73,8 +104,10 @@ def main():
         print(f"       Record Counts: {drill_res['restored_record_counts']}")
 
     elif args.command == "pitr-drill":
-        in_path = Path(args.input_file)
-        with open(in_path, "r", encoding="utf-8") as f:
+        safe_in_path = _validate_safe_path(args.input_file)
+        if not safe_in_path.is_file():
+            raise FileNotFoundError(f"Backup file not found: {safe_in_path}")
+        with open(safe_in_path, "r", encoding="utf-8") as f:
             pkg = json.load(f)
         drill_res = mgr.run_restoration_drill(pkg, target_timestamp=args.target_ts)
         print(f"[PASS] Point-in-Time Recovery Drill Completed in {drill_res['duration_ms']} ms")

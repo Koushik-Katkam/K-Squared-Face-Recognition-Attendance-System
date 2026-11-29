@@ -1070,6 +1070,8 @@ export default function DemoVisualizerPage() {
                   activeResult.attendance_granted.map((item: DemoStudentResult) => (
                     <div
                       key={item.student_id}
+                      role="button"
+                      tabIndex={0}
                       onClick={() =>
                         setInspectComparison({
                           title: item.full_name,
@@ -1081,7 +1083,21 @@ export default function DemoVisualizerPage() {
                           isPresent: true,
                         })
                       }
-                      className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/30 hover:bg-emerald-50/80 transition space-y-2.5 cursor-pointer shadow-2xs hover:shadow-xs"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setInspectComparison({
+                            title: item.full_name,
+                            rollNumber: item.roll_number,
+                            faceCropBase64: item.face_crop_base64,
+                            referencePhotoBase64: item.reference_photo_base64,
+                            similarityScore: item.similarity_score,
+                            effectiveThreshold: matchThreshold,
+                            isPresent: true,
+                          });
+                        }
+                      }}
+                      className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/30 hover:bg-emerald-50/80 transition space-y-2.5 cursor-pointer shadow-2xs hover:shadow-xs focus:outline-hidden focus:ring-2 focus:ring-emerald-500"
                       title="Click to view full-resolution comparison"
                     >
                       <div className="flex items-center justify-between">
@@ -1138,6 +1154,8 @@ export default function DemoVisualizerPage() {
                   activeResult.attendance_not_granted.map((item: DemoStudentResult) => (
                     <div
                       key={item.student_id}
+                      role="button"
+                      tabIndex={0}
                       onClick={() =>
                         setInspectComparison({
                           title: item.full_name,
@@ -1149,7 +1167,21 @@ export default function DemoVisualizerPage() {
                           isPresent: false,
                         })
                       }
-                      className="p-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 transition flex items-center justify-between cursor-pointer"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setInspectComparison({
+                            title: item.full_name,
+                            rollNumber: item.roll_number,
+                            faceCropBase64: null,
+                            referencePhotoBase64: item.reference_photo_base64,
+                            similarityScore: null,
+                            effectiveThreshold: matchThreshold,
+                            isPresent: false,
+                          });
+                        }
+                      }}
+                      className="p-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 transition flex items-center justify-between cursor-pointer focus:outline-hidden focus:ring-2 focus:ring-slate-400"
                       title="Click to inspect enrolled portrait"
                     >
                       <div className="flex items-center space-x-3">
@@ -1340,12 +1372,24 @@ export default function DemoVisualizerPage() {
       {/* Full-Resolution Biometric Photo Comparison Lightbox */}
       {inspectComparison && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Biometric Photo Comparison"
+          tabIndex={-1}
           className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => setInspectComparison(null)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              setInspectComparison(null);
+            }
+          }}
         >
           <div
-            className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150"
+            role="document"
+            tabIndex={0}
+            className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150 focus:outline-hidden"
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between pb-4 border-b border-slate-100">
               <div className="flex items-center space-x-3">
