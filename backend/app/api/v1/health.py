@@ -19,14 +19,17 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.circuit_breaker import get_all_circuit_breakers
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.slo import slo_registry
 from app.domain.enums import JobState
 from app.domain.models.job import VisionJob, WorkerHeartbeat
 from app.domain.models.model_registry import ModelArtifact
 from app.domain.models.outbox import OutboxEvent
 from app.schemas.common import ResponseEnvelope
 from app.services.event_broadcaster import broadcaster
+from app.services.queue_service import QueueService
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/health", tags=["Health & Observability"])
@@ -312,6 +315,7 @@ def prometheus_metrics(db: Session = Depends(get_db)):
     worker_status = 0
     registry_status = 0
     pending_jobs = 0
+    dead_letter_jobs = 0
     pending_outbox = 0
 
     try:
@@ -341,6 +345,9 @@ def prometheus_metrics(db: Session = Depends(get_db)):
                 VisionJob.status.in_([JobState.PENDING, JobState.LEASED, JobState.RUNNING])
             )
         ).scalar() or 0
+        dead_letter_jobs = db.execute(
+            select(func.count(VisionJob.id)).where(VisionJob.status == JobState.TERMINAL_FAILURE)
+        ).scalar() or 0
         pending_outbox = db.execute(
             select(func.count(OutboxEvent.id)).where(OutboxEvent.is_published == False)
         ).scalar() or 0
@@ -367,6 +374,10 @@ def prometheus_metrics(db: Session = Depends(get_db)):
         "# TYPE frs_vision_queue_pending_jobs gauge",
         f"frs_vision_queue_pending_jobs {pending_jobs}",
         "",
+        "# HELP frs_vision_queue_dead_letter_jobs Current count of terminal failure poison-pill jobs in dead-letter queue.",
+        "# TYPE frs_vision_queue_dead_letter_jobs gauge",
+        f"frs_vision_queue_dead_letter_jobs {dead_letter_jobs}",
+        "",
         "# HELP frs_outbox_pending_events Current unpublished events awaiting relay dispatch.",
         "# TYPE frs_outbox_pending_events gauge",
         f"frs_outbox_pending_events {pending_outbox}",
@@ -380,4 +391,70 @@ def prometheus_metrics(db: Session = Depends(get_db)):
         "frs_planned_units_invariant_verified 1",
         "",
     ]
+
+    # Circuit breaker states (0 = CLOSED, 1 = OPEN, 2 = HALF_OPEN)
+    state_map = {"CLOSED": 0, "OPEN": 1, "HALF_OPEN": 2}
+    cb_status = get_all_circuit_breakers()
+    if cb_status:
+        lines.append("# HELP frs_circuit_breaker_state Circuit breaker status (0=CLOSED, 1=OPEN, 2=HALF_OPEN).")
+        lines.append("# TYPE frs_circuit_breaker_state gauge")
+        for cb_name, cb_info in cb_status.items():
+            st_val = state_map.get(cb_info["state"], 0)
+            lines.append(f'frs_circuit_breaker_state{{name="{cb_name}"}} {st_val}')
+        lines.append("")
+
+    # SLO remaining error budgets
+    slo_data = slo_registry.get_all_slos()
+    lines.append("# HELP frs_slo_budget_remaining_percent Remaining error budget percentage for registered SLOs.")
+    lines.append("# TYPE frs_slo_budget_remaining_percent gauge")
+    for obj in slo_data["objectives"]:
+        lines.append(f'frs_slo_budget_remaining_percent{{slo="{obj["id"]}"}} {obj["remaining_budget_percentage"]:.2f}')
+    lines.append("")
+
     return "\n".join(lines)
+
+
+@router.get("/slos", response_model=ResponseEnvelope[dict])
+def get_slos_and_error_budgets():
+    """Returns authoritative SLI, SLO performance tracking, and error budget accounting."""
+    return ResponseEnvelope(
+        data=slo_registry.get_all_slos(),
+        correlation_id="slo-evaluation",
+    )
+
+
+@router.get("/circuit-breakers", response_model=ResponseEnvelope[dict])
+def get_circuit_breakers_status():
+    """Returns runtime status and trip counters for all downstream circuit breakers."""
+    return ResponseEnvelope(
+        data=get_all_circuit_breakers(),
+        correlation_id="circuit-breakers-check",
+    )
+
+
+@router.get("/queue/dead-letter", response_model=ResponseEnvelope[list])
+def get_dead_letter_queue(
+    limit: int = 50,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+):
+    """Inspects poison-pill jobs quarantined in the dead-letter queue."""
+    jobs = QueueService.get_dead_letter_jobs(db, limit=limit, offset=offset)
+    serialized = [
+        {
+            "id": j.id,
+            "session_id": j.session_id,
+            "frame_id": j.frame_id,
+            "attempt_count": j.attempt_count,
+            "max_attempts": j.max_attempts,
+            "error_message": j.error_message,
+            "created_at": j.created_at.isoformat() if j.created_at else None,
+            "updated_at": j.updated_at.isoformat() if j.updated_at else None,
+        }
+        for j in jobs
+    ]
+    return ResponseEnvelope(
+        data=serialized,
+        correlation_id="dead-letter-inspection",
+    )
+
