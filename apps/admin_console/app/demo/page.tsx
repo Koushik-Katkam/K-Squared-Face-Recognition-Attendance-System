@@ -56,13 +56,51 @@ export default function DemoVisualizerPage() {
   const [zoomLevel, setZoomLevel] = useState<number>(1.0);
 
   // Calibration thresholds (calibrated to OpenCV Zoo SFace & YuNet defaults)
-  const [matchThreshold, setMatchThreshold] = useState<number>(0.363);
-  const [marginThreshold, setMarginThreshold] = useState<number>(0.10);
+  const [matchThreshold, setMatchThreshold] = useState<number>(0.380);
+  const [marginThreshold, setMarginThreshold] = useState<number>(0.080);
   const [blurThreshold, setBlurThreshold] = useState<number>(20.0);
   const [selectedDepartment, setSelectedDepartment] = useState<string>("ALL");
   const [selectedYear, setSelectedYear] = useState<number | "ALL">("ALL");
   const [selectedCohortMode, setSelectedCohortMode] = useState<"ALL" | "STANDARD" | "MIXED">("ALL");
+  const [selectedModel, setSelectedModel] = useState<string>("option_1");
   const [showConfig, setShowConfig] = useState(false);
+
+  const [inspectComparison, setInspectComparison] = useState<{
+    title: string;
+    rollNumber: string;
+    faceCropBase64?: string | null;
+    referencePhotoBase64?: string | null;
+    similarityScore?: number | null;
+    effectiveThreshold?: number | null;
+    isPresent: boolean;
+  } | null>(null);
+
+  const MODEL_OPTIONS = [
+    {
+      id: "option_1",
+      name: "ArcFace MobileNet (512-D High Speed)",
+      short: "ArcFace (512-D)",
+      badge: "512-D High Speed",
+    },
+    {
+      id: "option_3",
+      name: "OpenCV Zoo SFace (128-D Standard)",
+      short: "SFace (128-D)",
+      badge: "128-D OpenCV Zoo",
+    },
+    {
+      id: "finetuned_v2",
+      name: "KUCET Calibrated SFace (128-D Indian-Face Tuned)",
+      short: "Calibrated (128-D)",
+      badge: "128-D Indian-Face Tuned",
+    },
+    {
+      id: "ml_kit_v1",
+      name: "Google ML Kit + MobileFaceNet (512-D High Accuracy)",
+      short: "Google ML Kit (512-D)",
+      badge: "512-D Google ML Kit",
+    },
+  ];
 
   // Gallery
   const [enrolledStudents, setEnrolledStudents] = useState<DemoEnrolledStudentSummary[]>([]);
@@ -71,17 +109,18 @@ export default function DemoVisualizerPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    void loadEnrolledGallery(selectedDepartment, selectedYear, selectedCohortMode);
-  }, [selectedDepartment, selectedYear, selectedCohortMode]);
+    void loadEnrolledGallery(selectedDepartment, selectedYear, selectedCohortMode, selectedModel);
+  }, [selectedDepartment, selectedYear, selectedCohortMode, selectedModel]);
 
   const loadEnrolledGallery = async (
     dept: string = selectedDepartment,
     year: number | "ALL" = selectedYear,
-    mode: string = selectedCohortMode
+    mode: string = selectedCohortMode,
+    modelId: string = selectedModel
   ) => {
     setEnrolledLoading(true);
     try {
-      const students = await getDemoEnrolledStudents(dept, year, mode);
+      const students = await getDemoEnrolledStudents(dept, year, mode, modelId);
       if (students) {
         setEnrolledStudents(students);
       }
@@ -158,7 +197,8 @@ export default function DemoVisualizerPage() {
           blurThreshold,
           selectedDepartment,
           selectedYear,
-          selectedCohortMode
+          selectedCohortMode,
+          selectedModel
         );
         setFrames((prev) =>
           prev.map((f) => (f.id === frameToRun.id ? { ...f, result: res, loading: false } : f))
@@ -192,7 +232,8 @@ export default function DemoVisualizerPage() {
           blurThreshold,
           selectedDepartment,
           selectedYear,
-          selectedCohortMode
+          selectedCohortMode,
+          selectedModel
         );
         setFrames((prev) =>
           prev.map((item) => (item.id === f.id ? { ...item, result: res, loading: false } : item))
@@ -240,7 +281,8 @@ export default function DemoVisualizerPage() {
         blurThreshold,
         selectedDepartment,
         selectedYear,
-        selectedCohortMode
+        selectedCohortMode,
+        selectedModel
       );
       setFrames((prev) =>
         prev.map((f) => (f.id === newFrame.id ? { ...f, result: analysis, loading: false } : f))
@@ -418,6 +460,49 @@ export default function DemoVisualizerPage() {
               <option value="STANDARD">Standard Departmental Cohort</option>
               <option value="MIXED">Mixed / Joint Elective Pool</option>
             </select>
+          </div>
+        </div>
+
+        {/* Model Architecture Switcher */}
+        <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center space-x-2">
+            <Sliders className="w-3.5 h-3.5 text-institutional-navy" />
+            <span className="text-xs font-semibold text-slate-700">Recognition Model:</span>
+            <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+              {MODEL_OPTIONS.find((m) => m.id === selectedModel)?.badge || selectedModel}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-xl border border-slate-200">
+            {MODEL_OPTIONS.map((m) => {
+              const isSelected = selectedModel === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedModel(m.id);
+                    if (m.id === "option_1" || m.id === "ml_kit_v1") {
+                      setMatchThreshold(0.380);
+                      setMarginThreshold(0.080);
+                    } else if (m.id === "finetuned_v2") {
+                      setMatchThreshold(0.482);
+                      setMarginThreshold(0.10);
+                    } else {
+                      setMatchThreshold(0.363);
+                      setMarginThreshold(0.045);
+                    }
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition text-center truncate ${
+                    isSelected
+                      ? "bg-white text-institutional-navy font-bold shadow-xs border border-slate-300"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
+                  }`}
+                  title={m.name}
+                >
+                  {m.short}
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
@@ -985,16 +1070,31 @@ export default function DemoVisualizerPage() {
                   activeResult.attendance_granted.map((item: DemoStudentResult) => (
                     <div
                       key={item.student_id}
-                      className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/30 hover:bg-emerald-50/70 transition space-y-2.5"
+                      onClick={() =>
+                        setInspectComparison({
+                          title: item.full_name,
+                          rollNumber: item.roll_number,
+                          faceCropBase64: item.face_crop_base64,
+                          referencePhotoBase64: item.reference_photo_base64,
+                          similarityScore: item.similarity_score,
+                          effectiveThreshold: matchThreshold,
+                          isPresent: true,
+                        })
+                      }
+                      className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/30 hover:bg-emerald-50/80 transition space-y-2.5 cursor-pointer shadow-2xs hover:shadow-xs"
+                      title="Click to view full-resolution comparison"
                     >
                       <div className="flex items-center justify-between">
                         <div>
                           <p className="text-xs font-bold text-slate-900">{item.full_name}</p>
                           <p className="text-[11px] font-mono text-slate-500">{item.roll_number}</p>
                         </div>
-                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                          ATTENDANCE: PRESENT
-                        </span>
+                        <div className="flex items-center space-x-2">
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                            ATTENDANCE: PRESENT
+                          </span>
+                          <ZoomIn className="w-3.5 h-3.5 text-emerald-600" />
+                        </div>
                       </div>
 
                       {/* Side-by-side Evidence: Detected Crop vs Enrolled Database Portrait */}
@@ -1003,7 +1103,7 @@ export default function DemoVisualizerPage() {
                           <img
                             src={item.face_crop_base64 || ""}
                             alt="Crop"
-                            className="w-12 h-12 rounded-md object-cover border border-slate-200"
+                            className="w-12 h-12 rounded-md object-cover object-top border border-slate-200 shadow-2xs"
                           />
                           <span className="text-[9px] text-slate-500 font-medium mt-1">Classroom Crop</span>
                         </div>
@@ -1018,7 +1118,7 @@ export default function DemoVisualizerPage() {
                           <img
                             src={item.reference_photo_base64 || ""}
                             alt="Enrolled"
-                            className="w-12 h-12 rounded-md object-cover border border-slate-200"
+                            className="w-12 h-12 rounded-md object-cover object-top border border-slate-200 shadow-2xs"
                           />
                           <span className="text-[9px] text-slate-500 font-medium mt-1">DB Reference</span>
                         </div>
@@ -1038,13 +1138,25 @@ export default function DemoVisualizerPage() {
                   activeResult.attendance_not_granted.map((item: DemoStudentResult) => (
                     <div
                       key={item.student_id}
-                      className="p-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 transition flex items-center justify-between"
+                      onClick={() =>
+                        setInspectComparison({
+                          title: item.full_name,
+                          rollNumber: item.roll_number,
+                          faceCropBase64: null,
+                          referencePhotoBase64: item.reference_photo_base64,
+                          similarityScore: null,
+                          effectiveThreshold: matchThreshold,
+                          isPresent: false,
+                        })
+                      }
+                      className="p-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 transition flex items-center justify-between cursor-pointer"
+                      title="Click to inspect enrolled portrait"
                     >
                       <div className="flex items-center space-x-3">
                         <img
                           src={item.reference_photo_base64 || ""}
                           alt="Enrolled"
-                          className="w-10 h-10 rounded-md object-cover border border-slate-200"
+                          className="w-10 h-10 rounded-md object-cover object-top border border-slate-200"
                         />
                         <div>
                           <p className="text-xs font-semibold text-slate-900">{item.full_name}</p>
@@ -1224,6 +1336,113 @@ export default function DemoVisualizerPage() {
           </div>
         )}
       </div>
+
+      {/* Full-Resolution Biometric Photo Comparison Lightbox */}
+      {inspectComparison && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setInspectComparison(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-4 border-b border-slate-100">
+              <div className="flex items-center space-x-3">
+                <div
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center ${
+                    inspectComparison.isPresent ? "bg-emerald-50 text-emerald-600" : "bg-amber-50 text-amber-600"
+                  }`}
+                >
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">{inspectComparison.title}</h3>
+                  <p className="text-xs text-slate-500 font-mono">{inspectComparison.rollNumber}</p>
+                </div>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-full text-xs font-bold border ${
+                  inspectComparison.isPresent
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    : "bg-red-50 text-red-700 border-red-200"
+                }`}
+              >
+                {inspectComparison.isPresent ? "PRESENT" : "ABSENT"}
+              </span>
+            </div>
+
+            {/* Side-by-side comparison */}
+            <div className="grid grid-cols-2 gap-4 py-6">
+              <div className="flex flex-col items-center">
+                <div className="w-32 h-32 rounded-xl overflow-hidden border-2 border-sky-200 shadow-sm bg-slate-100 flex items-center justify-center">
+                  {inspectComparison.faceCropBase64 ? (
+                    <img
+                      src={inspectComparison.faceCropBase64}
+                      alt="Classroom Crop"
+                      className="w-full h-full object-cover object-top"
+                    />
+                  ) : (
+                    <span className="text-xs text-slate-400 font-medium">No Live Crop</span>
+                  )}
+                </div>
+                <span className="text-xs font-semibold text-slate-700 mt-2">Classroom Observation</span>
+                <span className="text-[10px] text-slate-400">(Detected Bounding Box)</span>
+              </div>
+
+              <div className="flex flex-col items-center">
+                <div className="w-32 h-32 rounded-xl overflow-hidden border-2 border-emerald-300 shadow-sm bg-slate-100 flex items-center justify-center">
+                  {inspectComparison.referencePhotoBase64 ? (
+                    <img
+                      src={inspectComparison.referencePhotoBase64}
+                      alt="Enrolled DB Portrait"
+                      className="w-full h-full object-cover object-top"
+                    />
+                  ) : (
+                    <span className="text-xs text-slate-400 font-medium">No DB Photo</span>
+                  )}
+                </div>
+                <span className="text-xs font-semibold text-slate-700 mt-2">Enrolled Reference</span>
+                <span className="text-[10px] text-slate-400">(Database Portrait)</span>
+              </div>
+            </div>
+
+            {/* Metadata Card */}
+            <div className="bg-slate-50 rounded-xl p-3.5 border border-slate-200/80 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">Active Model:</span>
+                <span className="font-semibold text-slate-800">
+                  {MODEL_OPTIONS.find((m) => m.id === selectedModel)?.name || selectedModel}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">Cosine Similarity:</span>
+                <span className="font-bold text-emerald-700 font-mono">
+                  {inspectComparison.similarityScore !== undefined && inspectComparison.similarityScore !== null
+                    ? inspectComparison.similarityScore.toFixed(4)
+                    : "N/A (Unobserved)"}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-slate-500">Decision Threshold:</span>
+                <span className="font-mono text-slate-700">
+                  {inspectComparison.effectiveThreshold?.toFixed(3) || matchThreshold.toFixed(3)}
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-5 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setInspectComparison(null)}
+                className="px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-xl hover:bg-slate-800 transition"
+              >
+                Close Comparison
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

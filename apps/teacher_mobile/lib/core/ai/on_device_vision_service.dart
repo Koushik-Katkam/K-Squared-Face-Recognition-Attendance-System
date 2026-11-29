@@ -27,6 +27,7 @@ class OnDeviceVisionService {
   static String _resolveModelAsset(String modelId) {
     switch (modelId) {
       case 'option_1':
+      case 'ml_kit_v1':
         return 'assets/models/mobilefacenet_w600k.onnx';
       case 'option_3':
         return 'assets/models/face_recognition_sface_2021dec.onnx';
@@ -70,6 +71,7 @@ class OnDeviceVisionService {
   static String resolveNamespace(String modelId) {
     switch (modelId) {
       case 'option_1':
+      case 'ml_kit_v1':
         return 'mobilefacenet_512d_v1';
       case 'option_3':
         return 'sface_128d_v1';
@@ -83,12 +85,14 @@ class OnDeviceVisionService {
   static String resolveModelName(String modelId) {
     switch (modelId) {
       case 'option_1':
-        return 'Option 1: SCRFD-500M + ArcFace (512-D)';
+        return 'ArcFace MobileNet (512-D High Speed)';
       case 'option_3':
-        return 'Option 3: SCRFD-2.5G + OpenCV Zoo SFace (128-D)';
+        return 'OpenCV Zoo SFace (128-D Standard)';
       case 'finetuned_v2':
+        return 'KUCET Calibrated SFace (128-D Indian-Face Tuned)';
+      case 'ml_kit_v1':
       default:
-        return 'Fine-Tuned: YuNet + KUCET Multi-Dataset SFace (128-D)';
+        return 'Google ML Kit + MobileFaceNet (512-D High Accuracy)';
     }
   }
 
@@ -207,7 +211,7 @@ class OnDeviceVisionService {
         unidentifiedFaces: [],
         modelId: modelId,
         modelName: resolveModelName(modelId),
-        embeddingDimension: modelId == 'option_1' ? 512 : 128,
+        embeddingDimension: (modelId == 'option_1' || modelId == 'ml_kit_v1') ? 512 : 128,
       );
     }
 
@@ -420,7 +424,7 @@ class OnDeviceVisionService {
       unidentifiedFaces: detectedFaces.where((f) => !f.attendanceGranted).toList(),
       modelId: modelId,
       modelName: resolveModelName(modelId),
-      embeddingDimension: modelId == 'option_1' ? 512 : 128,
+      embeddingDimension: (modelId == 'option_1' || modelId == 'ml_kit_v1') ? 512 : 128,
     );
   }
 

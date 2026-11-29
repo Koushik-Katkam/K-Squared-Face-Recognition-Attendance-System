@@ -24,29 +24,36 @@ def client(db_session):
 
 
 def test_get_available_models(client: TestClient):
-    """Verifies that GET /demo/models returns all 3 models with required metadata."""
+    """Verifies that GET /demo/models returns all 4 models with required metadata."""
     res = client.get("/api/v1/demo/models")
     assert res.status_code == 200
     data = res.json()["data"]
     assert "active_model_id" in data
     assert "models" in data
     models = data["models"]
-    assert len(models) >= 3
+    assert len(models) >= 4
 
     model_ids = [m["id"] for m in models]
     assert "option_1" in model_ids
     assert "option_3" in model_ids
     assert "finetuned_v2" in model_ids
+    assert "ml_kit_v1" in model_ids
 
     opt1 = next(m for m in models if m["id"] == "option_1")
     assert opt1["dimension"] == 512
-    assert "SCRFD-500M" in opt1["name"]
+    assert "ArcFace" in opt1["name"]
     assert opt1["namespace"] == "mobilefacenet_512d_v1"
+    assert opt1["detector"] == "SCRFD-500M-KPS"
 
     opt3 = next(m for m in models if m["id"] == "option_3")
     assert opt3["dimension"] == 128
     assert "OpenCV Zoo SFace" in opt3["name"]
     assert opt3["namespace"] == "sface_128d_v1"
+
+    mlkit = next(m for m in models if m["id"] == "ml_kit_v1")
+    assert mlkit["dimension"] == 512
+    assert "Google ML Kit" in mlkit["name"]
+    assert mlkit["namespace"] == "mobilefacenet_512d_v1"
 
 
 def test_select_active_model(client: TestClient, db_session):
