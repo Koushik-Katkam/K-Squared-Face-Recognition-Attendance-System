@@ -94,18 +94,13 @@ def run_extraction():
                 dets = detector.detect_faces(pil_img)
 
                 if not dets:
-                    # Fallback to aspect-preserving center crop if no face detected
-                    h, w = img_bgr.shape[:2]
-                    min_dim = min(h, w)
-                    sx = (w - min_dim) // 2
-                    sy = (h - min_dim) // 2
-                    crop_bgr = img_bgr[sy:sy + min_dim, sx:sx + min_dim]
-                    crop_pil = Image.fromarray(cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB))
-                    conf = 0.50
-                else:
-                    primary_det = EnrollmentService._select_primary_face(dets)
-                    crop_pil = Preprocessor.extract_face_crop(pil_img, primary_det.box)
-                    conf = float(primary_det.score)
+                    print(f"[{idx}/{len(submissions)}] REJECT: No face detected in enrollment photo for {roll} (zero-fake policy)")
+                    error_count += 1
+                    continue
+
+                primary_det = EnrollmentService._select_primary_face(dets)
+                crop_pil = Preprocessor.extract_face_crop(pil_img, primary_det.box)
+                conf = float(primary_det.score)
 
                 emb_result = recognizer.compute_embedding(crop_pil)
                 embedding = np.array(emb_result.vector, dtype=np.float32)
