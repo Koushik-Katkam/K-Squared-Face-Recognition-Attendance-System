@@ -138,7 +138,7 @@ class _ModelManagerScreenState extends State<ModelManagerScreen> {
         title: const Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('AI Model Manager', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            Text('Vision Model Registry', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
             Text(
               'Downloadable Vision Inference Packs',
               style: TextStyle(fontSize: 11, color: Colors.white70),

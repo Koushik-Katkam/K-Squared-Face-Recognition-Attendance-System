@@ -1,4 +1,4 @@
-/// Model Pack Specification for K² FRS On-Device AI Subsystem.
+/// Model Pack Specification for K² FRS On-Device Vision Subsystem.
 /// Defines metadata, dimensions, namespaces, and runtime parameters
 /// for modular, downloadable onnxruntime vision pipelines.
 class ModelPack {

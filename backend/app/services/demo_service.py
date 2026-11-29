@@ -190,18 +190,35 @@ class DemoService:
         return f"{parts[0]} {parts[1][:1]}***"
 
     @staticmethod
+    def _derive_academic_year(admission_year: Optional[int], roll_number: str) -> int:
+        """Derives academic year 1-4 based on admission year or roll number prefix (2026-2027 academic session)."""
+        current_year = 2026
+        if admission_year:
+            calc = current_year - admission_year + 1
+            return max(1, min(4, calc))
+        if roll_number and len(roll_number) >= 2 and roll_number[:2].isdigit():
+            prefix = int(roll_number[:2])
+            if 20 <= prefix <= 30:
+                calc = current_year - (2000 + prefix) + 1
+                return max(1, min(4, calc))
+        return 1
+
+    @staticmethod
     def list_enrolled_demo_students(
         db: Session,
         department_code: Optional[str] = None,
+        academic_year: Optional[int] = None,
+        cohort_mode: Optional[str] = None,
         is_authorized: bool = True,
         model_id: Optional[str] = None,
     ) -> List[DemoEnrolledStudentSummary]:
         """
         Lists real enrolled students with active face profiles from PostgreSQL.
         Guarantees zero fake or synthetic mock identities (SEC-02 / Zero-Fake Policy).
+        Supports department, academic year (1-4), and cohort mode filtering ('standard', 'mixed', 'all').
         """
         stmt = (
-            select(Student, EnrollmentSubmission.photo_storage_path, Department.code)
+            select(Student, EnrollmentSubmission.photo_storage_path, Department.code, Cohort.name, Cohort.admission_year)
             .join(EnrollmentProfile, Student.id == EnrollmentProfile.student_id)
             .outerjoin(Cohort, Student.cohort_id == Cohort.id)
             .outerjoin(Department, Cohort.department_id == Department.id)
@@ -218,17 +235,25 @@ class DemoService:
         else:
             stmt = stmt.where(EnrollmentProfile.is_active == True)
 
-        if department_code and department_code.strip().upper() not in ("ALL", ""):
-            stmt = stmt.where(Department.code == department_code.strip().upper())
+        clean_mode = (cohort_mode or "all").strip().lower()
+        clean_dept = department_code.strip().upper() if (department_code and department_code.strip().upper() not in ("ALL", "")) else None
+
+        if clean_mode != "mixed" and clean_dept:
+            stmt = stmt.where(Department.code == clean_dept)
 
         stmt = stmt.order_by(Student.roll_number)
         rows = db.execute(stmt).all()
         seen_ids = set()
         results: List[DemoEnrolledStudentSummary] = []
-        for student, photo_path, dept_code in rows:
+        for student, photo_path, dept_code, cohort_name, adm_year in rows:
             if student.id in seen_ids:
                 continue
             seen_ids.add(student.id)
+
+            derived_year = DemoService._derive_academic_year(adm_year, student.roll_number)
+            if academic_year is not None and academic_year in (1, 2, 3, 4) and derived_year != academic_year:
+                continue
+
             display_roll = student.roll_number if is_authorized else (student.roll_number[:4] + "***" if len(student.roll_number) > 4 else student.roll_number[:2] + "***")
             display_name = student.full_name if is_authorized else DemoService._mask_name(student.full_name)
             display_id = student.id if is_authorized else f"anon_{student.id[:8]}"
@@ -246,6 +271,9 @@ class DemoService:
                     has_reference_photo=bool(photo_path and (photo_path.startswith("http") or os.path.exists(photo_path))),
                     photo_url=display_photo,
                     department_code=dept_code,
+                    academic_year=derived_year,
+                    cohort_name=cohort_name,
+                    cohort_mode=clean_mode,
                 )
             )
         return results
@@ -425,6 +453,8 @@ class DemoService:
         margin_threshold: float = 0.10,
         blur_threshold: float = 25.0,
         department_code: Optional[str] = None,
+        academic_year: Optional[int] = None,
+        cohort_mode: Optional[str] = None,
         is_authorized: bool = True,
         model_id: Optional[str] = None,
     ) -> DemoAnalysisResponse:
@@ -435,7 +465,7 @@ class DemoService:
         3. Assesses per-face image quality (Laplacian variance and size).
         4. Calculates face pixel resolution and applies resolution-adaptive cosine thresholding.
         5. Extracts 512-D ArcFace or 128-D SFace embeddings with 5-landmark alignment.
-        6. Matches against enrolled student profiles in PostgreSQL (optionally filtered by department).
+        6. Matches against enrolled student profiles in PostgreSQL (optionally filtered by department, year, or cohort mode).
         7. Enforces two-pass mutual exclusivity to eliminate duplicate face collisions.
         8. Computes attendance breakdown: Granted, Not Granted (Absent), and Unidentified Strangers.
         """
@@ -469,9 +499,10 @@ class DemoService:
             raise ValueError(f"Image resolution too low ({w}x{h} px).")
 
         # 2. Fetch enrolled gallery vectors and metadata
+        clean_mode = (cohort_mode or "all").strip().lower()
         normalized_dept = department_code.strip().upper() if (department_code and department_code.strip().upper() not in ("ALL", "")) else None
         stmt = (
-            select(Student, EnrollmentProfile, EnrollmentSubmission.photo_storage_path, Department.code)
+            select(Student, EnrollmentProfile, EnrollmentSubmission.photo_storage_path, Department.code, Cohort.name, Cohort.admission_year)
             .join(EnrollmentProfile, Student.id == EnrollmentProfile.student_id)
             .outerjoin(Cohort, Student.cohort_id == Cohort.id)
             .outerjoin(Department, Cohort.department_id == Department.id)
@@ -487,14 +518,14 @@ class DemoService:
         else:
             stmt = stmt.where(EnrollmentProfile.is_active == True)
 
-        if normalized_dept:
+        if clean_mode != "mixed" and normalized_dept:
             stmt = stmt.where(Department.code == normalized_dept)
 
         enrolled_rows = db.execute(stmt).all()
 
         if target_dim is None:
             target_dim = 128
-            for _, profile, _, _ in enrolled_rows:
+            for _, profile, _, _, _, _ in enrolled_rows:
                 if profile.vector_data:
                     target_dim = len(profile.vector_data)
                     break
@@ -508,7 +539,11 @@ class DemoService:
         enrolled_gallery: Dict[str, List[float]] = {}
         student_metadata: Dict[str, Dict[str, Any]] = {}
 
-        for student, profile, photo_path, dept_code in enrolled_rows:
+        for student, profile, photo_path, dept_code, cohort_name, adm_year in enrolled_rows:
+            derived_yr = DemoService._derive_academic_year(adm_year, student.roll_number)
+            if academic_year is not None and academic_year in (1, 2, 3, 4) and derived_yr != academic_year:
+                continue
+
             if profile.vector_data and len(profile.vector_data) == target_dim:
                 enrolled_gallery[student.id] = profile.vector_data
                 student_metadata[student.id] = {
@@ -516,6 +551,8 @@ class DemoService:
                     "full_name": student.full_name,
                     "photo_path": photo_path,
                     "department_code": dept_code,
+                    "academic_year": derived_yr,
+                    "cohort_name": cohort_name,
                 }
 
         # 3. Detect and extract faces
@@ -812,6 +849,8 @@ class DemoService:
                         face_crop_base64=crop_b64,
                         reference_photo_base64=ref_b64,
                         department_code=dept,
+                        academic_year=s_meta.get("academic_year"),
+                        cohort_name=s_meta.get("cohort_name"),
                     )
                 )
             else:
@@ -826,6 +865,8 @@ class DemoService:
                         face_crop_base64=None,
                         reference_photo_base64=ref_b64,
                         department_code=dept,
+                        academic_year=s_meta.get("academic_year"),
+                        cohort_name=s_meta.get("cohort_name"),
                     )
                 )
 
@@ -841,6 +882,8 @@ class DemoService:
             image_width=w,
             image_height=h,
             department_filter=normalized_dept or "ALL",
+            academic_year_filter=academic_year,
+            cohort_mode_filter=clean_mode,
             detected_faces=detected_boxes,
             attendance_granted=attendance_granted_list,
             attendance_not_granted=attendance_not_granted_list,

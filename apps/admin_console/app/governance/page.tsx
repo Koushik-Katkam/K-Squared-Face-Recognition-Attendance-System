@@ -20,9 +20,12 @@ import {
   executePurge,
   toggleBiometricConsent,
   verifyReceipt,
+  getBiometricDeletionSummary,
+  processBiometricDeletions,
   GovernanceSummary,
   PurgeResult,
   ReceiptVerificationResult,
+  BiometricDeletionSummary,
 } from "@/lib/api";
 export interface StudentConsentRow {
   studentId: string;
@@ -50,16 +53,25 @@ export default function GovernancePage() {
   const [receiptLoading, setReceiptLoading] = useState<boolean>(false);
   const [receiptError, setReceiptError] = useState<string | null>(null);
 
+  // Biometric physical deletion state
+  const [deletionSummary, setDeletionSummary] = useState<BiometricDeletionSummary | null>(null);
+  const [isProcessingDeletions, setIsProcessingDeletions] = useState(false);
+  const [deletionActionMsg, setDeletionActionMsg] = useState<string | null>(null);
+
   const loadData = async () => {
     setLoading(true);
     try {
-      const [summaryRes, studentsRes] = await Promise.all([
+      const [summaryRes, studentsRes, deletionRes] = await Promise.all([
         getGovernanceSummary(),
         getStudents(),
+        getBiometricDeletionSummary(),
       ]);
 
       if (summaryRes) {
         setSummary(summaryRes);
+      }
+      if (deletionRes) {
+        setDeletionSummary(deletionRes);
       }
 
       if (studentsRes && studentsRes.length > 0) {
@@ -87,6 +99,23 @@ export default function GovernancePage() {
   useEffect(() => {
     void loadData();
   }, []);
+
+  const handleProcessBiometricDeletions = async () => {
+    setIsProcessingDeletions(true);
+    setDeletionActionMsg(null);
+    try {
+      const res = await processBiometricDeletions(50);
+      if (res) {
+        setDeletionActionMsg(`Queue processed: ${res.processed} records evaluated, ${res.confirmed} confirmed purged, ${res.failed} failures.`);
+        const updated = await getBiometricDeletionSummary();
+        if (updated) setDeletionSummary(updated);
+      }
+    } catch (err: any) {
+      setDeletionActionMsg(`Processing error: ${err?.message || "Failed to execute deletion pipeline"}`);
+    } finally {
+      setIsProcessingDeletions(false);
+    }
+  };
 
   const handleToggleConsent = async (studentId: string, currentConsent: boolean) => {
     setActionLoading(studentId);
@@ -451,6 +480,76 @@ export default function GovernancePage() {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Section 2.5: Durable Physical Biometric Deletion Lifecycle */}
+      <div className="bg-white rounded-xl border border-slate-200 shadow-xs p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-slate-100">
+          <div className="flex items-center space-x-2.5">
+            <div className="w-8 h-8 rounded-lg bg-red-50 text-red-600 flex items-center justify-center">
+              <ShieldCheck className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="font-serif font-bold text-base text-slate-900">
+                Biometric Physical Deletion & Cryptographic Storage Purge
+              </h2>
+              <p className="text-xs text-slate-500">
+                Verifies complete physical erasure of portraits and embeddings from Cloudinary and disk upon consent revocation.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleProcessBiometricDeletions}
+            disabled={isProcessingDeletions}
+            className="inline-flex items-center space-x-2 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold transition disabled:opacity-50 shadow-xs"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isProcessingDeletions ? "animate-spin" : ""}`} />
+            <span>{isProcessingDeletions ? "Executing Purge..." : "Process Deletion Queue"}</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Pending Purge</span>
+            <span className="text-xl font-bold font-serif text-amber-600 mt-1 block">
+              {deletionSummary?.pending_count ?? 0}
+            </span>
+            <span className="text-[10px] text-slate-500">Queued for physical erasure</span>
+          </div>
+
+          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Confirmed Purged</span>
+            <span className="text-xl font-bold font-serif text-emerald-600 mt-1 block">
+              {deletionSummary?.confirmed_count ?? 0}
+            </span>
+            <span className="text-[10px] text-slate-500">Storage verified purged</span>
+          </div>
+
+          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Failed / Retryable</span>
+            <span className="text-xl font-bold font-serif text-red-600 mt-1 block">
+              {deletionSummary?.failed_count ?? 0}
+            </span>
+            <span className="text-[10px] text-slate-500">Bounded retry backoff active</span>
+          </div>
+
+          <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50/60">
+            <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider block">Compliance Rate</span>
+            <span className="text-xl font-bold font-serif text-slate-900 mt-1 block">
+              {deletionSummary && deletionSummary.total_records > 0
+                ? `${((deletionSummary.confirmed_count / deletionSummary.total_records) * 100).toFixed(1)}%`
+                : "100.0%"}
+            </span>
+            <span className="text-[10px] text-slate-500">Physical audit compliance</span>
+          </div>
+        </div>
+
+        {deletionActionMsg && (
+          <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
+            {deletionActionMsg}
+          </div>
+        )}
       </div>
 
       {/* Section 3: Student Biometric Consent & Non-Biometric Alternative Register */}

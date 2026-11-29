@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 /// K² FRS Design System: Swiss Modernism 2.0 (Academic Precision)
-/// Follows Material 3, strict contrast (>= 4.5:1), and zero AI-slop gradients.
+/// Follows Material 3, strict contrast (>= 4.5:1), and institutional precision color standards.
 /// Fully offline-first without dynamic network font downloads.
 class AppTheme {
   // Institutional Palette

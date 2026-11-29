@@ -116,7 +116,7 @@ export default function AdminDashboardPage() {
             className="inline-flex items-center space-x-2 px-4 py-2 rounded-lg text-sm font-semibold bg-slate-800 text-white hover:bg-slate-900 transition-colors shadow-xs"
           >
             <Camera className="w-4 h-4" />
-            <span>Demo Face Visualizer</span>
+            <span>Ground-Truth Vision Inspector</span>
           </Link>
           <Link
             href="/admin/enrollment"

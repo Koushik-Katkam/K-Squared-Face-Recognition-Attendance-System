@@ -38,6 +38,8 @@ class DemoStudentResult(BaseModel):
     face_crop_base64: Optional[str] = None
     reference_photo_base64: Optional[str] = None
     department_code: Optional[str] = None
+    academic_year: Optional[int] = None
+    cohort_name: Optional[str] = None
 
 
 class DemoEnrolledStudentSummary(BaseModel):
@@ -48,6 +50,9 @@ class DemoEnrolledStudentSummary(BaseModel):
     has_reference_photo: bool
     photo_url: Optional[str] = None
     department_code: Optional[str] = None
+    academic_year: Optional[int] = None
+    cohort_name: Optional[str] = None
+    cohort_mode: Optional[str] = None
 
 
 class DemoAnalysisResponse(BaseModel):
@@ -59,6 +64,8 @@ class DemoAnalysisResponse(BaseModel):
     image_width: int = 0
     image_height: int = 0
     department_filter: Optional[str] = None
+    academic_year_filter: Optional[int] = None
+    cohort_mode_filter: Optional[str] = None
     detected_faces: List[DemoFaceBox]
     attendance_granted: List[DemoStudentResult]
     attendance_not_granted: List[DemoStudentResult]

@@ -286,6 +286,9 @@ export interface DemoStudentResult {
   face_width_px?: number | null;
   face_height_px?: number | null;
   effective_threshold?: number | null;
+  department_code?: string | null;
+  academic_year?: number | null;
+  cohort_name?: string | null;
 }
 
 export interface DemoEnrolledStudentSummary {
@@ -296,6 +299,9 @@ export interface DemoEnrolledStudentSummary {
   has_reference_photo: boolean;
   photo_url?: string;
   department_code?: string | null;
+  academic_year?: number | null;
+  cohort_name?: string | null;
+  cohort_mode?: string | null;
 }
 
 export interface DemoAnalysisResponse {
@@ -307,6 +313,8 @@ export interface DemoAnalysisResponse {
   image_width?: number;
   image_height?: number;
   department_filter?: string | null;
+  academic_year_filter?: number | null;
+  cohort_mode_filter?: string | null;
   detected_faces: DemoFaceBox[];
   attendance_granted: DemoStudentResult[];
   attendance_not_granted: DemoStudentResult[];

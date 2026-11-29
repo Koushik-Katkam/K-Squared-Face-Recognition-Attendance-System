@@ -614,7 +614,7 @@ class _StudentEditSheetState extends ConsumerState<_StudentEditSheet> {
 
       // 2. If new photo was captured on device, upload to Cloudinary and update embeddings!
       if (_newPhotoBytes != null) {
-        setState(() => _statusText = 'Uploading to Cloudinary & recalculating AI embeddings...');
+        setState(() => _statusText = 'Uploading portrait & regenerating biometric feature vectors...');
         await api.updateStudentPhoto(
           studentId: _rollController.text.trim().toUpperCase(),
           photoBytes: _newPhotoBytes!,

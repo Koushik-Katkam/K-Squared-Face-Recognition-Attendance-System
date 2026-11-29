@@ -60,6 +60,8 @@ export default function DemoVisualizerPage() {
   const [marginThreshold, setMarginThreshold] = useState<number>(0.10);
   const [blurThreshold, setBlurThreshold] = useState<number>(20.0);
   const [selectedDepartment, setSelectedDepartment] = useState<string>("ALL");
+  const [selectedYear, setSelectedYear] = useState<number | "ALL">("ALL");
+  const [selectedCohortMode, setSelectedCohortMode] = useState<"ALL" | "STANDARD" | "MIXED">("ALL");
   const [showConfig, setShowConfig] = useState(false);
 
   // Gallery
@@ -69,13 +71,17 @@ export default function DemoVisualizerPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    void loadEnrolledGallery(selectedDepartment);
-  }, [selectedDepartment]);
+    void loadEnrolledGallery(selectedDepartment, selectedYear, selectedCohortMode);
+  }, [selectedDepartment, selectedYear, selectedCohortMode]);
 
-  const loadEnrolledGallery = async (dept: string = selectedDepartment) => {
+  const loadEnrolledGallery = async (
+    dept: string = selectedDepartment,
+    year: number | "ALL" = selectedYear,
+    mode: string = selectedCohortMode
+  ) => {
     setEnrolledLoading(true);
     try {
-      const students = await getDemoEnrolledStudents(dept);
+      const students = await getDemoEnrolledStudents(dept, year, mode);
       if (students) {
         setEnrolledStudents(students);
       }
@@ -150,7 +156,9 @@ export default function DemoVisualizerPage() {
           matchThreshold,
           marginThreshold,
           blurThreshold,
-          selectedDepartment
+          selectedDepartment,
+          selectedYear,
+          selectedCohortMode
         );
         setFrames((prev) =>
           prev.map((f) => (f.id === frameToRun.id ? { ...f, result: res, loading: false } : f))
@@ -182,7 +190,9 @@ export default function DemoVisualizerPage() {
           matchThreshold,
           marginThreshold,
           blurThreshold,
-          selectedDepartment
+          selectedDepartment,
+          selectedYear,
+          selectedCohortMode
         );
         setFrames((prev) =>
           prev.map((item) => (item.id === f.id ? { ...item, result: res, loading: false } : item))
@@ -228,7 +238,9 @@ export default function DemoVisualizerPage() {
         matchThreshold,
         marginThreshold,
         blurThreshold,
-        selectedDepartment
+        selectedDepartment,
+        selectedYear,
+        selectedCohortMode
       );
       setFrames((prev) =>
         prev.map((f) => (f.id === newFrame.id ? { ...f, result: analysis, loading: false } : f))
@@ -294,7 +306,7 @@ export default function DemoVisualizerPage() {
             className="px-3.5 py-2 rounded-xl text-xs font-medium border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 flex items-center space-x-2 transition shadow-sm"
           >
             <Sliders className="w-3.5 h-3.5 text-slate-500" />
-            <span>{showConfig ? "Hide Calibration" : `Calibration (Ï„ = ${matchThreshold.toFixed(3)})`}</span>
+            <span>{showConfig ? "Hide Calibration" : `Calibration (τ = ${matchThreshold.toFixed(3)})`}</span>
           </button>
           <button
             onClick={() => fileInputRef.current?.click()}
@@ -303,6 +315,110 @@ export default function DemoVisualizerPage() {
             <Upload className="w-4 h-4" />
             <span>Add Sweep Photos</span>
           </button>
+        </div>
+      </div>
+
+      {/* Manual Scope & Candidate Pool Selection Toolbar */}
+      <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-3 border-b border-slate-100">
+          <div className="flex items-center space-x-2.5">
+            <div className="w-7 h-7 rounded-lg bg-institutional-navy/10 flex items-center justify-center text-institutional-navy">
+              <Layers className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-serif font-bold text-slate-900">
+                Evaluation Candidate Pool & Scope Controls
+              </h2>
+              <p className="text-[11px] text-slate-500">
+                Configure reference gallery boundaries for deterministic facial verification and attendance union.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center space-x-2">
+            <span className="text-xs font-semibold text-slate-600">Active Pool:</span>
+            <span className="px-2.5 py-1 rounded-full text-xs font-mono font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+              {enrolledLoading ? "Syncing..." : `${enrolledStudents.length} Verified Candidates`}
+            </span>
+            {frames.length > 0 && (
+              <button
+                onClick={reanalyzeAllFrames}
+                className="px-2.5 py-1 text-xs font-semibold text-institutional-navy bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition shadow-xs flex items-center space-x-1"
+                title="Re-run matching for all loaded sweep frames against this candidate pool"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Re-run Sweep</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          {/* Department Selector */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5 flex items-center space-x-1">
+              <span>Department</span>
+              {selectedDepartment !== "ALL" && (
+                <span className="text-[10px] text-emerald-600 font-normal">({selectedDepartment} Scoped)</span>
+              )}
+            </label>
+            <select
+              value={selectedDepartment}
+              onChange={(e) => setSelectedDepartment(e.target.value)}
+              className="w-full text-xs border border-slate-200 rounded-xl px-3 py-2 bg-slate-50 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-institutional-navy/20 focus:border-institutional-navy"
+            >
+              <option value="ALL">All Departments (Institutional Open Pool)</option>
+              <option value="CSE">CSE — Computer Science & Engineering</option>
+              <option value="CSD">CSD — Data Science</option>
+              <option value="ECE">ECE — Electronics & Communication</option>
+              <option value="EEE">EEE — Electrical & Electronics</option>
+              <option value="MECH">MECH — Mechanical Engineering</option>
+              <option value="CIVIL">CIVIL — Civil Engineering</option>
+              <option value="IT">IT — Information Technology</option>
+            </select>
+          </div>
+
+          {/* Academic Year Selector */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5 flex items-center space-x-1">
+              <span>Academic Year</span>
+              {selectedYear !== "ALL" && (
+                <span className="text-[10px] text-emerald-600 font-normal">(Year {selectedYear})</span>
+              )}
+            </label>
+            <select
+              value={selectedYear}
+              onChange={(e) => {
+                const val = e.target.value === "ALL" ? "ALL" : Number(e.target.value);
+                setSelectedYear(val);
+              }}
+              className="w-full text-xs border border-slate-200 rounded-xl px-3 py-2 bg-slate-50 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-institutional-navy/20 focus:border-institutional-navy"
+            >
+              <option value="ALL">All Academic Years (Year I - IV)</option>
+              <option value="1">Year I (First Year / Batch 2026-2030)</option>
+              <option value="2">Year II (Second Year / Batch 2025-2029)</option>
+              <option value="3">Year III (Third Year / Batch 2024-2028)</option>
+              <option value="4">Year IV (Final Year / Batch 2023-2027)</option>
+            </select>
+          </div>
+
+          {/* Cohort / Pool Mode */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5 flex items-center space-x-1">
+              <span>Cohort / Pool Mode</span>
+              {selectedCohortMode !== "ALL" && (
+                <span className="text-[10px] text-emerald-600 font-normal">({selectedCohortMode})</span>
+              )}
+            </label>
+            <select
+              value={selectedCohortMode}
+              onChange={(e) => setSelectedCohortMode(e.target.value as "ALL" | "STANDARD" | "MIXED")}
+              className="w-full text-xs border border-slate-200 rounded-xl px-3 py-2 bg-slate-50 text-slate-800 font-medium focus:outline-none focus:ring-2 focus:ring-institutional-navy/20 focus:border-institutional-navy"
+            >
+              <option value="ALL">Open / General Pool (Universal Matching)</option>
+              <option value="STANDARD">Standard Departmental Cohort</option>
+              <option value="MIXED">Mixed / Joint Elective Pool</option>
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1025,7 +1141,7 @@ export default function DemoVisualizerPage() {
             </select>
 
             <button
-              onClick={() => loadEnrolledGallery(selectedDepartment)}
+              onClick={() => loadEnrolledGallery(selectedDepartment, selectedYear, selectedCohortMode)}
               disabled={enrolledLoading}
               className="inline-flex items-center space-x-1.5 px-3 py-1.5 border border-slate-200 rounded-lg text-xs font-medium text-slate-700 bg-slate-50 hover:bg-slate-100 transition shadow-xs"
             >
@@ -1049,7 +1165,7 @@ export default function DemoVisualizerPage() {
           </div>
         ) : enrolledStudents.length === 0 ? (
           <div className="py-10 text-center text-slate-500 text-xs">
-            <p>No active enrolled students found in database.</p>
+            <p>No active enrolled students found matching the selected pool criteria.</p>
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -1073,7 +1189,7 @@ export default function DemoVisualizerPage() {
                     )}
                     <span
                       className="absolute -bottom-1 -right-1 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white"
-                      title="128-D Biometric Vector Active"
+                      title="Biometric Feature Vector Active"
                     />
                   </div>
 
@@ -1084,10 +1200,12 @@ export default function DemoVisualizerPage() {
                     <p className="text-[11px] font-mono font-semibold text-institutional-navy">
                       {student.roll_number}
                     </p>
-                    <span className="inline-flex items-center space-x-1 mt-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
-                      <Sparkles className="w-2.5 h-2.5" />
-                      <span>128-D SFace Enrolled</span>
-                    </span>
+                    <div className="flex flex-wrap items-center gap-1 mt-1">
+                      <span className="inline-flex items-center space-x-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        <CheckCircle2 className="w-2.5 h-2.5" />
+                        <span>{student.department_code ? `${student.department_code}` : "GEN"} {student.academic_year ? `• Yr ${student.academic_year}` : ""}</span>
+                      </span>
+                    </div>
                   </div>
                 </div>
 
@@ -1098,7 +1216,7 @@ export default function DemoVisualizerPage() {
                     className="w-full py-1.5 px-2 bg-white hover:bg-institutional-navy hover:text-white text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold transition-colors flex items-center justify-center space-x-1.5 shadow-xs"
                   >
                     <Camera className="w-3.5 h-3.5" />
-                    <span>Test Match In Visualizer</span>
+                    <span>Test Match In Pipeline</span>
                   </button>
                 )}
               </div>

@@ -68,13 +68,16 @@ def select_active_demo_model(
 @router.get("/enrolled-students", response_model=ResponseEnvelope[List[DemoEnrolledStudentSummary]])
 def list_demo_students(
     department_code: Optional[str] = None,
+    academic_year: Optional[int] = None,
+    cohort_mode: Optional[str] = None,
     model_id: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_optional_current_user),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """
-    Returns the enrolled students with registered face profiles, optionally filtered by department and model option.
+    Returns the enrolled students with registered face profiles, optionally filtered by department,
+    academic year (Year 1-4), cohort mode ('standard', 'mixed', 'all'), and model option.
     Sanitizes private biometric portraits and roll numbers for unauthenticated callers (SEC-02).
     """
     is_authorized = bool(current_user and current_user.role in DEMO_AUTHORIZED_ROLES)
@@ -88,7 +91,12 @@ def list_demo_students(
             department_code = current_user.department.code
 
     students = DemoService.list_enrolled_demo_students(
-        db, department_code=department_code, is_authorized=is_authorized, model_id=model_id
+        db,
+        department_code=department_code,
+        academic_year=academic_year,
+        cohort_mode=cohort_mode,
+        is_authorized=is_authorized,
+        model_id=model_id,
     )
     return ResponseEnvelope(data=students, correlation_id=correlation_id)
 
@@ -100,6 +108,8 @@ def analyze_demo_image(
     margin_threshold: float = Form(0.10),
     blur_threshold: float = Form(25.0),
     department_code: Optional[str] = Form(None),
+    academic_year: Optional[int] = Form(None),
+    cohort_mode: Optional[str] = Form(None),
     model_id: Optional[str] = Form(None),
     db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_optional_current_user),
@@ -110,7 +120,7 @@ def analyze_demo_image(
     - Normalizes EXIF orientation so pixel coordinates match visual displays.
     - Executes model pipeline according to selected model (Option 1 ArcFace 512-D, Option 3 SFace 128-D).
     - Applies resolution-adaptive cosine thresholding for distant/crowd faces.
-    - Searches against enrolled student identities (optionally scoped to a department).
+    - Searches against enrolled student identities (optionally scoped to a department, year, or cohort mode).
     - Enforces bipartite mutual exclusivity to eliminate duplicate identity collisions.
     - Sanitizes reference photographs and full names for unauthenticated callers (SEC-02).
     """
@@ -140,6 +150,8 @@ def analyze_demo_image(
             margin_threshold=margin_threshold,
             blur_threshold=blur_threshold,
             department_code=department_code,
+            academic_year=academic_year,
+            cohort_mode=cohort_mode,
             is_authorized=is_authorized,
             model_id=model_id,
         )

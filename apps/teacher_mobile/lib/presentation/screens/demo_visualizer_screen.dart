@@ -39,6 +39,12 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   String _selectedDepartment = 'ALL';
   final List<String> _departmentOptions = const ['ALL', 'CSD', 'CSE', 'ECE', 'MECH', 'EEE', 'CIVIL', 'IT'];
 
+  String _selectedYear = 'ALL';
+  final List<String> _yearOptions = const ['ALL', '1', '2', '3', '4'];
+
+  String _selectedPoolMode = 'ALL';
+  final List<String> _poolModeOptions = const ['ALL', 'STANDARD', 'MIXED'];
+
   String _selectedModel = 'option_1';
   final List<Map<String, String>> _modelOptions = const [
     {
@@ -266,7 +272,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     ),
                     icon: const Icon(Icons.tune_rounded, size: 18),
                     label: const Text(
-                      'Manage & Download AI Model Packs',
+                      'Manage & Download Vision Model Packs',
                       style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                     ),
                     onPressed: () {
@@ -302,6 +308,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     try {
       final students = await ref.read(apiProvider).getDemoEnrolledStudents(
         departmentCode: _selectedDepartment,
+        academicYear: _selectedYear,
+        cohortMode: _selectedPoolMode,
         modelId: _selectedModel,
       );
       if (mounted) {
@@ -316,7 +324,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     try {
       final localStudents = await LocalDatabaseService().getLocalEnrolledStudents(
         departmentCode: _selectedDepartment,
-        academicYear: 'ALL',
+        academicYear: _selectedYear,
         modelNamespace: OnDeviceVisionService.resolveNamespace(_selectedModel),
       );
       if (mounted) {
@@ -471,6 +479,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         marginThreshold: _marginThreshold,
         blurThreshold: _blurThreshold,
         departmentCode: _selectedDepartment,
+        academicYear: _selectedYear,
+        cohortMode: _selectedPoolMode,
         modelId: _selectedModel,
       );
 
@@ -684,6 +694,74 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                               if (selected) {
                                 setModalState(() => _selectedDepartment = dept);
                                 setState(() => _selectedDepartment = dept);
+                                _loadEnrolledGalleryCount();
+                              }
+                            },
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  const Text('Academic Year Scope:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: _yearOptions.map((yr) {
+                        final isSelected = _selectedYear == yr;
+                        final label = yr == 'ALL' ? 'All Years (I-IV)' : 'Year $yr';
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                            label: Text(label),
+                            selected: isSelected,
+                            selectedColor: AppTheme.primaryNavy.withValues(alpha: 0.15),
+                            labelStyle: TextStyle(
+                              fontSize: 11,
+                              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                              color: isSelected ? AppTheme.primaryNavy : Colors.black87,
+                            ),
+                            onSelected: (selected) {
+                              if (selected) {
+                                setModalState(() => _selectedYear = yr);
+                                setState(() => _selectedYear = yr);
+                                _loadEnrolledGalleryCount();
+                              }
+                            },
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  const Text('Candidate Pool Mode:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: _poolModeOptions.map((mode) {
+                        final isSelected = _selectedPoolMode == mode;
+                        final label = mode == 'ALL'
+                            ? 'Open Pool (Universal)'
+                            : mode == 'STANDARD'
+                                ? 'Single Cohort'
+                                : 'Mixed / Joint Elective';
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                            label: Text(label),
+                            selected: isSelected,
+                            selectedColor: AppTheme.primaryNavy.withValues(alpha: 0.15),
+                            labelStyle: TextStyle(
+                              fontSize: 11,
+                              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                              color: isSelected ? AppTheme.primaryNavy : Colors.black87,
+                            ),
+                            onSelected: (selected) {
+                              if (selected) {
+                                setModalState(() => _selectedPoolMode = mode);
+                                setState(() => _selectedPoolMode = mode);
                                 _loadEnrolledGalleryCount();
                               }
                             },
