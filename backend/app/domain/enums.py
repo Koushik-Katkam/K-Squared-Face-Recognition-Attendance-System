@@ -38,6 +38,12 @@ class EnrollmentSubmissionStatus(str, Enum):
     WITHDRAWN = "WITHDRAWN"
 
 
+class BiometricDeletionStatus(str, Enum):
+    PENDING = "PENDING"
+    CONFIRMED = "CONFIRMED"
+    FAILED = "FAILED"
+
+
 class StudentLifecycleStatus(str, Enum):
     ACTIVE = "ACTIVE"
     ON_LEAVE = "ON_LEAVE"
@@ -121,3 +127,4 @@ class AuditAction(str, Enum):
     FIREBASE_IDENTITY_LINKED = "FIREBASE_IDENTITY_LINKED"
     DEVELOPER_STUDENT_MODIFIED = "DEVELOPER_STUDENT_MODIFIED"
     DEVELOPER_PHOTO_DELETED = "DEVELOPER_PHOTO_DELETED"
+    CLASS_PACK_EXPORTED = "CLASS_PACK_EXPORTED"

@@ -25,6 +25,7 @@ ALL_SENSITIVE_AND_CATALOG_TABLES = [
     "enrollments",
     "enrollment_profiles",
     "enrollment_submissions",
+    "biometric_deletion_records",
     "attendance_sessions",
     "attendance_units",
     "roster_snapshots",
@@ -36,12 +37,10 @@ ALL_SENSITIVE_AND_CATALOG_TABLES = [
     "attendance_appeals",
     "commit_receipts",
     "audit_events",
-    "processing_jobs",
     "vision_jobs",
     "outbox_events",
     "worker_heartbeats",
     "student_data_corrections",
-    "ai_agent_evaluation_benchmarks",
     "alembic_version",
     # Previously omitted catalog & model-registry tables (DB-02)
     "departments",
@@ -67,11 +66,15 @@ def upgrade() -> None:
             f"""
             DO $$
             BEGIN
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
-                   AND NOT EXISTS (
-                       SELECT 1 FROM pg_policies
-                       WHERE schemaname = 'public' AND tablename = '{table}' AND policyname = 'service_role_all'
-                   ) THEN
+                IF EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = 'public' AND table_name = '{table}'
+                )
+                AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_policies
+                    WHERE schemaname = 'public' AND tablename = '{table}' AND policyname = 'service_role_all'
+                ) THEN
                     CREATE POLICY service_role_all ON public.{table}
                     FOR ALL TO service_role USING (true) WITH CHECK (true);
                 END IF;

@@ -5,6 +5,16 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+/// Thrown when persistent hardware secure storage / Android Keystore is inaccessible.
+class SecureStorageUnavailableException implements Exception {
+  final String message;
+  const SecureStorageUnavailableException([
+    this.message = 'Persistent hardware secure storage is unavailable or keystore access failed.',
+  ]);
+  @override
+  String toString() => 'SecureStorageUnavailableException: $message';
+}
+
 /// Lifecycle state of a queued offline mutation.
 enum MutationSyncStatus {
   pending,
@@ -166,8 +176,9 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
       return SecureStorageJournalKeyProvider(storage: s, initialKey: key);
     } catch (e) {
       debugPrint('SecureStorageJournalKeyProvider.create secure storage access error: $e');
-      final fallbackKey = EncryptedFileJournalStorage.generateEphemeralSecureKey();
-      return SecureStorageJournalKeyProvider(storage: s, initialKey: fallbackKey);
+      throw SecureStorageUnavailableException(
+        'Failed to initialize journal encryption key from Android Keystore / iOS Keychain: $e',
+      );
     }
   }
 
@@ -182,12 +193,14 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
     try {
       _cachedKey = await _storage.read(key: _storageKey);
       if (_cachedKey == null || _cachedKey!.length < 32) {
-        _cachedKey = EncryptedFileJournalStorage.generateEphemeralSecureKey();
-        await _storage.write(key: _storageKey, value: _cachedKey!);
+        throw const SecureStorageUnavailableException(
+          'Encrypted journal key missing from hardware keystore. Refusing to generate temporary key to prevent unrecoverable data state.',
+        );
       }
     } catch (e) {
       debugPrint('SecureStorageJournalKeyProvider readKey error: $e');
-      _cachedKey ??= EncryptedFileJournalStorage.generateEphemeralSecureKey();
+      if (e is SecureStorageUnavailableException) rethrow;
+      throw SecureStorageUnavailableException('Secure storage read error: $e');
     }
     return _cachedKey;
   }
@@ -211,6 +224,7 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
       await _storage.write(key: _storageKey, value: key);
     } catch (e) {
       debugPrint('Secure storage writeKey error: $e');
+      throw SecureStorageUnavailableException('Failed to persist journal key to hardware keystore: $e');
     }
   }
 
@@ -265,6 +279,11 @@ class EncryptedFileJournalStorage implements JournalStorage {
       final existingFromProvider = provider.readKeySync();
       if (existingFromProvider != null && existingFromProvider.length >= 32) {
         return existingFromProvider;
+      }
+      if (journalFile.existsSync() && journalFile.lengthSync() > 0) {
+        throw const SecureStorageUnavailableException(
+          'Encrypted journal exists on disk but hardware keystore returned no key. Refusing to generate temporary key to prevent unrecoverable data state.',
+        );
       }
       final newKey = generateEphemeralSecureKey();
       provider.writeKeySync(newKey);
@@ -441,9 +460,12 @@ class OfflineSyncJournal extends ChangeNotifier {
   final Map<String, QueuedMutation> _queue = {};
   final JournalStorage? storage;
   DateTime? _lastSuccessfulSyncAt;
+  String? _storageError;
 
   DateTime? get lastSuccessfulSyncAt => _lastSuccessfulSyncAt;
   int get queueLength => _queue.length;
+  bool get isStorageAvailable => _storageError == null;
+  String? get storageError => _storageError;
 
   int get pendingCount => _queue.values
       .where((m) =>
@@ -470,19 +492,29 @@ class OfflineSyncJournal extends ChangeNotifier {
                   )
                 : null) {
     if (this.storage != null) {
-      final raw = this.storage!.readJournalSync();
-      if (raw != null && raw.trim().isNotEmpty) {
-        try {
-          deserialize(raw);
-        } catch (e) {
-          debugPrint('Failed to deserialize offline journal: $e');
+      try {
+        final raw = this.storage!.readJournalSync();
+        if (raw != null && raw.trim().isNotEmpty) {
+          try {
+            deserialize(raw);
+          } catch (e) {
+            _storageError = 'CORRUPTED_PAYLOAD: $e';
+            debugPrint('Failed to deserialize offline journal: $e');
+          }
         }
+      } catch (e) {
+        _storageError = 'STORAGE_READ_FAILED: $e';
+        debugPrint('OfflineSyncJournal storage read error: $e');
       }
     }
   }
 
   void _persist() {
     if (storage != null) {
+      if (_storageError != null) {
+        debugPrint('[OfflineSyncJournal] Refusing to overwrite journal in error state: $_storageError');
+        return;
+      }
       try {
         final data = serialize();
         storage!.writeJournalSync(data);

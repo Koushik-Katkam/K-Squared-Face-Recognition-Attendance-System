@@ -11,7 +11,7 @@ from app.domain.models.academic import (
     Faculty,
     FacultyAssignment,
 )
-from app.domain.models.student import Student, Enrollment, EnrollmentProfile, EnrollmentSubmission
+from app.domain.models.student import Student, Enrollment, EnrollmentProfile, EnrollmentSubmission, BiometricDeletionRecord
 from app.domain.models.session import (
     AttendanceSession,
     AttendanceUnit,
@@ -41,6 +41,7 @@ __all__ = [
     "Enrollment",
     "EnrollmentProfile",
     "EnrollmentSubmission",
+    "BiometricDeletionRecord",
     "AttendanceSession",
     "AttendanceUnit",
     "RosterSnapshot",

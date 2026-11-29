@@ -17,6 +17,16 @@ class BiometricKeyLostException implements Exception {
   String toString() => 'BiometricKeyLostException: $message';
 }
 
+/// Thrown when failing to persist or verify an encryption key in the hardware keystore.
+class BiometricKeyPersistenceException implements Exception {
+  final String message;
+  const BiometricKeyPersistenceException([
+    this.message = 'Failed to persist SQLCipher database encryption key to Android Keystore / iOS Keychain.',
+  ]);
+  @override
+  String toString() => 'BiometricKeyPersistenceException: $message';
+}
+
 /// Abstract key provider so biometric database key management can be verified cleanly in tests.
 abstract class BiometricDbKeyProvider {
   Future<String?> readKey();
@@ -46,8 +56,13 @@ class SecureStorageDbKeyProvider implements BiometricDbKeyProvider {
   Future<void> writeKey(String key) async {
     try {
       await _storage.write(key: _storageKeyName, value: key);
+      final verified = await _storage.read(key: _storageKeyName);
+      if (verified != key) {
+        throw StateError('Keystore verification mismatch: read back key did not match written key.');
+      }
     } catch (e) {
       debugPrint('SecureStorageDbKeyProvider write error: $e');
+      throw BiometricKeyPersistenceException('Hardware keystore key persistence failed: $e');
     }
   }
 
@@ -57,6 +72,7 @@ class SecureStorageDbKeyProvider implements BiometricDbKeyProvider {
       await _storage.delete(key: _storageKeyName);
     } catch (e) {
       debugPrint('SecureStorageDbKeyProvider delete error: $e');
+      throw BiometricKeyPersistenceException('Hardware keystore key deletion failed: $e');
     }
   }
 }

@@ -4,7 +4,7 @@ Guarded by ADMIN role. Configuration is represented as data, not code branches.
 """
 
 from typing import List, Optional
-from fastapi import APIRouter, Depends, status, UploadFile, File
+from fastapi import APIRouter, Depends, status, UploadFile, File, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.api.dependencies import get_current_user, get_optional_current_user, require_roles, get_correlation_id
@@ -231,15 +231,21 @@ def list_offerings(
 @router.get("/offerings/{offering_id}/class-pack", response_model=ResponseEnvelope[dict])
 def get_offering_class_pack(
     offering_id: str,
+    response: Response,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """
-    Downloads an authorized offline class database pack for mobile caching (MOB-05).
-    Includes enrolled student roster metadata and active biometric templates.
+    Downloads an authorized offline class database pack for mobile caching (MOB-05, Section 4.4).
+    Includes enrolled student roster metadata, active biometric templates, HMAC integrity signature,
+    and no-store cache control headers.
     """
-    class_pack = AcademicService.get_offering_class_pack(db, offering_id=offering_id, user=current_user)
+    response.headers["Cache-Control"] = "no-store, no-cache, private, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    class_pack = AcademicService.get_offering_class_pack(
+        db, offering_id=offering_id, user=current_user, correlation_id=correlation_id
+    )
     return ResponseEnvelope(data=class_pack, correlation_id=correlation_id)
 
 

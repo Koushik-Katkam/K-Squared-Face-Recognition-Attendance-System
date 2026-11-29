@@ -34,6 +34,50 @@ class ClassDataPack {
     this.downloadedAt,
   });
 
+  factory ClassDataPack.fromOffering(Map<String, dynamic> json) {
+    final offeringId = json['id'] as String? ?? '';
+    final dept = json['department_code'] as String? ?? json['department'] as String? ?? 'General';
+    final year = json['academic_year'] as String? ?? 'Current';
+    final section = json['section'] as String? ?? 'A';
+    final subjectCode = json['subject_code'] as String? ?? '';
+    final subjectName = json['subject_name'] as String? ?? '';
+    final count = json['enrolled_count'] as int? ?? json['enrolled_student_count'] as int? ?? 0;
+
+    return ClassDataPack(
+      id: offeringId,
+      department: dept,
+      academicYear: year,
+      section: section,
+      subjectCode: subjectCode,
+      subjectName: subjectName,
+      enrolledStudentCount: count,
+      embeddingsCount: json['embeddings_count'] as int? ?? count,
+      sizeBytes: json['size_bytes'] as int? ?? (count * 1250),
+      expiresAt: json['expires_at'] != null ? DateTime.tryParse(json['expires_at'] as String) : null,
+      isBundled: false,
+      assetPath: null,
+      isDownloaded: false,
+    );
+  }
+
+  factory ClassDataPack.fromLocalDbRow(Map<String, dynamic> row) {
+    return ClassDataPack(
+      id: row['id'] as String? ?? '',
+      department: row['department'] as String? ?? '',
+      academicYear: row['academic_year'] as String? ?? '',
+      section: row['section'] as String? ?? '',
+      subjectCode: row['subject_code'] as String? ?? '',
+      subjectName: row['subject_name'] as String? ?? '',
+      enrolledStudentCount: row['enrolled_student_count'] as int? ?? 0,
+      embeddingsCount: row['embeddings_count'] as int? ?? 0,
+      sizeBytes: row['size_bytes'] as int? ?? 50000,
+      isBundled: false,
+      assetPath: null,
+      isDownloaded: (row['is_downloaded'] as int? ?? 0) == 1,
+      downloadedAt: row['downloaded_at'] != null ? DateTime.tryParse(row['downloaded_at'] as String) : null,
+    );
+  }
+
   String get title => '$department — $academicYear · $section';
   String get subtitle => '$subjectCode: $subjectName';
 
@@ -44,6 +88,8 @@ class ClassDataPack {
     return '${(sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
+  /// Reference catalog for preview/offline fallback testing only.
+  /// Never used as synthetic production fallback.
   static List<ClassDataPack> get sampleAuthorizedPacks => [
     ClassDataPack(
       id: 'pack_civil_first_year',

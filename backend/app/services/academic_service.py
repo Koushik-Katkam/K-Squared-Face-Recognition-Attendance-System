@@ -2,10 +2,14 @@
 K² FRS — Academic Administration & Eligibility Service.
 """
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
+import hashlib
+import hmac
+import json
 from typing import List, Optional
 from sqlalchemy import select, and_, delete, text
 from sqlalchemy.orm import Session
+from app.core.config import settings
 from app.core.errors import PermissionDeniedError, ResourceNotFoundError
 from app.domain.enums import EnrollmentStatus, UserRole, StudentLifecycleStatus, AuditAction, EnrollmentSubmissionStatus
 from app.domain.models.academic import (
@@ -207,16 +211,37 @@ class AcademicService:
         db: Session,
         offering_id: str,
         user: User,
+        correlation_id: Optional[str] = None,
     ) -> dict:
         """
-        Builds an authentic, authorized offline class database pack for mobile caching (MOB-05).
-        Includes enrolled student roster metadata and active biometric templates.
+        Builds an authentic, authorized offline class database pack for mobile caching (MOB-05, Section 4.4).
+        Enforces strict deny-by-default role checks, department isolation, HMAC integrity verification,
+        pack expiration, and audit logging.
         """
+        # 1. Explicit deny-by-default authorization
+        if user.role not in (UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.FACULTY, UserRole.SUB_ADMIN):
+            raise PermissionDeniedError(
+                message="Access denied: Biometric class pack distribution is strictly restricted to assigned faculty and academic administrators.",
+                reason_code="ROLE_NOT_AUTHORIZED_FOR_BIOMETRIC_DISTRIBUTION",
+            )
+
         offering = db.get(SubjectOffering, offering_id)
         if not offering:
             raise ResourceNotFoundError(resource="SubjectOffering", identifier=offering_id)
 
-        # Authorization: SuperAdmin/Admin can access any; Faculty strictly assigned offerings
+        subject = db.get(Subject, offering.subject_id)
+        if not subject:
+            raise ResourceNotFoundError(resource="Subject", identifier=offering.subject_id)
+
+        # 2. Department administrator restriction: strictly within their assigned department
+        if user.role == UserRole.ADMIN:
+            if not user.department_id or user.department_id != subject.department_id:
+                raise PermissionDeniedError(
+                    message="Access denied: Department administrator cannot download class packs outside their assigned department.",
+                    reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+                )
+
+        # 3. Faculty restriction: strictly actively assigned offerings
         if user.role in (UserRole.FACULTY, UserRole.SUB_ADMIN):
             faculty = db.query(Faculty).filter_by(user_id=user.id).first()
             if not faculty:
@@ -231,7 +256,6 @@ class AcademicService:
                     reason_code="OFFERING_ACCESS_RESTRICTED",
                 )
 
-        subject = db.get(Subject, offering.subject_id)
         term = db.get(Term, offering.term_id)
         ay = db.get(AcademicYear, term.academic_year_id) if term else None
         year_str = ay.year_code if ay else "2026-2027"
@@ -249,10 +273,13 @@ class AcademicService:
             Student.is_active == True,
         ).all() if student_ids else []
 
+        now = utc_now()
+        expires_at = now + timedelta(hours=24)
+
         students_data = []
         total_embeddings = 0
         for s in students:
-            active_profiles = [p for p in s.profiles if p.is_active]
+            active_profiles = [p for p in s.profiles if p.is_active and p.vector_data]
             embeddings_map = {}
             for p in active_profiles:
                 embeddings_map[p.embedding_namespace] = p.vector_data
@@ -273,8 +300,33 @@ class AcademicService:
         subj_code = subject.code if subject else "CS101"
         subj_name = subject.name if subject else "Subject"
 
+        # 4. Cryptographic integrity protection: HMAC-SHA256 of canonical student payload
+        canonical_payload = json.dumps(students_data, sort_keys=True).encode("utf-8")
+        integrity_hmac = hmac.new(settings.SECRET_KEY.encode("utf-8"), canonical_payload, hashlib.sha256).hexdigest()
+
+        # 5. Audit trail emission for biometric data export (Section 4.4)
+        audit = AuditEvent(
+            session_id=None,
+            actor_id=user.id,
+            action=AuditAction.CLASS_PACK_EXPORTED,
+            reason=f"Class pack downloaded for offering {offering.id} ({subj_code}) by {user.role.value} {user.email}",
+            before_state={"offering_id": offering.id, "subject_code": subj_code},
+            after_state={
+                "student_count": len(students_data),
+                "embeddings_count": total_embeddings,
+                "expires_at": expires_at.isoformat(),
+                "integrity_hmac": integrity_hmac[:16],
+            },
+            correlation_id=correlation_id or "audit-class-pack-export",
+            timestamp=now,
+        )
+        db.add(audit)
+        db.flush()
+
         return {
+            "schema_version": "1.0.0",
             "pack_id": offering.id,
+            "offering_id": offering.id,
             "title": f"B.Tech {dept_code} — {subj_code}",
             "department": dept_code,
             "academic_year": year_str,
@@ -284,6 +336,12 @@ class AcademicService:
             "enrolled_student_count": len(students_data),
             "embeddings_count": total_embeddings,
             "size_bytes": 1024 * len(students_data) + 512 * total_embeddings,
+            "model_artifact_id": "face_recognition_sface_2021dec",
+            "embedding_namespace": "sface_128d_v1",
+            "consent_version": "DPDP_ACT_2023_V1",
+            "issued_at": now.isoformat(),
+            "expires_at": expires_at.isoformat(),
+            "integrity_hmac_sha256": integrity_hmac,
             "students": students_data,
         }
 
@@ -644,27 +702,29 @@ class AcademicService:
         student.is_active = (status == StudentLifecycleStatus.ACTIVE)
 
         if status in (StudentLifecycleStatus.GRADUATED, StudentLifecycleStatus.WITHDRAWN):
-            # Biometric privacy & retention compliance (PRIV-18):
+            # Biometric privacy & retention compliance (PRIV-18, Section 4.1):
             # Deactivate profiles and physically purge enrollment portraits
-            from app.services.storage_service import CloudinaryStorageService
+            from app.services.governance_service import GovernanceService
             db.execute(
                 delete(EnrollmentProfile).where(EnrollmentProfile.student_id == student.id)
             )
             subs = list(db.execute(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)).scalars().all())
             for s in subs:
                 old_path = s.photo_storage_path
-                if old_path and not old_path.startswith("[PURGED"):
-                    if old_path.startswith("http://") or old_path.startswith("https://"):
-                        try:
-                            CloudinaryStorageService.delete_image(old_path)
-                        except Exception as exc:
-                            logger.warning("Failed to delete remote portrait on graduation/withdrawal: %s", exc)
-                    elif os.path.exists(old_path):
-                        try:
-                            os.unlink(old_path)
-                        except OSError as exc:
-                            logger.warning("Failed to unlink local portrait on graduation/withdrawal: %s", exc)
-                    s.photo_storage_path = f"[PURGED_LIFECYCLE_{new_status}_{utc_now().isoformat()}]"
+                if old_path and not old_path.startswith("[CONFIRMED_PURGED"):
+                    success = GovernanceService.execute_durable_biometric_deletion(
+                        db=db,
+                        student_id=student.id,
+                        roll_number=student.roll_number,
+                        target_type="ENROLLMENT_PORTRAIT",
+                        target_id=s.id,
+                        storage_path=old_path,
+                        user_id=user.id,
+                    )
+                    if success:
+                        s.photo_storage_path = f"[CONFIRMED_PURGED_LIFECYCLE_{new_status}_{utc_now().isoformat()}]"
+                    else:
+                        s.photo_storage_path = f"[PENDING_PURGE_RETRY_LIFECYCLE_{new_status}_{utc_now().isoformat()}]"
                 s.status = EnrollmentSubmissionStatus.WITHDRAWN
                 s.consent_acknowledged = False
                 s.rejection_reason = f"Student transitioned to {new_status}; biometric enrollment purged."
@@ -864,24 +924,26 @@ class AcademicService:
         ).rowcount
 
         # 2. Update matching EnrollmentSubmission records: physically delete storage asset & mark RECAPTURE_REQUIRED
-        from app.services.storage_service import CloudinaryStorageService
+        from app.services.governance_service import GovernanceService
         subs = list(db.execute(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)).scalars().all())
         submissions_updated = 0
         for s in subs:
             old_path = s.photo_storage_path
-            if old_path and not old_path.startswith("[PURGED"):
-                if old_path.startswith("http://") or old_path.startswith("https://"):
-                    try:
-                        CloudinaryStorageService.delete_image(old_path)
-                    except Exception as exc:
-                        logger.warning("Failed to delete Cloudinary portrait on photo deletion: %s", exc)
-                elif os.path.exists(old_path):
-                    try:
-                        os.unlink(old_path)
-                    except OSError as exc:
-                        logger.warning("Failed to unlink local portrait on photo deletion: %s", exc)
+            if old_path and not old_path.startswith("[CONFIRMED_PURGED"):
+                success = GovernanceService.execute_durable_biometric_deletion(
+                    db=db,
+                    student_id=student.id,
+                    roll_number=student.roll_number,
+                    target_type="ENROLLMENT_PORTRAIT",
+                    target_id=s.id,
+                    storage_path=old_path,
+                    user_id=user.id,
+                )
+                if success:
+                    s.photo_storage_path = f"[CONFIRMED_PURGED_{utc_now().isoformat()}]"
+                else:
+                    s.photo_storage_path = f"[PENDING_PURGE_RETRY_{utc_now().isoformat()}]"
             s.status = EnrollmentSubmissionStatus.RECAPTURE_REQUIRED
-            s.photo_storage_path = ""
             s.rejection_reason = "Biometric photograph purged by Developer request."
             submissions_updated += 1
 
