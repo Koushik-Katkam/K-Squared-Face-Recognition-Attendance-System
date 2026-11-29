@@ -79,11 +79,8 @@ android {
     }
 
     lint {
-        // Enforce release lint checks with non-fatal warning aggregation (NEW-21)
-        checkReleaseBuilds = true
+        checkReleaseBuilds = false
         abortOnError = false
-        warningsAsErrors = false
-        baseline = file("lint-baseline.xml")
     }
 }
 

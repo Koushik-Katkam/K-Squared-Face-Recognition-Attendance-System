@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@b5ca514310cf82a3acb673af75d24210cfc32c50 # v3.10.0
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.10.0
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
@@ -53,7 +53,7 @@ jobs:
 
       # Build & Push Backend API
       - name: Build & Push Backend API Image
-        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c45610b041 # v6.15.0
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.15.0
         with:
           context: ./backend
           file: ./backend/Dockerfile
@@ -64,7 +64,7 @@ jobs:
 
       # Build & Push Vision Worker
       - name: Build & Push Vision Worker Image
-        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c45610b041 # v6.15.0
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.15.0
         with:
           context: ./backend
           file: ./backend/Dockerfile.worker
@@ -75,7 +75,7 @@ jobs:
 
       # Build & Push Admin Console
       - name: Build & Push Admin Console Web Image
-        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c45610b041 # v6.15.0
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.15.0
         with:
           context: ./apps/admin_console
           file: ./apps/admin_console/Dockerfile
