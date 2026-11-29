@@ -85,7 +85,7 @@ export default function GovernancePage() {
   };
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, []);
 
   const handleToggleConsent = async (studentId: string, currentConsent: boolean) => {
@@ -175,7 +175,7 @@ export default function GovernancePage() {
         </div>
         <button
           type="button"
-          onClick={loadData}
+          onClick={() => { void loadData(); }}
           disabled={loading}
           className="flex items-center space-x-2 text-xs font-semibold px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 transition-colors shadow-xs"
         >
@@ -195,7 +195,7 @@ export default function GovernancePage() {
           </div>
           <button
             type="button"
-            onClick={loadData}
+            onClick={() => { void loadData(); }}
             className="px-3 py-1 bg-amber-600 text-white rounded-md font-semibold hover:bg-amber-700 transition-colors shadow-xs"
           >
             Retry Connection

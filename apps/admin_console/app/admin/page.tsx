@@ -54,7 +54,7 @@ export default function AdminDashboardPage() {
     setCheckingAuth(false);
 
     if (t && u) {
-      loadLiveMetrics();
+      void loadLiveMetrics();
     }
   }, []);
 

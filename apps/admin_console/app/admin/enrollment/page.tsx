@@ -53,7 +53,7 @@ export default function AdminEnrollmentQueuePage() {
   });
 
   useEffect(() => {
-    loadSubmissions();
+    void loadSubmissions();
   }, [statusFilter]);
 
   const loadSubmissions = async () => {
@@ -194,7 +194,7 @@ export default function AdminEnrollmentQueuePage() {
           </Link>
           <button
             type="button"
-            onClick={loadSubmissions}
+            onClick={() => { void loadSubmissions(); }}
             disabled={loading}
             className="inline-flex items-center space-x-2 px-3 py-2 border border-slate-300 rounded-lg text-xs font-semibold bg-white text-slate-700 hover:bg-slate-50 transition-colors shadow-xs"
           >
@@ -308,10 +308,12 @@ export default function AdminEnrollmentQueuePage() {
                 {filteredSubmissions.map((sub) => (
                   <tr key={sub.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="py-3 px-4">
-                      <div
+                      <button
+                        type="button"
                         onClick={() => handleOpenReview(sub)}
-                        className="cursor-pointer relative w-11 h-11 rounded-xl overflow-hidden border border-slate-200 bg-slate-100 flex items-center justify-center shrink-0 hover:ring-2 hover:ring-institutional-navy transition-all shadow-xs"
+                        className="cursor-pointer relative w-11 h-11 rounded-xl overflow-hidden border border-slate-200 bg-slate-100 flex items-center justify-center shrink-0 hover:ring-2 hover:ring-institutional-navy transition-all shadow-xs p-0 text-left"
                         title="Click to inspect portrait"
+                        aria-label={`Inspect portrait for ${sub.full_name}`}
                       >
                         {sub.photo_storage_path ? (
                           <img
@@ -322,7 +324,7 @@ export default function AdminEnrollmentQueuePage() {
                         ) : (
                           <Camera className="w-5 h-5 text-slate-400" />
                         )}
-                      </div>
+                      </button>
                     </td>
                     <td className="py-3 px-4 font-mono font-bold text-slate-900">{sub.roll_number}</td>
                     <td className="py-3 px-4 font-medium text-slate-800">{sub.full_name}</td>

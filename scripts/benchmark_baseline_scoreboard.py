@@ -59,7 +59,7 @@ def compute_roc_metrics(
 
         tar_dict = {}
         for tfar in target_fars:
-            valid = np.where(fars <= tfar)[0]
+            valid = np.nonzero(fars <= tfar)[0]
             if len(valid) > 0:
                 idx = valid[0]
                 tar_dict[tfar] = {
@@ -291,8 +291,15 @@ def benchmark_pipeline(
         },
     }
 
-    output_report.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_report, "w", encoding="utf-8") as f:
+    repo_root = Path(__file__).resolve().parent.parent
+    safe_output = output_report.resolve()
+    try:
+        safe_output.relative_to(repo_root)
+    except ValueError:
+        raise ValueError(f"Output report path '{output_report}' traverses outside the project directory.")
+
+    safe_output.parent.mkdir(parents=True, exist_ok=True)
+    with open(safe_output, "w", encoding="utf-8") as f:
         json.dump(scoreboard, f, indent=2)
 
     print("\n" + "=" * 70)

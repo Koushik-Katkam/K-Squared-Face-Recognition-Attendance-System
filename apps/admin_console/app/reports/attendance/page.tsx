@@ -49,7 +49,7 @@ export default function AttendanceReportsPage() {
         // Fallback default kept
       }
     }
-    initOfferings();
+    void initOfferings();
   }, []);
 
   useEffect(() => {
@@ -66,7 +66,7 @@ export default function AttendanceReportsPage() {
         setLoading(false);
       }
     }
-    loadAnalytics();
+    void loadAnalytics();
   }, [selectedOfferingId]);
 
   const rows: StudentReportRow[] = (analytics?.student_stats || []).map((s) => ({
@@ -231,9 +231,9 @@ export default function AttendanceReportsPage() {
                         ) : (
                           <span
                             className={`font-mono font-bold text-sm ${
-                              parseFloat(result.display) >= 75
+                              Number.parseFloat(result.display) >= 75
                                 ? "text-emerald-600"
-                                : parseFloat(result.display) >= 65
+                                : Number.parseFloat(result.display) >= 65
                                 ? "text-amber-600"
                                 : "text-rose-600"
                             }`}
@@ -245,11 +245,11 @@ export default function AttendanceReportsPage() {
                       <td className="px-6 py-4">
                         {result.isNa ? (
                           <span className="text-xs text-slate-400">No conducted units</span>
-                        ) : parseFloat(result.display) >= 75 ? (
+                        ) : Number.parseFloat(result.display) >= 75 ? (
                           <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
                             Eligible (≥75%)
                           </span>
-                        ) : parseFloat(result.display) >= 65 ? (
+                        ) : Number.parseFloat(result.display) >= 65 ? (
                           <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200">
                             Condonation (65-74%)
                           </span>

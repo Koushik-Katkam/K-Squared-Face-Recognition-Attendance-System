@@ -49,7 +49,7 @@ class SessionResponse(BaseModel):
 
     id: str
     offering_id: str
-    class_group_id: Optional[str]
+    class_group_id: Optional[str] = None
     faculty_id: str
     session_date: date
     state: SessionState
@@ -58,7 +58,7 @@ class SessionResponse(BaseModel):
     model_version: Optional[str] = None
     calibration_threshold: Optional[float] = None
     created_at: datetime
-    finalized_at: Optional[datetime]
+    finalized_at: Optional[datetime] = None
     units: List[UnitResponse] = []
 
 

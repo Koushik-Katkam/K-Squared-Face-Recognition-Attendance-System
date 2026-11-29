@@ -12,11 +12,11 @@ class AuditEventResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: str
-    session_id: Optional[str]
+    session_id: Optional[str] = None
     actor_id: str
     action: AuditAction
     reason: str
-    before_state: Optional[Dict[str, Any]]
-    after_state: Optional[Dict[str, Any]]
+    before_state: Optional[Dict[str, Any]] = None
+    after_state: Optional[Dict[str, Any]] = None
     correlation_id: str
     timestamp: datetime

@@ -109,25 +109,10 @@ def create_application() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # 1. CORS Middleware (R07: Strict explicit allowlist in production, no arbitrary regex reflection)
-    cors_kwargs = {
-        "allow_origins": settings.ALLOWED_ORIGINS,
-        "allow_credentials": True,
-        "allow_methods": ["*"],
-        "allow_headers": ["*"],
-    }
-    if settings.ENVIRONMENT not in ["production", "staging"]:
-        cors_kwargs["allow_origin_regex"] = r".*"
-
-    app.add_middleware(
-        CORSMiddleware,
-        **cors_kwargs,
-    )
-
     if settings.ENVIRONMENT in ["production", "staging"]:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.ALLOWED_HOSTS)
 
-    # 2. Security Headers Middleware (Checklist Section 11)
+    # 1. Security Headers Middleware (Checklist Section 11)
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next):
         response = await call_next(request)
@@ -210,6 +195,21 @@ def create_application() -> FastAPI:
         response = await call_next(request)
         response.headers["X-Correlation-ID"] = corr_id
         return response
+
+    # 5. CORS Middleware (R07: Added last in chain to ensure it executes outermost across all responses)
+    cors_kwargs = {
+        "allow_origins": settings.ALLOWED_ORIGINS,
+        "allow_credentials": True,
+        "allow_methods": ["*"],
+        "allow_headers": ["*"],
+    }
+    if settings.ENVIRONMENT not in ["production", "staging"]:
+        cors_kwargs["allow_origin_regex"] = r".*"
+
+    app.add_middleware(
+        CORSMiddleware,
+        **cors_kwargs,
+    )
 
     def _create_error_response(request: Request, status_code: int, envelope: ErrorEnvelope) -> JSONResponse:
         origin = request.headers.get("origin")

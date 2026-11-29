@@ -33,9 +33,9 @@ class FaceEvidenceResponse(BaseModel):
     detection_score: float
     quality_score: float
     quality_reason: str
-    candidate_student_id: Optional[str]
-    similarity_score: Optional[float]
-    score_margin: Optional[float]
+    candidate_student_id: Optional[str] = None
+    similarity_score: Optional[float] = None
+    score_margin: Optional[float] = None
     evidence_state: EvidenceState
     reason_code: str
 

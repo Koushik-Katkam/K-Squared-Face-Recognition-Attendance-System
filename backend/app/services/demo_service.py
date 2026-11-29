@@ -8,6 +8,7 @@ resolution-adaptive open-set thresholding.
 import base64
 import io
 import logging
+import math
 import os
 import time
 
@@ -450,7 +451,8 @@ class DemoService:
             target_model_id = None
 
         calibrated_margin = model_info.get("default_margin_threshold", 0.10) if model_info else 0.10
-        eff_margin = calibrated_margin if (margin_threshold == 0.10 or margin_threshold is None) else margin_threshold
+        is_default_margin = margin_threshold is None or math.isclose(margin_threshold, 0.10, rel_tol=1e-5)
+        eff_margin = calibrated_margin if is_default_margin else margin_threshold
 
         # 1. Decode image and apply EXIF rotation
         try:

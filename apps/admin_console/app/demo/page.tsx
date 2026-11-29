@@ -69,7 +69,7 @@ export default function DemoVisualizerPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    loadEnrolledGallery(selectedDepartment);
+    void loadEnrolledGallery(selectedDepartment);
   }, [selectedDepartment]);
 
   const loadEnrolledGallery = async (dept: string = selectedDepartment) => {
@@ -312,48 +312,51 @@ export default function DemoVisualizerPage() {
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div>
               <div className="flex justify-between text-xs font-semibold text-slate-700 mb-1">
-                <span>Cosine Match Threshold (Ï„)</span>
+                <label htmlFor="match-threshold-range">Cosine Match Threshold (τ)</label>
                 <span className="font-mono text-emerald-600 font-bold">{matchThreshold.toFixed(3)}</span>
               </div>
               <input
+                id="match-threshold-range"
                 type="range"
                 min="0.25"
                 max="0.60"
                 step="0.005"
                 value={matchThreshold}
-                onChange={(e) => setMatchThreshold(parseFloat(e.target.value))}
+                onChange={(e) => setMatchThreshold(Number.parseFloat(e.target.value))}
                 className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-emerald-600"
               />
               <p className="text-[11px] text-slate-500 mt-1">OpenCV Zoo SFace benchmark optimal is 0.363.</p>
             </div>
             <div>
               <div className="flex justify-between text-xs font-semibold text-slate-700 mb-1">
-                <span>Lookalike Margin (Î”s)</span>
+                <label htmlFor="margin-threshold-range">Lookalike Margin (Δs)</label>
                 <span className="font-mono text-amber-600 font-bold">{marginThreshold.toFixed(2)}</span>
               </div>
               <input
+                id="margin-threshold-range"
                 type="range"
                 min="0.05"
                 max="0.25"
                 step="0.01"
                 value={marginThreshold}
-                onChange={(e) => setMarginThreshold(parseFloat(e.target.value))}
+                onChange={(e) => setMarginThreshold(Number.parseFloat(e.target.value))}
                 className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-amber-600"
               />
               <p className="text-[11px] text-slate-500 mt-1">Minimum difference between top 1 and top 2 candidates.</p>
             </div>
             <div>
               <div className="flex justify-between text-xs font-semibold text-slate-700 mb-1">
-                <span>Laplacian Blur Limit</span>
+                <label htmlFor="blur-threshold-range">Laplacian Blur Limit</label>
                 <span className="font-mono text-slate-700 font-bold">{blurThreshold.toFixed(0)}</span>
               </div>
               <input
+                id="blur-threshold-range"
                 type="range"
                 min="10"
                 max="60"
                 step="5"
                 value={blurThreshold}
-                onChange={(e) => setBlurThreshold(parseFloat(e.target.value))}
+                onChange={(e) => setBlurThreshold(Number.parseFloat(e.target.value))}
                 className="w-full h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-slate-700"
               />
               <p className="text-[11px] text-slate-500 mt-1">20 is optimal for classroom back-row faces.</p>
@@ -388,9 +391,18 @@ export default function DemoVisualizerPage() {
               return (
                 <div
                   key={frame.id}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => {
                     setActiveFrameIdx(idx);
                     setSelectedFaceIdx(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setActiveFrameIdx(idx);
+                      setSelectedFaceIdx(null);
+                    }
                   }}
                   className={`relative flex items-center space-x-2 px-3 py-1.5 rounded-xl border cursor-pointer transition shadow-xs select-none ${
                     isActive
@@ -637,7 +649,15 @@ export default function DemoVisualizerPage() {
                       return (
                         <div
                           key={`clean-badge-${face.face_index}`}
+                          role="button"
+                          tabIndex={0}
                           onClick={() => setSelectedFaceIdx(face.face_index)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setSelectedFaceIdx(face.face_index);
+                            }
+                          }}
                           style={{
                             left: `${x1 * 100}%`,
                             top: `${Math.max(1, y1 * 100 - 3.5)}%`,
@@ -658,7 +678,15 @@ export default function DemoVisualizerPage() {
                     return (
                       <div
                         key={`clean-dot-${face.face_index}`}
+                        role="button"
+                        tabIndex={0}
                         onClick={() => setSelectedFaceIdx(face.face_index)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setSelectedFaceIdx(face.face_index);
+                          }
+                        }}
                         style={{
                           left: `${x1 * 100}%`,
                           top: `${y1 * 100}%`,
@@ -684,7 +712,15 @@ export default function DemoVisualizerPage() {
             </div>
           ) : (
             <div
+              role="button"
+              tabIndex={0}
               onClick={() => fileInputRef.current?.click()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
               className="border-2 border-dashed border-slate-300 hover:border-slate-400 rounded-xl p-12 text-center cursor-pointer transition bg-slate-50/50 hover:bg-slate-50"
             >
               <div className="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center mx-auto text-slate-500 mb-3">
@@ -917,7 +953,15 @@ export default function DemoVisualizerPage() {
                   activeResult.unidentified_faces.map((face: DemoFaceBox) => (
                     <div
                       key={`unknown-${face.face_index}`}
+                      role="button"
+                      tabIndex={0}
                       onClick={() => setSelectedFaceIdx(face.face_index)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedFaceIdx(face.face_index);
+                        }
+                      }}
                       className={`p-3 rounded-xl border transition cursor-pointer space-y-2 ${
                         selectedFaceIdx === face.face_index
                           ? "border-sky-400 bg-sky-50/50"

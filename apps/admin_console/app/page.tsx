@@ -52,11 +52,11 @@ export default function AdminDashboardPage() {
       return;
     }
     setIsAuthenticated(true);
-    fetchMetrics(false);
+    void fetchMetrics(false);
 
     // Poll every 5 seconds for real-time ledger updates
     const interval = setInterval(() => {
-      fetchMetrics(true);
+      void fetchMetrics(true);
     }, 5000);
 
     return () => clearInterval(interval);

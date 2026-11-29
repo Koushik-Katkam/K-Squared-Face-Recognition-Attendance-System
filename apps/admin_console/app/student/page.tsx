@@ -58,7 +58,7 @@ export default function StudentDashboardPage() {
   const [activeTab, setActiveTab] = useState<"courses" | "appeals">("courses");
 
   useEffect(() => {
-    loadDashboardData();
+    void loadDashboardData();
   }, []);
 
   const loadDashboardData = async () => {
@@ -213,14 +213,14 @@ export default function StudentDashboardPage() {
             </div>
             <div
               className={`w-12 h-12 rounded-xl flex items-center justify-center font-bold text-sm ${
-                overallPercentage !== null && parseFloat(overallPercentage) >= 75.0
+                overallPercentage !== null && Number.parseFloat(overallPercentage) >= 75.0
                   ? "bg-emerald-100 text-emerald-800"
-                  : overallPercentage !== null && parseFloat(overallPercentage) >= 65.0
+                  : overallPercentage !== null && Number.parseFloat(overallPercentage) >= 65.0
                   ? "bg-amber-100 text-amber-800"
                   : "bg-rose-100 text-rose-800"
               }`}
             >
-              {overallPercentage !== null && parseFloat(overallPercentage) >= 75.0 ? (
+              {overallPercentage !== null && Number.parseFloat(overallPercentage) >= 75.0 ? (
                 <CheckCircle2 className="w-6 h-6 text-emerald-600" />
               ) : (
                 <AlertTriangle className="w-6 h-6 text-rose-600" />

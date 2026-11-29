@@ -20,6 +20,9 @@ def build_engine(database_url: str, **custom_kwargs):
     kwargs = {"echo": settings.DEBUG}
     if "sqlite" in database_url:
         kwargs["connect_args"] = {"check_same_thread": False}
+        if database_url in ("sqlite://", "sqlite:///:memory:"):
+            from sqlalchemy.pool import StaticPool
+            kwargs["poolclass"] = StaticPool
     else:
         kwargs["pool_size"] = settings.DATABASE_POOL_SIZE
         kwargs["max_overflow"] = settings.DATABASE_MAX_OVERFLOW

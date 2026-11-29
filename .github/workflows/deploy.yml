@@ -40,8 +40,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Compute Lowercase Image Namespace
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
-          echo "IMAGE_OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+          echo "IMAGE_OWNER=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
 
       - name: Setup Python
         uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
@@ -115,17 +117,24 @@ jobs:
           cache: true
 
       - name: Validate & Configure Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          STRICT_RELEASE_SIGNING: ${{ secrets.STRICT_RELEASE_SIGNING }}
+          REF_NAME: ${{ github.ref }}
         run: |
           mkdir -p android/app
-          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+          if [ -n "$KEYSTORE_BASE64" ]; then
             echo "Configuring official institutional release keystore from repository secrets..."
             KEYSTORE_ABS_PATH="$GITHUB_WORKSPACE/apps/teacher_mobile/android/app/upload-keystore.jks"
-            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "$KEYSTORE_ABS_PATH"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_ABS_PATH"
             echo "KEYSTORE_PATH=$KEYSTORE_ABS_PATH" >> $GITHUB_ENV
-            echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> $GITHUB_ENV
-            echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> $GITHUB_ENV
-          elif [ "${{ secrets.STRICT_RELEASE_SIGNING }}" = "true" ] || [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> $GITHUB_ENV
+            echo "KEY_ALIAS=$KEY_ALIAS" >> $GITHUB_ENV
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> $GITHUB_ENV
+          elif [ "$STRICT_RELEASE_SIGNING" = "true" ] || [[ "$REF_NAME" == refs/tags/v* ]]; then
             echo "::error::Production release signing failed: Institutional keystore secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) must be configured in GitHub Secrets for production releases. Throwaway self-signed keys are strictly prohibited."
             exit 1
           else
@@ -142,9 +151,14 @@ jobs:
         run: flutter pub get
 
       - name: Build Release APK
-        run: flutter build apk --release --android-skip-build-dependency-validation --dart-define=API_URL=${{ secrets.PROD_API_URL || 'https://api.frs.kucet.ac.in/api/v1' }}
+        env:
+          PROD_API_URL: ${{ secrets.PROD_API_URL || 'https://api.frs.kucet.ac.in/api/v1' }}
+        run: flutter build apk --release --android-skip-build-dependency-validation --dart-define="API_URL=$PROD_API_URL"
 
       - name: Verify Signed Release APK & Certificate
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ secrets.EXPECTED_SIGNER_SHA256 }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           APK_FILE="build/app/outputs/flutter-apk/app-release.apk"
           if [ ! -f "$APK_FILE" ]; then
@@ -165,15 +179,15 @@ jobs:
             echo "$CERT_OUTPUT"
 
             # Verify institutional signer certificate fingerprint if configured
-            if [ -n "${{ secrets.EXPECTED_SIGNER_SHA256 }}" ]; then
-              if echo "$CERT_OUTPUT" | grep -qi "${{ secrets.EXPECTED_SIGNER_SHA256 }}"; then
+            if [ -n "$EXPECTED_SIGNER_SHA256" ]; then
+              if echo "$CERT_OUTPUT" | grep -qi "$EXPECTED_SIGNER_SHA256"; then
                 echo "✓ Institutional certificate SHA-256 fingerprint matched."
               else
-                echo "::error::Signer certificate fingerprint mismatch! Expected: ${{ secrets.EXPECTED_SIGNER_SHA256 }}"
+                echo "::error::Signer certificate fingerprint mismatch! Expected: $EXPECTED_SIGNER_SHA256"
                 exit 1
               fi
             fi
-          elif [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+          elif [ -n "$KEYSTORE_BASE64" ]; then
             echo "::error::Official production releases require apksigner to verify signature integrity. keytool fallback is forbidden."
             exit 1
           else
@@ -181,7 +195,7 @@ jobs:
             keytool -printcert -jarfile "$APK_FILE"
           fi
 
-          if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+          if [ -n "$KEYSTORE_BASE64" ]; then
             echo "IS_OFFICIAL_RELEASE=true" >> $GITHUB_ENV
             echo "ARTIFACT_NAME=frs-teacher-app-official-release" >> $GITHUB_ENV
           else
@@ -229,10 +243,12 @@ jobs:
           persist-credentials: false
 
       - name: Trigger Deployment Webhook (Cloud Run / Railway / Render / Portainer)
+        env:
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
         run: |
-          if [ -n "${{ secrets.DEPLOY_WEBHOOK_URL }}" ]; then
+          if [ -n "$DEPLOY_WEBHOOK_URL" ]; then
             echo "Triggering automated target host deployment webhook..."
-            curl -f -X POST "${{ secrets.DEPLOY_WEBHOOK_URL }}"
+            curl -f -X POST "$DEPLOY_WEBHOOK_URL"
           else
             echo "DEPLOY_WEBHOOK_URL secret not configured. Skipping webhook trigger."
           fi
@@ -257,12 +273,17 @@ jobs:
           fi
 
       - name: Log Deployment Pipeline Summary & Step Audit
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+          HOST_SSH_IP: ${{ secrets.HOST_SSH_IP }}
+          HOST_SSH_KEY: ${{ secrets.HOST_SSH_KEY }}
         run: |
           echo "=== K² FRS CD Pipeline Execution Complete ==="
-          echo "1. Container images pushed to ghcr.io/${{ github.repository_owner }}"
+          echo "1. Container images pushed to ghcr.io/$REPO_OWNER"
           echo "2. Android APK compiled and archived in GitHub Artifacts"
           
-          if [ -z "${{ secrets.DEPLOY_WEBHOOK_URL }}" ] && [ -z "${{ secrets.HOST_SSH_IP }}" ]; then
+          if [ -z "$DEPLOY_WEBHOOK_URL" ] && [ -z "$HOST_SSH_IP" ]; then
             echo "### ⚠️ Deployment Rollout: SKIPPED (Unconfigured Remote Target)" >> $GITHUB_STEP_SUMMARY
             echo "Container images built and pushed to GHCR, and Android APK verified." >> $GITHUB_STEP_SUMMARY
             echo "However, neither DEPLOY_WEBHOOK_URL nor HOST_SSH_IP secrets exist in repository." >> $GITHUB_STEP_SUMMARY
@@ -271,7 +292,7 @@ jobs:
             echo "### ✅ Deployment Rollout: EXECUTED" >> $GITHUB_STEP_SUMMARY
             echo "Target infrastructure rollout triggered via authorized secrets." >> $GITHUB_STEP_SUMMARY
           fi
-          if [ -n "${{ secrets.DEPLOY_WEBHOOK_URL }}" ] || ([ -n "${{ secrets.HOST_SSH_IP }}" ] && [ -n "${{ secrets.HOST_SSH_KEY }}" ]); then
+          if [ -n "$DEPLOY_WEBHOOK_URL" ] || ([ -n "$HOST_SSH_IP" ] && [ -n "$HOST_SSH_KEY" ]); then
             echo "3. Remote Infrastructure: Rollout initiated to target host."
           else
             echo "3. Remote Infrastructure: SKIPPED (No host secrets configured; local/CI-only boundary preserved)."

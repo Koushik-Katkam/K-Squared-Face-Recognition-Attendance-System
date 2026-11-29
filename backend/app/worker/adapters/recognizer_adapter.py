@@ -7,6 +7,7 @@ and fail-closed mathematical inference.
 
 import hashlib
 import logging
+import math
 import os
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -258,7 +259,7 @@ class RecognizerAdapter:
         b = np.array(v2, dtype=np.float32)
         norm_a = np.linalg.norm(a)
         norm_b = np.linalg.norm(b)
-        if norm_a == 0.0 or norm_b == 0.0:
+        if math.isclose(float(norm_a), 0.0, abs_tol=1e-9) or math.isclose(float(norm_b), 0.0, abs_tol=1e-9):
             return 0.0
         return float(np.dot(a, b) / (norm_a * norm_b))
 
@@ -284,7 +285,7 @@ class RecognizerAdapter:
 
         q = np.asarray(query_vector, dtype=np.float32)
         q_norm = float(np.linalg.norm(q))
-        if q_norm == 0.0:
+        if math.isclose(q_norm, 0.0, abs_tol=1e-9):
             first_id = next(iter(enrolled_profiles.keys()))
             return RetrievalCandidate(
                 student_id=first_id,

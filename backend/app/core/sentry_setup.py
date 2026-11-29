@@ -41,7 +41,7 @@ _SENSITIVE_KEYS = frozenset(
     }
 )
 
-_EMAIL_REGEX = re.compile(r"[\w\.-]+@[\w\.-]+\.\w+", re.IGNORECASE)
+_EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _AUTH_BEARER_REGEX = re.compile(r"(?:bearer\s+|token=)[a-zA-Z0-9_\-\.]+", re.IGNORECASE)
 _ROLL_NUMBER_REGEX = re.compile(r"\b2[0-9]{9}\b|\bKU[0-9]{4,}\b", re.IGNORECASE)
 

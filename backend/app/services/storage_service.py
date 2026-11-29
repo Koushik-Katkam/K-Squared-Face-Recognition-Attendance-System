@@ -10,6 +10,7 @@ import ipaddress
 import logging
 import os
 from pathlib import Path
+import re
 import socket
 from typing import Any, Dict, List, Optional
 import urllib.error
@@ -154,10 +155,21 @@ class CloudinaryStorageService:
             raise RuntimeError("Cloudinary credentials are mandatory when IMAGE_STORAGE_PROVIDER='cloudinary' in production.")
 
         # Local disk storage only when local provider is selected or non-production fallback
-        local_dir = Path(settings.STORAGE_DIR) / folder.replace("/", "_")
+        safe_folder = re.sub(r"[^a-zA-Z0-9_\-]", "_", folder.replace("/", "_") if folder else "default")
+        safe_public_id = re.sub(r"[^a-zA-Z0-9_\-]", "_", public_id) if public_id else uuid.uuid4().hex
+        base_dir = Path(settings.STORAGE_DIR).resolve()
+        local_dir = (base_dir / safe_folder).resolve()
+        try:
+            local_dir.relative_to(base_dir)
+        except ValueError:
+            raise ValueError("Path traversal detected in storage directory.")
         local_dir.mkdir(parents=True, exist_ok=True)
-        fname = f"{public_id or uuid.uuid4().hex}.jpg"
-        target_path = local_dir / fname
+        fname = f"{safe_public_id}.jpg"
+        target_path = (local_dir / fname).resolve()
+        try:
+            target_path.relative_to(local_dir)
+        except ValueError:
+            raise ValueError("Path traversal detected in storage target path.")
         with open(target_path, "wb") as f:
             f.write(file_bytes)
 
@@ -228,7 +240,14 @@ class CloudinaryStorageService:
             except Exception as exc:
                 logger.error("Failed to delete Cloudinary asset '%s': %s", public_id_or_path, exc)
 
-        p = Path(public_id_or_path)
+        base_storage = Path(settings.STORAGE_DIR).resolve()
+        p = Path(public_id_or_path).resolve()
+        try:
+            p.relative_to(base_storage)
+        except ValueError:
+            logger.warning("Attempted deletion outside allowed storage directory: %s", public_id_or_path)
+            return False
+
         if p.exists() and p.is_file():
             try:
                 p.unlink()
@@ -292,7 +311,19 @@ class CloudinaryStorageService:
                     raise ValueError("Remote image exceeded maximum permitted byte size.")
                 return data
         else:
-            p = Path(path_or_url)
+            p = Path(path_or_url).resolve()
+            base_storage = Path(settings.STORAGE_DIR).resolve()
+            try:
+                p.relative_to(base_storage)
+            except ValueError:
+                if settings.ENVIRONMENT not in ("development", "test"):
+                    raise ValueError("Unauthorized path traversal attempt outside storage directory.")
+                repo_root = Path(__file__).resolve().parents[2]
+                try:
+                    p.relative_to(repo_root)
+                except ValueError:
+                    raise ValueError("Unauthorized path traversal attempt outside storage directory.")
+
             if not p.is_file():
                 raise FileNotFoundError(f"Local image file not found: {path_or_url}")
             with open(p, "rb") as f:

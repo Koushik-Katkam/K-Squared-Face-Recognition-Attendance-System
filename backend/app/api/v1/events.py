@@ -189,7 +189,7 @@ async def stream_events(
                     break
         except asyncio.CancelledError:
             logger.debug("SSE client stream cancelled for channels=%s", requested_channels)
-            return
+            raise
 
     return StreamingResponse(
         event_generator(),

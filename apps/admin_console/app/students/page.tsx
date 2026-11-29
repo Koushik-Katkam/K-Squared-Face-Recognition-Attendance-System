@@ -82,7 +82,7 @@ export default function StudentsDirectoryPage() {
   useEffect(() => {
     const user = getStoredUser();
     setCurrentUser(user);
-    loadDirectory();
+    void loadDirectory();
   }, []);
 
   const isPrivilegedAdmin = useMemo(() => {

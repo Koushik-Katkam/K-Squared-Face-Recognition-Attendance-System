@@ -3,6 +3,7 @@ K² FRS — Complete Backend Verification & Invariant Proof Script.
 """
 
 from datetime import date, timedelta
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -313,9 +314,9 @@ def main():
         for roll, s in stats_map.items():
             print(f"  [OK] {roll} ({s.full_name}): {s.attended_conducted_units}/{s.eligible_conducted_units} conducted units = {s.attendance_percent}%")
 
-        assert stats_map["23CSE01"].attendance_percent == 100.0
-        assert stats_map["23CSE02"].attendance_percent == 50.0
-        assert stats_map["23CSE03"].attendance_percent == 0.0
+        assert math.isclose(stats_map["23CSE01"].attendance_percent, 100.0, abs_tol=1e-5)
+        assert math.isclose(stats_map["23CSE02"].attendance_percent, 50.0, abs_tol=1e-5)
+        assert math.isclose(stats_map["23CSE03"].attendance_percent, 0.0, abs_tol=1e-5)
 
         # Zero-denominator test (offering with 0 conducted units)
         dummy_offering = SubjectOffering(subject_id=subject.id, term_id=term.id, primary_cohort_id=cohort2.id, section="B")

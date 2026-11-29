@@ -47,7 +47,7 @@ def nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> List
         h = np.maximum(0.0, yy2 - yy1)
         inter = w * h
         ovr = inter / (areas[i] + areas[order[1:]] - inter + 1e-6)
-        inds = np.where(ovr <= iou_thresh)[0]
+        inds = np.nonzero(ovr <= iou_thresh)[0]
         order = order[inds + 1]
     return keep
 

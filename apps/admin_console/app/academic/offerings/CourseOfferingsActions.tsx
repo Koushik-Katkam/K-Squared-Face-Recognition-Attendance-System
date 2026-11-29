@@ -90,8 +90,9 @@ export default function CourseOfferingsActions({ offerings }: Props) {
 
             <form onSubmit={handleCreateOffering} className="p-5 space-y-3.5">
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Subject ID</label>
+                <label htmlFor="offering-subject-id" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Subject ID</label>
                 <input
+                  id="offering-subject-id"
                   type="text"
                   required
                   placeholder="UUID or Subject ID"
@@ -102,8 +103,9 @@ export default function CourseOfferingsActions({ offerings }: Props) {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Term ID</label>
+                <label htmlFor="offering-term-id" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Term ID</label>
                 <input
+                  id="offering-term-id"
                   type="text"
                   required
                   placeholder="Term ID (e.g., Odd 2026)"
@@ -114,8 +116,9 @@ export default function CourseOfferingsActions({ offerings }: Props) {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Primary Cohort ID</label>
+                <label htmlFor="offering-cohort-id" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Primary Cohort ID</label>
                 <input
+                  id="offering-cohort-id"
                   type="text"
                   required
                   placeholder="Cohort ID (e.g. CSE-2023-2027)"
@@ -126,8 +129,9 @@ export default function CourseOfferingsActions({ offerings }: Props) {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Section</label>
+                <label htmlFor="offering-section" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Section</label>
                 <input
+                  id="offering-section"
                   type="text"
                   required
                   placeholder="Section (e.g., A, B, Joint)"
@@ -174,8 +178,9 @@ export default function CourseOfferingsActions({ offerings }: Props) {
 
             <form onSubmit={handleAssignFaculty} className="p-5 space-y-3.5">
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Subject Offering</label>
+                <label htmlFor="assign-offering-select" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Subject Offering</label>
                 <select
+                  id="assign-offering-select"
                   value={assignOfferingId}
                   onChange={(e) => setAssignOfferingId(e.target.value)}
                   className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:ring-2 focus:ring-institutional-navy"
@@ -189,8 +194,9 @@ export default function CourseOfferingsActions({ offerings }: Props) {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Faculty Member ID</label>
+                <label htmlFor="assign-faculty-id" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Faculty Member ID</label>
                 <input
+                  id="assign-faculty-id"
                   type="text"
                   required
                   placeholder="Faculty ID / Employee Code"
@@ -202,8 +208,9 @@ export default function CourseOfferingsActions({ offerings }: Props) {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Start Date</label>
+                  <label htmlFor="assign-start-date" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Start Date</label>
                   <input
+                    id="assign-start-date"
                     type="date"
                     required
                     value={startDate}
@@ -212,8 +219,9 @@ export default function CourseOfferingsActions({ offerings }: Props) {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">End Date</label>
+                  <label htmlFor="assign-end-date" className="block text-xs font-semibold uppercase text-slate-700 mb-1">End Date</label>
                   <input
+                    id="assign-end-date"
                     type="date"
                     required
                     value={endDate}

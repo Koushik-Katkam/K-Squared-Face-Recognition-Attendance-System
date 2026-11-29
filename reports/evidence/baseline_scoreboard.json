@@ -1,5 +1,5 @@
 {
-  "benchmark_timestamp": "2026-11-27 13:53:21 UTC",
+  "benchmark_timestamp": "2026-11-29 09:55:34 UTC",
   "baseline_models": {
     "detector": "face_detection_yunet_2023mar.onnx",
     "recognizer": "face_recognition_sface_2021dec.onnx",

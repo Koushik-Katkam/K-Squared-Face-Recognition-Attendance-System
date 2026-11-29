@@ -24,7 +24,7 @@ class SafePrivacyFormatter(logging.Formatter):
         # Key / Secret / Password fields in key=value or "key": "value"
         (re.compile(r'(?i)(password|secret_key|secret|hashed_password|access_token|refresh_token)\s*([:=])\s*["\']?[^"\'\s,{}]+["\']?', re.IGNORECASE), r'\1\2"[REDACTED]"'),
         # Large floating-point arrays (biometric embedding vectors >= 5 floats)
-        (re.compile(r'\[(?:\s*-?\d+\.\d+\s*,?){5,}\]'), "[REDACTED_EMBEDDING_VECTOR]"),
+        (re.compile(r'\[\s*-?\d+\.\d+(?:[,\s]+-?\d+\.\d+){4,}\s*\]'), "[REDACTED_EMBEDDING_VECTOR]"),
         # Base64 image payloads
         (re.compile(r'data:image\/[a-zA-Z]+;base64,[a-zA-Z0-9+/=]{30,}'), "[REDACTED_IMAGE_BYTES]"),
     ]

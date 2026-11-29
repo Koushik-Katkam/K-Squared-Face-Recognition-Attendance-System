@@ -88,8 +88,9 @@ export default function AcademicStructureActions({ departments }: Props) {
 
             <form onSubmit={handleCreateDept} className="p-5 space-y-4">
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Department Code</label>
+                <label htmlFor="dept-code-input" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Department Code</label>
                 <input
+                  id="dept-code-input"
                   type="text"
                   required
                   placeholder="e.g. MECH, ECE, CIVIL"
@@ -100,8 +101,9 @@ export default function AcademicStructureActions({ departments }: Props) {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Department Full Name</label>
+                <label htmlFor="dept-name-input" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Department Full Name</label>
                 <input
+                  id="dept-name-input"
                   type="text"
                   required
                   placeholder="e.g. Mechanical Engineering"
@@ -148,8 +150,9 @@ export default function AcademicStructureActions({ departments }: Props) {
 
             <form onSubmit={handleCreateCohort} className="p-5 space-y-3.5">
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Department</label>
+                <label htmlFor="cohort-dept-select" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Department</label>
                 <select
+                  id="cohort-dept-select"
                   value={cohortDeptId}
                   onChange={(e) => setCohortDeptId(e.target.value)}
                   className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:ring-2 focus:ring-institutional-navy"
@@ -163,8 +166,9 @@ export default function AcademicStructureActions({ departments }: Props) {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Cohort Name</label>
+                <label htmlFor="cohort-name-input" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Cohort Name</label>
                 <input
+                  id="cohort-name-input"
                   type="text"
                   required
                   placeholder="e.g. CSE-2026-2030"
@@ -176,22 +180,24 @@ export default function AcademicStructureActions({ departments }: Props) {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Admission Year</label>
+                  <label htmlFor="adm-year-input" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Admission Year</label>
                   <input
+                    id="adm-year-input"
                     type="number"
                     required
                     value={admYear}
-                    onChange={(e) => setAdmYear(parseInt(e.target.value) || 2024)}
+                    onChange={(e) => setAdmYear(Number.parseInt(e.target.value, 10) || 2024)}
                     className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:ring-2 focus:ring-institutional-navy"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Graduation Year</label>
+                  <label htmlFor="grad-year-input" className="block text-xs font-semibold uppercase text-slate-700 mb-1">Graduation Year</label>
                   <input
+                    id="grad-year-input"
                     type="number"
                     required
                     value={gradYear}
-                    onChange={(e) => setGradYear(parseInt(e.target.value) || 2028)}
+                    onChange={(e) => setGradYear(Number.parseInt(e.target.value, 10) || 2028)}
                     className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg focus:ring-2 focus:ring-institutional-navy"
                   />
                 </div>

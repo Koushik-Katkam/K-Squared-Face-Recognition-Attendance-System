@@ -29,7 +29,7 @@ export default function AdminAppealsPage() {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    loadAppeals();
+    void loadAppeals();
   }, []);
 
   const loadAppeals = async () => {
@@ -92,7 +92,8 @@ export default function AdminAppealsPage() {
         </div>
         <div className="flex items-center space-x-2">
           <button
-            onClick={loadAppeals}
+            type="button"
+            onClick={() => { void loadAppeals(); }}
             className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs"
           >
             Refresh Queue

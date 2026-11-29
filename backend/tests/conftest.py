@@ -19,8 +19,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
 from app.core.config import settings
 
-test_db_file = Path(tempfile.gettempdir()) / f"pytest_frs_{uuid.uuid4().hex[:6]}.db"
-test_db_url = f"sqlite:///{test_db_file.as_posix()}"
+test_db_url = "sqlite://"
 os.environ["DATABASE_URL"] = test_db_url
 settings.ENVIRONMENT = "test"
 settings.DATABASE_URL = test_db_url

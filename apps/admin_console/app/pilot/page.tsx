@@ -61,7 +61,7 @@ export default function PilotDashboardPage() {
   };
 
   useEffect(() => {
-    loadLiveData();
+    void loadLiveData();
   }, []);
 
   const filteredStudents = students.filter(
@@ -91,7 +91,7 @@ export default function PilotDashboardPage() {
         <div className="flex items-center space-x-3">
           <button
             type="button"
-            onClick={loadLiveData}
+            onClick={() => { void loadLiveData(); }}
             disabled={loading}
             className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold bg-white text-slate-700 hover:bg-slate-50 transition-colors shadow-xs"
           >

@@ -146,7 +146,7 @@ export default function StudentEnrollmentPage() {
   const toggleFacingMode = () => {
     const nextMode = cameraFacingMode === "user" ? "environment" : "user";
     setCameraFacingMode(nextMode);
-    startCamera(nextMode);
+    void startCamera(nextMode);
   };
 
   const capturePhoto = () => {
@@ -652,9 +652,11 @@ export default function StudentEnrollmentPage() {
 
                 {/* Hidden Inputs & Canvas */}
                 <input
+                  id="gallery-file-input"
                   ref={fileInputRef}
                   type="file"
                   accept="image/jpeg,image/png,image/webp"
+                  aria-label="Upload enrollment portrait from gallery"
                   onChange={handleGallerySelect}
                   className="hidden"
                 />
@@ -760,7 +762,7 @@ export default function StudentEnrollmentPage() {
                     <div className="flex flex-wrap items-center justify-center gap-2 pt-2 border-t border-slate-100">
                       <button
                         type="button"
-                        onClick={() => startCamera()}
+                        onClick={() => { void startCamera(); }}
                         className="inline-flex items-center space-x-1.5 px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
                       >
                         <Camera className="w-3.5 h-3.5 text-slate-600" />
@@ -812,7 +814,7 @@ export default function StudentEnrollmentPage() {
                         </div>
                         <button
                           type="button"
-                          onClick={() => startCamera()}
+                          onClick={() => { void startCamera(); }}
                           className="w-full py-2.5 px-4 rounded-xl font-semibold text-xs bg-institutional-navy text-white hover:bg-institutional-navy/90 flex items-center justify-center space-x-1.5 transition-all shadow-xs cursor-pointer"
                         >
                           <Camera className="w-3.5 h-3.5" />
