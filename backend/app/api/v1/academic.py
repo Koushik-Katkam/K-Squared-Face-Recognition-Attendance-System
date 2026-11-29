@@ -228,6 +228,21 @@ def list_offerings(
     return ResponseEnvelope(data=items, correlation_id=correlation_id)
 
 
+@router.get("/offerings/{offering_id}/class-pack", response_model=ResponseEnvelope[dict])
+def get_offering_class_pack(
+    offering_id: str,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """
+    Downloads an authorized offline class database pack for mobile caching (MOB-05).
+    Includes enrolled student roster metadata and active biometric templates.
+    """
+    class_pack = AcademicService.get_offering_class_pack(db, offering_id=offering_id, user=current_user)
+    return ResponseEnvelope(data=class_pack, correlation_id=correlation_id)
+
+
 @router.post("/groups", response_model=ResponseEnvelope[AuthorizedClassGroupResponse], status_code=status.HTTP_201_CREATED)
 def create_authorized_group(
     data: AuthorizedClassGroupCreate,

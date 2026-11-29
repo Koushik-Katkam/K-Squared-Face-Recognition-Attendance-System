@@ -38,6 +38,13 @@ class QueueService:
                     or_(
                         VisionJob.status == JobState.PENDING,
                         and_(
+                            VisionJob.status == JobState.RETRYABLE_FAILURE,
+                            or_(
+                                VisionJob.lease_expires_at.is_(None),
+                                VisionJob.lease_expires_at <= now,
+                            ),
+                        ),
+                        and_(
                             VisionJob.status.in_([JobState.LEASED, JobState.RUNNING]),
                             VisionJob.lease_expires_at < now,
                         ),
@@ -102,14 +109,18 @@ class QueueService:
         if success:
             job.status = JobState.SUCCEEDED
             job.error_message = None
+            job.lease_expires_at = None
         else:
             if job.attempt_count >= job.max_attempts:
                 job.status = JobState.TERMINAL_FAILURE
+                job.lease_expires_at = None
             else:
                 job.status = JobState.RETRYABLE_FAILURE
+                # Bounded backoff window: min 2s, max 60s
+                backoff_seconds = min(60, 2 ** max(1, job.attempt_count))
+                job.lease_expires_at = utc_now() + timedelta(seconds=backoff_seconds)
             job.error_message = error_message
 
-        job.lease_expires_at = None
         db.flush()
         return job
 
@@ -131,10 +142,12 @@ class QueueService:
 
         if not retryable or job.attempt_count >= job.max_attempts:
             job.status = JobState.TERMINAL_FAILURE
+            job.lease_expires_at = None
         else:
             job.status = JobState.RETRYABLE_FAILURE
+            backoff_seconds = min(60, 2 ** max(1, job.attempt_count))
+            job.lease_expires_at = utc_now() + timedelta(seconds=backoff_seconds)
 
         job.error_message = error_message
-        job.lease_expires_at = None
         db.flush()
         return job

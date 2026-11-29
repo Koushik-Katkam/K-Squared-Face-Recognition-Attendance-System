@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import '../database/local_database_service.dart';
+import '../network/api_service.dart';
 import 'class_pack.dart';
 
 /// Manages authorized downloadable class database packs.
@@ -41,23 +42,32 @@ class ClassPackManager extends ChangeNotifier {
     }
   }
 
-  /// Loads authorized class roster and embeddings from bundled packs into encrypted SQLCipher storage.
-  Future<void> downloadClassPack(String packId, {void Function(double progress)? onProgress}) async {
+  /// Loads authorized class roster and embeddings from bundled packs or backend API into encrypted SQLCipher storage.
+  Future<void> downloadClassPack(
+    String packId, {
+    void Function(double progress)? onProgress,
+    FrsApiService? apiService,
+  }) async {
     final pack = _packs.firstWhere((p) => p.id == packId);
 
     try {
       onProgress?.call(0.15);
-      if (pack.assetPath == null) {
+      Map<String, dynamic> packData;
+
+      if (pack.assetPath != null) {
+        onProgress?.call(0.45);
+        final jsonStr = await rootBundle.loadString(pack.assetPath!);
+        packData = json.decode(jsonStr) as Map<String, dynamic>;
+      } else if (apiService != null) {
+        onProgress?.call(0.40);
+        packData = await apiService.getClassPack(packId);
+      } else {
         throw UnsupportedError(
-          'Class pack "$packId" requires an authenticated backend pack endpoint and is not bundled locally.',
+          'Class pack "$packId" requires an active backend connection to download. Please ensure you are logged in.',
         );
       }
 
-      onProgress?.call(0.45);
-      final jsonStr = await rootBundle.loadString(pack.assetPath!);
-      final packData = json.decode(jsonStr) as Map<String, dynamic>;
       onProgress?.call(0.75);
-
       await _localDb.installPackFromJson(packData);
 
       pack.isDownloaded = true;

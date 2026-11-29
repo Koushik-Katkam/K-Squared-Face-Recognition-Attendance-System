@@ -253,6 +253,23 @@ class FrsApiService {
     throw Exception('Failed to load assigned subject offerings from $baseUrl (HTTP ${res.statusCode}): ${res.body}');
   }
 
+  /// GET /academic/offerings/{offering_id}/class-pack
+  Future<Map<String, dynamic>> getClassPack(String offeringId) async {
+    final res = await _client.get(
+      Uri.parse('$baseUrl/academic/offerings/$offeringId/class-pack'),
+      headers: _headers(),
+    ).timeout(const Duration(seconds: 15));
+    _checkAuthError(res);
+
+    if (res.statusCode == 200) {
+      final payload = _unwrap(res);
+      if (payload is Map<String, dynamic>) {
+        return payload;
+      }
+    }
+    throw Exception('Failed to load class pack for $offeringId (HTTP ${res.statusCode}): ${res.body}');
+  }
+
   /// POST /sessions
   Future<String?> createSession({
     required String offeringId,

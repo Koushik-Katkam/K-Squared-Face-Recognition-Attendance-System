@@ -23,6 +23,10 @@ from app.domain.models.academic import (
 )
 from app.domain.models.student import Student, Enrollment, EnrollmentProfile, EnrollmentSubmission
 from app.domain.models.audit import AuditEvent
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 from app.schemas.academic import (
     DepartmentCreate,
     DepartmentUpdate,
@@ -197,6 +201,91 @@ class AcademicService:
             stmt = stmt.join(Subject, SubjectOffering.subject_id == Subject.id).where(Subject.department_id == user.department_id)
         result = db.execute(stmt)
         return list(result.scalars().all())
+
+    @staticmethod
+    def get_offering_class_pack(
+        db: Session,
+        offering_id: str,
+        user: User,
+    ) -> dict:
+        """
+        Builds an authentic, authorized offline class database pack for mobile caching (MOB-05).
+        Includes enrolled student roster metadata and active biometric templates.
+        """
+        offering = db.get(SubjectOffering, offering_id)
+        if not offering:
+            raise ResourceNotFoundError(resource="SubjectOffering", identifier=offering_id)
+
+        # Authorization: SuperAdmin/Admin can access any; Faculty strictly assigned offerings
+        if user.role in (UserRole.FACULTY, UserRole.SUB_ADMIN):
+            faculty = db.query(Faculty).filter_by(user_id=user.id).first()
+            if not faculty:
+                raise PermissionDeniedError(
+                    message="Faculty profile not found.",
+                    reason_code="FACULTY_NOT_FOUND",
+                )
+            assigned_offering_ids = {a.offering_id for a in faculty.assignments if a.is_active}
+            if offering_id not in assigned_offering_ids:
+                raise PermissionDeniedError(
+                    message="Not authorized to download class pack for unassigned offering.",
+                    reason_code="OFFERING_ACCESS_RESTRICTED",
+                )
+
+        subject = db.get(Subject, offering.subject_id)
+        term = db.get(Term, offering.term_id)
+        ay = db.get(AcademicYear, term.academic_year_id) if term else None
+        year_str = ay.year_code if ay else "2026-2027"
+        dept = db.get(Department, subject.department_id) if subject and subject.department_id else None
+        cohort = db.get(Cohort, offering.primary_cohort_id)
+
+        enrollments = db.query(Enrollment).filter(
+            Enrollment.offering_id == offering_id,
+            Enrollment.status == EnrollmentStatus.ACTIVE,
+        ).all()
+
+        student_ids = [e.student_id for e in enrollments]
+        students = db.query(Student).filter(
+            Student.id.in_(student_ids),
+            Student.is_active == True,
+        ).all() if student_ids else []
+
+        students_data = []
+        total_embeddings = 0
+        for s in students:
+            active_profiles = [p for p in s.profiles if p.is_active]
+            embeddings_map = {}
+            for p in active_profiles:
+                embeddings_map[p.embedding_namespace] = p.vector_data
+                total_embeddings += 1
+
+            students_data.append({
+                "student_id": s.id,
+                "roll_number": s.roll_number,
+                "full_name": s.full_name,
+                "department": dept.code if dept else (cohort.name.split("-")[0] if cohort else "GEN"),
+                "academic_year": year_str,
+                "section": offering.section,
+                "portrait_base64": "",
+                "embeddings": embeddings_map,
+            })
+
+        dept_code = dept.code if dept else "CSE"
+        subj_code = subject.code if subject else "CS101"
+        subj_name = subject.name if subject else "Subject"
+
+        return {
+            "pack_id": offering.id,
+            "title": f"B.Tech {dept_code} — {subj_code}",
+            "department": dept_code,
+            "academic_year": year_str,
+            "section": f"Section {offering.section}",
+            "subject_code": subj_code,
+            "subject_name": subj_name,
+            "enrolled_student_count": len(students_data),
+            "embeddings_count": total_embeddings,
+            "size_bytes": 1024 * len(students_data) + 512 * total_embeddings,
+            "students": students_data,
+        }
 
     @staticmethod
     def create_authorized_group(db: Session, data: AuthorizedClassGroupCreate) -> AuthorizedClassGroup:
@@ -554,6 +643,32 @@ class AcademicService:
         student.lifecycle_status = status
         student.is_active = (status == StudentLifecycleStatus.ACTIVE)
 
+        if status in (StudentLifecycleStatus.GRADUATED, StudentLifecycleStatus.WITHDRAWN):
+            # Biometric privacy & retention compliance (PRIV-18):
+            # Deactivate profiles and physically purge enrollment portraits
+            from app.services.storage_service import CloudinaryStorageService
+            db.execute(
+                delete(EnrollmentProfile).where(EnrollmentProfile.student_id == student.id)
+            )
+            subs = list(db.execute(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)).scalars().all())
+            for s in subs:
+                old_path = s.photo_storage_path
+                if old_path and not old_path.startswith("[PURGED"):
+                    if old_path.startswith("http://") or old_path.startswith("https://"):
+                        try:
+                            CloudinaryStorageService.delete_image(old_path)
+                        except Exception as exc:
+                            logger.warning("Failed to delete remote portrait on graduation/withdrawal: %s", exc)
+                    elif os.path.exists(old_path):
+                        try:
+                            os.unlink(old_path)
+                        except OSError as exc:
+                            logger.warning("Failed to unlink local portrait on graduation/withdrawal: %s", exc)
+                    s.photo_storage_path = f"[PURGED_LIFECYCLE_{new_status}_{utc_now().isoformat()}]"
+                s.status = EnrollmentSubmissionStatus.WITHDRAWN
+                s.consent_acknowledged = False
+                s.rejection_reason = f"Student transitioned to {new_status}; biometric enrollment purged."
+
         audit = AuditEvent(
             session_id=None,
             actor_id=user.id,
@@ -748,10 +863,23 @@ class AcademicService:
             delete(EnrollmentProfile).where(EnrollmentProfile.student_id == student.id)
         ).rowcount
 
-        # 2. Update matching EnrollmentSubmission records: clear storage path & mark RECAPTURE_REQUIRED
+        # 2. Update matching EnrollmentSubmission records: physically delete storage asset & mark RECAPTURE_REQUIRED
+        from app.services.storage_service import CloudinaryStorageService
         subs = list(db.execute(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)).scalars().all())
         submissions_updated = 0
         for s in subs:
+            old_path = s.photo_storage_path
+            if old_path and not old_path.startswith("[PURGED"):
+                if old_path.startswith("http://") or old_path.startswith("https://"):
+                    try:
+                        CloudinaryStorageService.delete_image(old_path)
+                    except Exception as exc:
+                        logger.warning("Failed to delete Cloudinary portrait on photo deletion: %s", exc)
+                elif os.path.exists(old_path):
+                    try:
+                        os.unlink(old_path)
+                    except OSError as exc:
+                        logger.warning("Failed to unlink local portrait on photo deletion: %s", exc)
             s.status = EnrollmentSubmissionStatus.RECAPTURE_REQUIRED
             s.photo_storage_path = ""
             s.rejection_reason = "Biometric photograph purged by Developer request."

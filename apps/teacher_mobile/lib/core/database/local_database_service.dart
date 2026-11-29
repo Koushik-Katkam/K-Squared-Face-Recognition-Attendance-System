@@ -33,13 +33,32 @@ class SecureStorageDbKeyProvider implements BiometricDbKeyProvider {
       : _storage = storage ?? const FlutterSecureStorage();
 
   @override
-  Future<String?> readKey() => _storage.read(key: _storageKeyName);
+  Future<String?> readKey() async {
+    try {
+      return await _storage.read(key: _storageKeyName);
+    } catch (e) {
+      debugPrint('SecureStorageDbKeyProvider read error: $e');
+      return null;
+    }
+  }
 
   @override
-  Future<void> writeKey(String key) => _storage.write(key: _storageKeyName, value: key);
+  Future<void> writeKey(String key) async {
+    try {
+      await _storage.write(key: _storageKeyName, value: key);
+    } catch (e) {
+      debugPrint('SecureStorageDbKeyProvider write error: $e');
+    }
+  }
 
   @override
-  Future<void> deleteKey() => _storage.delete(key: _storageKeyName);
+  Future<void> deleteKey() async {
+    try {
+      await _storage.delete(key: _storageKeyName);
+    } catch (e) {
+      debugPrint('SecureStorageDbKeyProvider delete error: $e');
+    }
+  }
 }
 
 /// Local SQLCipher-encrypted Database & Vector Matcher Service for K² FRS Mobile.

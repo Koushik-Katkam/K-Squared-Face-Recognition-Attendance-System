@@ -88,6 +88,25 @@ def test_academic_groups_endpoint(auth_client):
     assert isinstance(data["data"], list)
 
 
+def test_academic_offering_class_pack_endpoint(auth_client):
+    """Verifies MOB-05: Authenticated faculty/admin can fetch class pack for an offering."""
+    # First get an offering
+    offerings_res = auth_client.get("/api/v1/academic/offerings")
+    assert offerings_res.status_code == 200
+    offerings = offerings_res.json()["data"]
+    assert len(offerings) > 0
+    offering_id = offerings[0]["id"]
+
+    res = auth_client.get(f"/api/v1/academic/offerings/{offering_id}/class-pack")
+    assert res.status_code == 200
+    pack = res.json()["data"]
+    assert pack["pack_id"] == offering_id
+    assert "students" in pack
+    assert "subject_code" in pack
+    assert "department" in pack
+    assert "enrolled_student_count" in pack
+
+
 def test_academic_students_endpoint(auth_client):
     response = auth_client.get("/api/v1/academic/students")
     assert response.status_code == 200

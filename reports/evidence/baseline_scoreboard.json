@@ -1,5 +1,11 @@
 {
-  "benchmark_timestamp": "2026-11-29 09:55:34 UTC",
+  "benchmark_timestamp": "2026-11-29 10:36:12 UTC",
+  "provenance": {
+    "is_synthetic_simulation": true,
+    "production_release_acceptable": false,
+    "dataset_path": "research\\kaggle_model_lab\\data\\heldout_kucet",
+    "notes": "Synthetic metric validation simulation only. NOT acceptable as institutional recognition evidence."
+  },
   "baseline_models": {
     "detector": "face_detection_yunet_2023mar.onnx",
     "recognizer": "face_recognition_sface_2021dec.onnx",
@@ -7,71 +13,72 @@
     "namespace": "sface_128d_v1"
   },
   "accuracy_metrics": {
-    "equal_error_rate_eer": 0.02399074074074075,
-    "eer_threshold": 0.176,
+    "equal_error_rate_eer": 0.013611111111111098,
+    "eer_threshold": 0.193,
     "confidence_intervals": {
       "eer_ci_95": [
-        0.01610185185185186,
-        0.03215509259259257
+        0.010633101851851874,
+        0.018663194444444472
       ]
     },
     "tar_at_operating_points": {
       "TAR@FAR=1.0e-03": {
-        "tar": 0.8613333333333333,
-        "threshold": 0.266,
-        "actual_far": 0.0007407407407407407,
+        "tar": 0.8746666666666667,
+        "threshold": 0.259,
+        "actual_far": 0.000925925925925926,
         "ci_95_percent": [
-          0.7946666666666666,
-          0.8986666666666666
+          0.84,
+          0.9306666666666666
         ]
       },
       "TAR@FAR=1.0e-02": {
-        "tar": 0.96,
-        "threshold": 0.20600000000000002,
-        "actual_far": 0.00962962962962963,
+        "tar": 0.9733333333333334,
+        "threshold": 0.203,
+        "actual_far": 0.009907407407407408,
         "ci_95_percent": [
-          0.9333333333333333,
-          0.9773999999999999
+          0.9573333333333334,
+          0.9866666666666667
         ]
       },
       "TAR@FAR=5.0e-02": {
-        "tar": 0.992,
-        "threshold": 0.14400000000000002,
-        "actual_far": 0.048518518518518516,
+        "tar": 1.0,
+        "threshold": 0.14300000000000002,
+        "actual_far": 0.04962962962962963,
         "ci_95_percent": [
-          0.9813333333333333,
+          1.0,
           1.0
         ]
       }
     },
     "genuine_stats": {
       "count": 375,
-      "mean": 0.34652450680732727,
-      "std": 0.07626624405384064,
-      "min": 0.11462869495153427,
-      "max": 0.5748922824859619
+      "mean": 0.3492717146873474,
+      "std": 0.07311836630105972,
+      "min": 0.1742938607931137,
+      "max": 0.5611600279808044
     },
     "impostor_stats": {
       "count": 10800,
-      "mean": -0.0015051579102873802,
-      "std": 0.08799170702695847,
-      "min": -0.3126864731311798,
-      "max": 0.3358457386493683
+      "mean": 0.0002027192822424695,
+      "std": 0.08645029366016388,
+      "min": -0.29099905490875244,
+      "max": 0.3585420250892639
     },
     "statistical_validity_note": "Evaluated on 375 genuine pairs and 10800 impostor pairs. At FAR=1e-3, reliable detection requires >=10,000 impostor pairs (current: 10800). Bootstrap 95% confidence intervals reflect sampling variance."
   },
   "latency_profile_ms": {
+    "status": "UNMEASURED_SYNTHETIC_SIMULATION",
     "detection_per_photo": {
-      "p50": 31.644578048668123,
-      "p95": 35.672001731684865,
-      "p99": 35.874408511422686
+      "p50": null,
+      "p95": null,
+      "p99": null
     },
     "embedding_per_crop": {
-      "p50": 1.0023220822518155,
-      "p95": 1.1390500466983096,
-      "p99": 1.147811296808843
+      "p50": null,
+      "p95": null,
+      "p99": null
     },
-    "whole_class_sweep_estimate_40_faces_p95_ms": 81.23
+    "whole_class_sweep_estimate_40_faces_p95_ms": null
   },
   "promotion_gate_thresholds": {
     "target_far": 0.001,

@@ -12,9 +12,9 @@ from sqlalchemy import select, func, and_
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.errors import ResourceNotFoundError, PermissionDeniedError
-from app.domain.enums import SessionState, AuditAction, UserRole
+from app.domain.enums import SessionState, AuditAction, UserRole, EnrollmentSubmissionStatus
 from app.domain.models.academic import User
-from app.domain.models.student import Student, EnrollmentProfile
+from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubmission
 from app.domain.models.session import AttendanceSession
 from app.domain.models.capture import CaptureBatch, Frame
 from app.domain.models.audit import AuditEvent
@@ -196,6 +196,8 @@ class GovernanceService:
         if not student:
             raise ResourceNotFoundError("Student", request.student_id)
 
+        now = utc_now()
+
         if user.role == UserRole.STUDENT and student.institutional_email != user.email:
             raise PermissionDeniedError(
                 message="Students may only manage their own biometric consent status.",
@@ -209,6 +211,28 @@ class GovernanceService:
 
         for p in profiles:
             p.is_active = request.consent_active
+
+        if not request.consent_active:
+            # Physical biometric purge pipeline (PRIV-16)
+            from app.services.storage_service import CloudinaryStorageService
+            subs = list(db.execute(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)).scalars().all())
+            for s in subs:
+                old_path = s.photo_storage_path
+                if old_path and not old_path.startswith("[PURGED"):
+                    if old_path.startswith("http://") or old_path.startswith("https://"):
+                        try:
+                            CloudinaryStorageService.delete_image(old_path)
+                        except Exception as exc:
+                            logger.warning("Failed to delete Cloudinary portrait on consent revocation: %s", exc)
+                    elif os.path.exists(old_path):
+                        try:
+                            os.unlink(old_path)
+                        except OSError as exc:
+                            logger.warning("Failed to unlink local portrait on consent revocation: %s", exc)
+                    s.photo_storage_path = f"[PURGED_CONSENT_REVOKED_{now.isoformat()}]"
+                s.status = EnrollmentSubmissionStatus.WITHDRAWN
+                s.consent_acknowledged = False
+                s.rejection_reason = f"Biometric consent revoked: {request.reason}"
 
         # Audit the consent lifecycle transition
         audit = AuditEvent(

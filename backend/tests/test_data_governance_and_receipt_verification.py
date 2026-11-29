@@ -15,11 +15,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.errors import PermissionDeniedError, ResourceNotFoundError
-from app.domain.enums import SessionState, AttendanceStatus, UnitStatus, AuditAction, UserRole
-from app.domain.models.academic import User, Faculty
+from app.domain.enums import SessionState, AttendanceStatus, UnitStatus, AuditAction, UserRole, EnrollmentSubmissionStatus, StudentLifecycleStatus
+from app.domain.models.academic import User, Faculty, Cohort
 from app.domain.models.session import AttendanceSession, AttendanceUnit, RosterSnapshot, SnapshotStudentItem
 from app.domain.models.capture import CaptureBatch, Frame
-from app.domain.models.student import Student, EnrollmentProfile
+from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubmission
 from app.domain.models.attendance import AttendanceRecord
 from app.domain.models.audit import CommitReceipt, AuditEvent
 from app.schemas.attendance import AttendanceCommitRequest, StudentUnitDecision
@@ -446,5 +446,116 @@ def test_governance_hierarchical_permissions_and_student_self_consent(db_session
             correlation_id="corr-student-tamper",
         )
     assert exc_tamper.value.reason_code == "STUDENT_OWNERSHIP_REQUIRED"
+
+
+def test_biometric_physical_purge_on_consent_revocation_and_graduation(db_session: Session, seed_data: dict, monkeypatch):
+    """
+    Verifies PRIV-16 and PRIV-18:
+    1. Consent revocation triggers physical purge of enrollment photos & marks submission WITHDRAWN.
+    2. Lifecycle transition to GRADUATED deletes embedding profiles and purges enrollment photos.
+    """
+    from unittest.mock import MagicMock
+    import uuid
+    from app.services.storage_service import CloudinaryStorageService
+    from app.services.academic_service import AcademicService
+
+    mock_delete = MagicMock(return_value=True)
+    monkeypatch.setattr(CloudinaryStorageService, "delete_image", mock_delete)
+
+    admin_user = seed_data["admin_user"]
+    cohort = seed_data["cohort1"]
+    assert cohort is not None and admin_user is not None
+
+    student_id = str(uuid.uuid4())
+    roll_num = f"REVOKE_TEST_{student_id[:6]}"
+    student = Student(
+        id=student_id,
+        roll_number=roll_num,
+        full_name="Consent Revocation Test Student",
+        cohort_id=cohort.id,
+        institutional_email=f"{roll_num.lower()}@kucet.ac.in",
+        is_active=True,
+        lifecycle_status=StudentLifecycleStatus.ACTIVE,
+    )
+    db_session.add(student)
+    db_session.flush()
+
+    profile = EnrollmentProfile(
+        id=str(uuid.uuid4()),
+        student_id=student.id,
+        model_artifact_id="test_model",
+        embedding_namespace="sface_128d_v1",
+        embedding_dimension=128,
+        vector_data=[0.05] * 128,
+        profile_version=1,
+        is_active=True,
+    )
+    db_session.add(profile)
+
+    fake_photo_url = "https://res.cloudinary.com/k2frs/image/upload/v1/portraits/test_portrait.jpg"
+    submission = EnrollmentSubmission(
+        id=str(uuid.uuid4()),
+        roll_number=student.roll_number,
+        full_name=student.full_name,
+        institutional_email=student.institutional_email,
+        department="CSE",
+        academic_year="2026-2027",
+        cohort_id=cohort.id,
+        photo_storage_path=fake_photo_url,
+        photo_sha256="fake_sha256",
+        photo_mime="image/jpeg",
+        status=EnrollmentSubmissionStatus.APPROVED,
+        consent_acknowledged=True,
+    )
+    db_session.add(submission)
+    db_session.commit()
+
+    # Phase 1: Revoke consent
+    GovernanceService.toggle_student_biometric_consent(
+        db=db_session,
+        request=ConsentToggleRequest(
+            student_id=student.id,
+            consent_active=False,
+            reason="Exercising right to withdraw biometric data.",
+        ),
+        user=admin_user,
+        correlation_id="corr-revoke-test",
+    )
+
+    db_session.refresh(profile)
+    db_session.refresh(submission)
+    assert profile.is_active is False
+    assert submission.status == EnrollmentSubmissionStatus.WITHDRAWN
+    assert submission.consent_acknowledged is False
+    assert submission.photo_storage_path.startswith("[PURGED_CONSENT_REVOKED")
+    mock_delete.assert_called_with(fake_photo_url)
+
+    # Phase 2: Lifecycle graduation
+    mock_delete.reset_mock()
+    # Reset submission with new photo for graduation test
+    submission.photo_storage_path = "https://res.cloudinary.com/k2frs/image/upload/v1/portraits/grad_portrait.jpg"
+    submission.status = EnrollmentSubmissionStatus.APPROVED
+    db_session.commit()
+
+    AcademicService.update_student_lifecycle(
+        db=db_session,
+        student_id=student.id,
+        status=StudentLifecycleStatus.GRADUATED,
+        reason="Graduated Class of 2026",
+        user=admin_user,
+        correlation_id="corr-grad-test",
+    )
+
+    db_session.refresh(student)
+    db_session.refresh(submission)
+    assert student.lifecycle_status == StudentLifecycleStatus.GRADUATED
+    assert student.is_active is False
+    assert submission.status == EnrollmentSubmissionStatus.WITHDRAWN
+    assert submission.photo_storage_path.startswith("[PURGED_LIFECYCLE_GRADUATED")
+    mock_delete.assert_called_with("https://res.cloudinary.com/k2frs/image/upload/v1/portraits/grad_portrait.jpg")
+
+    # Assert enrollment profile was deleted
+    assert db_session.query(EnrollmentProfile).filter(EnrollmentProfile.student_id == student.id).count() == 0
+
 
 

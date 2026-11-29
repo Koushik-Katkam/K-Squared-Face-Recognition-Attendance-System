@@ -157,12 +157,18 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
 
   static Future<SecureStorageJournalKeyProvider> create({FlutterSecureStorage? storage}) async {
     final s = storage ?? const FlutterSecureStorage();
-    var key = await s.read(key: _storageKey);
-    if (key == null || key.length < 32) {
-      key = EncryptedFileJournalStorage.generateEphemeralSecureKey();
-      await s.write(key: _storageKey, value: key);
+    try {
+      var key = await s.read(key: _storageKey);
+      if (key == null || key.length < 32) {
+        key = EncryptedFileJournalStorage.generateEphemeralSecureKey();
+        await s.write(key: _storageKey, value: key);
+      }
+      return SecureStorageJournalKeyProvider(storage: s, initialKey: key);
+    } catch (e) {
+      debugPrint('SecureStorageJournalKeyProvider.create secure storage access error: $e');
+      final fallbackKey = EncryptedFileJournalStorage.generateEphemeralSecureKey();
+      return SecureStorageJournalKeyProvider(storage: s, initialKey: fallbackKey);
     }
-    return SecureStorageJournalKeyProvider(storage: s, initialKey: key);
   }
 
   @override
@@ -173,7 +179,16 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
     if (_cachedKey != null && _cachedKey!.length >= 32) {
       return _cachedKey;
     }
-    _cachedKey = await _storage.read(key: _storageKey);
+    try {
+      _cachedKey = await _storage.read(key: _storageKey);
+      if (_cachedKey == null || _cachedKey!.length < 32) {
+        _cachedKey = EncryptedFileJournalStorage.generateEphemeralSecureKey();
+        await _storage.write(key: _storageKey, value: _cachedKey!);
+      }
+    } catch (e) {
+      debugPrint('SecureStorageJournalKeyProvider readKey error: $e');
+      _cachedKey ??= EncryptedFileJournalStorage.generateEphemeralSecureKey();
+    }
     return _cachedKey;
   }
 
@@ -181,8 +196,12 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
   void writeKeySync(String key) {
     _cachedKey = key;
     try {
-      _storage.write(key: _storageKey, value: key).catchError((_) {});
-    } catch (_) {}
+      _storage.write(key: _storageKey, value: key).catchError((e) {
+        debugPrint('Secure storage writeKeySync error: $e');
+      });
+    } catch (e) {
+      debugPrint('Secure storage writeKeySync synchronous error: $e');
+    }
   }
 
   @override
@@ -190,15 +209,21 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
     _cachedKey = key;
     try {
       await _storage.write(key: _storageKey, value: key);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('Secure storage writeKey error: $e');
+    }
   }
 
   @override
   void deleteKeySync() {
     _cachedKey = null;
     try {
-      _storage.delete(key: _storageKey).catchError((_) {});
-    } catch (_) {}
+      _storage.delete(key: _storageKey).catchError((e) {
+        debugPrint('Secure storage deleteKeySync error: $e');
+      });
+    } catch (e) {
+      debugPrint('Secure storage deleteKeySync synchronous error: $e');
+    }
   }
 
   @override
@@ -206,7 +231,9 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
     _cachedKey = null;
     try {
       await _storage.delete(key: _storageKey);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('Secure storage deleteKey error: $e');
+    }
   }
 }
 

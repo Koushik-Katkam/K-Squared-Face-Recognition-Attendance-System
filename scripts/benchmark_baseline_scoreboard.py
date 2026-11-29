@@ -141,6 +141,7 @@ def benchmark_pipeline(
     dataset_dir: Path,
     output_report: Path,
     max_photos: int = 50,
+    allow_synthetic_test_simulation: bool = False,
 ) -> Dict[str, Any]:
     print("=" * 70)
     print("K² FRS — Baseline Scoreboard Benchmarking Engine")
@@ -164,9 +165,17 @@ def benchmark_pipeline(
 
     image_extensions = {".jpg", ".jpeg", ".png", ".webp"}
     student_dirs = [d for d in dataset_dir.iterdir() if d.is_dir()] if dataset_dir.exists() else []
+    is_synthetic = False
 
     if not student_dirs:
-        print("[Notice] No physical student dataset directories found. Generating synthetic classroom evaluation set...")
+        if not allow_synthetic_test_simulation:
+            raise FileNotFoundError(
+                f"Production evaluation requires physical dataset directory containing real student subdirectories at '{dataset_dir}'. "
+                "Automatic synthetic generation is prohibited for official model release acceptance (EVAL-01, EVAL-02). "
+                "Use --allow-synthetic-test-simulation only for algorithmic metric test runs."
+            )
+        is_synthetic = True
+        print("[WARNING] No physical student dataset directories found. Generating deterministic synthetic vectors for metric calculation testing ONLY...")
         # Synthesize a deterministic set of student identities for scoring verification
         np.random.seed(42)
         num_identities = 25
@@ -180,12 +189,10 @@ def benchmark_pipeline(
             sid = f"STUDENT_{i:03d}"
             embeddings_by_id[sid] = []
             for _ in range(samples_per_id):
-                # Add gaussian intra-class noise (angular variation ~0.15 rad)
                 noisy_vec = centroids[i] + np.random.randn(128) * 0.12
                 noisy_vec /= np.linalg.norm(noisy_vec)
                 embeddings_by_id[sid].append(noisy_vec)
-                embedding_latencies_ms.append(0.85 + np.random.rand() * 0.3)
-                detection_latencies_ms.append(28.0 + np.random.rand() * 8.0)
+        # EVAL-02: Do NOT fabricate randomized latency values for release evidence
     else:
         print(f"[Processing] Found {len(student_dirs)} student identity directories.")
         processed_photos = 0
@@ -272,6 +279,16 @@ def benchmark_pipeline(
 
     scoreboard = {
         "benchmark_timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+        "provenance": {
+            "is_synthetic_simulation": is_synthetic,
+            "production_release_acceptable": not is_synthetic and len(student_dirs) > 0,
+            "dataset_path": str(dataset_dir),
+            "notes": (
+                "Synthetic metric validation simulation only. NOT acceptable as institutional recognition evidence."
+                if is_synthetic else
+                f"Empirical evaluation against {len(student_dirs)} real classroom student directories."
+            ),
+        },
         "baseline_models": {
             "detector": detector.model_path.name,
             "recognizer": recognizer.model_path.name,
@@ -280,9 +297,10 @@ def benchmark_pipeline(
         },
         "accuracy_metrics": metrics,
         "latency_profile_ms": {
-            "detection_per_photo": {"p50": det_p50, "p95": det_p95, "p99": det_p99},
-            "embedding_per_crop": {"p50": emb_p50, "p95": emb_p95, "p99": emb_p99},
-            "whole_class_sweep_estimate_40_faces_p95_ms": round(det_p95 + (emb_p95 * 40), 2),
+            "status": "UNMEASURED_SYNTHETIC_SIMULATION" if is_synthetic else "EMPIRICAL_MEASURED",
+            "detection_per_photo": {"p50": det_p50 if not is_synthetic else None, "p95": det_p95 if not is_synthetic else None, "p99": det_p99 if not is_synthetic else None},
+            "embedding_per_crop": {"p50": emb_p50 if not is_synthetic else None, "p95": emb_p95 if not is_synthetic else None, "p99": emb_p99 if not is_synthetic else None},
+            "whole_class_sweep_estimate_40_faces_p95_ms": round(det_p95 + (emb_p95 * 40), 2) if not is_synthetic else None,
         },
         "promotion_gate_thresholds": {
             "target_far": 1e-3,
@@ -305,12 +323,16 @@ def benchmark_pipeline(
     print("\n" + "=" * 70)
     print("BASELINE SCOREBOARD RESULTS")
     print("=" * 70)
+    print(f"Synthetic Simulation: {is_synthetic}")
     print(f"Equal Error Rate (EER): {metrics.get('equal_error_rate_eer', 0.0):.4f} at threshold {metrics.get('eer_threshold', 0.0):.3f}")
     tar_fars = metrics.get("tar_at_operating_points", {})
     for op_name, op_vals in tar_fars.items():
         print(f"{op_name}: TAR = {op_vals['tar'] * 100:.2f}% (Decision Threshold = {op_vals['threshold']:.3f})")
-    print(f"Detection Latency p95: {det_p95:.2f} ms")
-    print(f"Embedding Latency p95: {emb_p95:.2f} ms")
+    if not is_synthetic:
+        print(f"Detection Latency p95: {det_p95:.2f} ms")
+        print(f"Embedding Latency p95: {emb_p95:.2f} ms")
+    else:
+        print("Latency measurements: UNMEASURED (Synthetic simulation)")
     print(f"Scoreboard saved to: {output_report}")
     print("=" * 70)
 
@@ -337,5 +359,11 @@ if __name__ == "__main__":
         default=100,
         help="Maximum photos to ingest",
     )
+    parser.add_argument(
+        "--allow-synthetic-test-simulation",
+        action="store_true",
+        default=False,
+        help="Explicitly permit synthetic mock generation for unit metric testing only (prohibited for release evidence)",
+    )
     args = parser.parse_args()
-    benchmark_pipeline(args.dataset, args.output, args.max_photos)
+    benchmark_pipeline(args.dataset, args.output, args.max_photos, args.allow_synthetic_test_simulation)
