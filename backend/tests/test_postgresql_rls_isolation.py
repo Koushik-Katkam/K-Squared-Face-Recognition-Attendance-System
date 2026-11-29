@@ -131,23 +131,25 @@ def test_non_superuser_nobyppassrls_department_isolation():
 
             # Verify cross-department INSERT is blocked by WITH CHECK policy
             import sqlalchemy.exc
-            with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
-                conn.execute(
-                    text(
-                        "INSERT INTO attendance_sessions (id, offering_id, faculty_id, state, planned_units) "
-                        "VALUES ('rls-ses-cross-ins', 'rls-off-ece', 'rls-fac-1', 'CAPTURING', 1)"
+            with conn.begin_nested():
+                with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
+                    conn.execute(
+                        text(
+                            "INSERT INTO attendance_sessions (id, offering_id, faculty_id, state, planned_units) "
+                            "VALUES ('rls-ses-cross-ins', 'rls-off-ece', 'rls-fac-1', 'CAPTURING', 1)"
+                        )
                     )
-                )
-            assert "row-level security policy" in str(exc_info.value).lower()
+                assert "row-level security policy" in str(exc_info.value).lower()
 
             # Verify cross-department transfer (changing offering_id to another department) is blocked
-            with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
-                conn.execute(
-                    text(
-                        "UPDATE attendance_sessions SET offering_id = 'rls-off-ece' WHERE id = 'rls-ses-cse'"
+            with conn.begin_nested():
+                with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
+                    conn.execute(
+                        text(
+                            "UPDATE attendance_sessions SET offering_id = 'rls-off-ece' WHERE id = 'rls-ses-cse'"
+                        )
                     )
-                )
-            assert "row-level security policy" in str(exc_info.value).lower()
+                assert "row-level security policy" in str(exc_info.value).lower()
     finally:
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL app.bypass_rls = 'on'"))
@@ -248,14 +250,16 @@ def test_k2_worker_least_privilege_enforcement():
             assert isinstance(heartbeat_count, int)
 
             # Forbidden operations: DELETE from users (must raise ProgrammingError / InsufficientPrivilege)
-            with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
-                conn.execute(text("DELETE FROM public.users WHERE id = 'test-nonexistent'"))
-            assert "permission denied" in str(exc_info.value).lower()
+            with conn.begin_nested():
+                with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
+                    conn.execute(text("DELETE FROM public.users WHERE id = 'test-nonexistent'"))
+                assert "permission denied" in str(exc_info.value).lower()
 
             # Forbidden operations: DELETE from enrollment_profiles
-            with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
-                conn.execute(text("DELETE FROM public.enrollment_profiles WHERE id = 'test-nonexistent'"))
-            assert "permission denied" in str(exc_info.value).lower()
+            with conn.begin_nested():
+                with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
+                    conn.execute(text("DELETE FROM public.enrollment_profiles WHERE id = 'test-nonexistent'"))
+                assert "permission denied" in str(exc_info.value).lower()
 
             conn.execute(text("RESET ROLE"))
     finally:
