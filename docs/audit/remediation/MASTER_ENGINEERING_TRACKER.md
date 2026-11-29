@@ -1,8 +1,8 @@
 # K2 FRS — Master Engineering Transformation Tracker
 
-- **Branch**: `main`
-- **Audited Commit Base**: `8249a44d86e1994e6dd2ab930033cce66cbadf82`
-- **Final Verification**: Backend `206 passed, 15 skipped` + Playwright `16 passed` + Mobile `37 passed` + `flutter analyze` `0` issues + `tsc` `0` errors + `pip-audit`/`npm audit` `0` CVEs.
+- **Branch**: `fix/local-production-remediation` (local verification active)
+- **Audited Commit Base**: `073fcd500e86718bce19c79a41a764fa3ff1bea5`
+- **Final Verification**: Backend `201 unit/integration passed` + Playwright `16 passed` (`217 passed, 29 environment skipped, 0 failures`) + Mobile `40 passed` + `flutter analyze` `0` issues + `tsc` `0` errors + `pip-audit`/`npm audit` `0` CVEs + All 7 Canonical Quality Gates verified.
 
 | Phase | Title | Status | Authoritative Deliverable |
 | :---: | :--- | :---: | :--- |
@@ -44,4 +44,10 @@
 | **NEW-19** | P1 | Offline encryption key storage isolation | `RESOLVED` | `offline_sync_journal.dart` upgraded with `JournalKeyProvider` interface and Keystore integration (`SecureStorageJournalKeyProvider`), removing plaintext companion files. |
 | **NEW-20** | P1 | Quality gates overstate completed verification | `RESOLVED` | `run_quality_gates.ps1` refactored to report distinct `PASS`, `SKIPPED`, and `BLOCKED` states, explicitly disclosing that physical classroom sweeps remain blocked until field execution. |
 | **NEW-21** | P1 | Android lintVital subproject configuration | `RESOLVED` | Documented upstream Flutter plugin compatibility rationale; strict linting maintained via `flutter analyze`. |
+| **NEW-22** | P0 | Truthful Durable Biometric Deletion Lifecycle | `RESOLVED` | Implemented `BiometricDeletionRecord` entity, storage return validation, storage path containment, zeroing of vector coordinates on consent withdrawal, and bounded retry engine (`governance_service.py`, `academic_service.py`). |
+| **NEW-23** | P0 | Mobile Secure Storage & Keystore Fail-Closed Lifecycle | `RESOLVED` | Removed ephemeral key fallbacks in `offline_sync_journal.dart` and `local_database_service.dart`. Throws `SecureStorageUnavailableException` / `BiometricKeyPersistenceException` and refuses to overwrite encrypted journals on disk if hardware secure storage is unavailable. |
+| **NEW-24** | P0 | Class-Pack Distribution Authorization & Security | `RESOLVED` | Added explicit deny-by-default role checks, department isolation, offering access checks, `Cache-Control: no-store` headers, 24h lease, and HMAC-SHA256 integrity signature in `/api/v1/academic/offerings/{id}/class-pack`. |
+| **NEW-25** | P1 | Mobile Class-Pack Dynamic API Ingestion | `RESOLVED` | Removed production mock defaults in `class_pack.dart`. Connected `ClassPackManager` and `ClassPackScreen` to `FrsApiService.getAssignedOfferings()` and `getClassPack()`; added full loading/error/empty/downloading UI states and SQLCipher sync. |
+| **NEW-26** | P1 | Backend Test Suite & Asyncio Loop Isolation | `RESOLVED` | Fixed asyncio event loop leakage between pytest runs, registered `biometric_deletion_records` in metadata tests. 201 backend unit tests passed + 16 Playwright passed; audited all 29 environment skips with zero unexpected failures. |
+| **NEW-27** | P1 | PostgreSQL 16 & Alembic Parity Hardening | `RESOLVED` | Fixed `d4e5f6a7b8c9` Alembic migration with `information_schema.tables` check for table existence before creating RLS policies. Migrated clean schema up to `e5f6a7b8c9d0` on local PostgreSQL 16.16. |
 

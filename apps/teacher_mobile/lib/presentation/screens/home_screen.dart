@@ -277,7 +277,7 @@ class HomeScreen extends ConsumerWidget {
                             ),
                             const SizedBox(height: 2),
                             const Text(
-                              'Capture & enroll directly to Cloudinary with Option 1, Option 3 & Fine-Tuned AI.',
+                              'Capture & enroll directly with Option 1 (ArcFace), Option 3 (SFace) & Fine-Tuned Models.',
                               style: TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
                             ),
                           ],
@@ -307,7 +307,7 @@ class HomeScreen extends ConsumerWidget {
 
                 const SizedBox(height: 12),
 
-                // AI Model Manager & Class Packs Quick Row
+                // Vision Model Manager & Class Packs Quick Row
                 Row(
                   children: [
                     Expanded(
@@ -344,12 +344,12 @@ class HomeScreen extends ConsumerWidget {
                               ),
                               const SizedBox(height: 10),
                               const Text(
-                                'AI Model Manager',
+                                'Vision Model Registry',
                                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                               ),
                               const SizedBox(height: 2),
                               const Text(
-                                'Packs & Auto-Cascade',
+                                'Packs & Inference Engines',
                                 style: TextStyle(fontSize: 11, color: AppTheme.textMutedLight),
                               ),
                             ],

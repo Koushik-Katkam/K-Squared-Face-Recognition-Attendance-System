@@ -39,37 +39,56 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   String _selectedDepartment = 'ALL';
   final List<String> _departmentOptions = const ['ALL', 'CSD', 'CSE', 'ECE', 'MECH', 'EEE', 'CIVIL', 'IT'];
 
+  String _selectedYear = 'ALL';
+  final List<String> _yearOptions = const ['ALL', '1', '2', '3', '4'];
+
+  String _selectedPoolMode = 'ALL';
+  final List<String> _poolModeOptions = const ['ALL', 'STANDARD', 'MIXED'];
+
   String _selectedModel = 'option_1';
+  bool _isRosterExpanded = false;
+  int _analysisRequestGeneration = 0;
+
   final List<Map<String, String>> _modelOptions = const [
     {
       'id': 'option_1',
-      'title': 'Option 1',
-      'label': 'Option 1: SCRFD-500M + ArcFace (512-D)',
+      'title': 'ArcFace 512-D',
+      'label': 'ArcFace MobileNet (512-D High Speed)',
       'detector': 'SCRFD-500M-KPS',
       'recognizer': 'MobileFaceNet ArcFace',
       'dim': '512-D',
-      'desc': '512-D normalized ArcFace embeddings, 9ms mobile inference, ultra-fast crowd detection.',
-      'badge': 'Option 1 (512-D)',
+      'desc': '512-D normalized ArcFace embeddings, 9ms mobile inference, high-speed crowd detection.',
+      'badge': 'ArcFace (512-D)',
     },
     {
       'id': 'option_3',
-      'title': 'Option 3',
-      'label': 'Option 3: SCRFD-2.5G + OpenCV Zoo SFace (128-D)',
+      'title': 'SFace 128-D',
+      'label': 'OpenCV Zoo SFace (128-D Standard)',
       'detector': 'SCRFD-2.5G / YuNet',
       'recognizer': 'OpenCV Zoo SFace',
       'dim': '128-D',
       'desc': '128-D official OpenCV Zoo SFace embeddings with affine landmark alignment.',
-      'badge': 'Option 3 (128-D)',
+      'badge': 'SFace (128-D)',
     },
     {
       'id': 'finetuned_v2',
-      'title': 'Fine-Tuned',
-      'label': 'Fine-Tuned SFace (128-D Domain)',
+      'title': 'Calibrated 128-D',
+      'label': 'KUCET Calibrated SFace (128-D Indian-Face Tuned)',
       'detector': 'YuNet ONNX',
-      'recognizer': 'KUCET SFace v2 Fine-Tuned',
+      'recognizer': 'KUCET SFace Calibrated (42.88 MB)',
       'dim': '128-D',
-      'desc': 'Domain fine-tuned SFace model calibrated for KUCET classroom environments.',
-      'badge': 'Fine-Tuned (128-D)',
+      'desc': 'Calibrated SFace model fine-tuned on Indian face distributions and KUCET registration portraits.',
+      'badge': 'Calibrated (128-D)',
+    },
+    {
+      'id': 'ml_kit_v1',
+      'title': 'Google ML Kit',
+      'label': 'Google ML Kit + MobileFaceNet (512-D High Accuracy)',
+      'detector': 'Google ML Kit Face Detection',
+      'recognizer': 'MobileFaceNet 512-D Embeddings',
+      'dim': '512-D',
+      'desc': 'Google ML Kit on-device face detector coupled with 512-D high-accuracy MobileFaceNet embeddings.',
+      'badge': 'ML Kit (512-D)',
     },
   ];
 
@@ -91,7 +110,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         if (mounted) {
           setState(() {
             _selectedModel = activeId;
-            _matchThreshold = activeId == 'option_1' ? 0.380 : 0.363;
+            _matchThreshold = (activeId == 'option_1' || activeId == 'ml_kit_v1') ? 0.380 : 0.363;
             _marginThreshold = activeId == 'finetuned_v2' ? 0.010 : 0.10;
           });
         }
@@ -102,17 +121,26 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
 
   Future<void> _switchModel(String modelId) async {
     if (_selectedModel == modelId && _totalEnrolledStudents > 0) return;
+    final gen = ++_analysisRequestGeneration;
     setState(() {
       _selectedModel = modelId;
-      _matchThreshold = modelId == 'option_1' ? 0.380 : 0.363;
+      _selectedFaceIndex = null;
+      for (final frame in _sweepFrames) {
+        frame.analysis = null; // Clear old detection boxes and names immediately
+        frame.isAnalyzing = true;
+        frame.error = null;
+      }
+      _matchThreshold = (modelId == 'option_1' || modelId == 'ml_kit_v1') ? 0.380 : 0.363;
       _marginThreshold = modelId == 'finetuned_v2' ? 0.010 : 0.10;
     });
     try {
       await ref.read(apiProvider).selectDemoModel(modelId);
     } catch (_) {}
+    if (!mounted || gen != _analysisRequestGeneration) return;
     await _loadEnrolledGalleryCount();
+    if (!mounted || gen != _analysisRequestGeneration) return;
     if (_sweepFrames.isNotEmpty) {
-      await _reanalyzeAllFrames();
+      await _reanalyzeAllFrames(generation: gen);
     }
   }
 
@@ -266,7 +294,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     ),
                     icon: const Icon(Icons.tune_rounded, size: 18),
                     label: const Text(
-                      'Manage & Download AI Model Packs',
+                      'Manage & Download Vision Model Packs',
                       style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                     ),
                     onPressed: () {
@@ -302,6 +330,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     try {
       final students = await ref.read(apiProvider).getDemoEnrolledStudents(
         departmentCode: _selectedDepartment,
+        academicYear: _selectedYear,
+        cohortMode: _selectedPoolMode,
         modelId: _selectedModel,
       );
       if (mounted) {
@@ -316,7 +346,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     try {
       final localStudents = await LocalDatabaseService().getLocalEnrolledStudents(
         departmentCode: _selectedDepartment,
-        academicYear: 'ALL',
+        academicYear: _selectedYear,
         modelNamespace: OnDeviceVisionService.resolveNamespace(_selectedModel),
       );
       if (mounted) {
@@ -462,7 +492,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     }
   }
 
-  Future<void> _analyzeFrame(SweepFrame frame) async {
+  Future<void> _analyzeFrame(SweepFrame frame, {int? generation}) async {
     try {
       final result = await ref.read(apiProvider).analyzeDemoImage(
         imageBytes: frame.bytes,
@@ -471,10 +501,12 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         marginThreshold: _marginThreshold,
         blurThreshold: _blurThreshold,
         departmentCode: _selectedDepartment,
+        academicYear: _selectedYear,
+        cohortMode: _selectedPoolMode,
         modelId: _selectedModel,
       );
 
-      if (mounted) {
+      if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
         setState(() {
           frame.analysis = result;
           frame.isAnalyzing = false;
@@ -493,7 +525,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           departmentCode: _selectedDepartment,
         );
 
-        if (mounted) {
+        if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
           setState(() {
             frame.analysis = localResult;
             frame.isAnalyzing = false;
@@ -501,7 +533,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           });
         }
       } catch (localError) {
-        if (mounted) {
+        if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
           setState(() {
             frame.error = localError.toString().replaceFirst("Exception: ", "");
             frame.isAnalyzing = false;
@@ -511,15 +543,16 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     }
   }
 
-  Future<void> _reanalyzeAllFrames() async {
+  Future<void> _reanalyzeAllFrames({int? generation}) async {
     for (final frame in _sweepFrames) {
+      if (generation != null && generation != _analysisRequestGeneration) return;
       if (mounted) {
         setState(() {
           frame.isAnalyzing = true;
           frame.error = null;
         });
       }
-      await _analyzeFrame(frame);
+      await _analyzeFrame(frame, generation: generation);
     }
   }
 
@@ -569,9 +602,16 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     }
   }
 
-  Widget _buildBase64Thumbnail(String? dataUri, {double size = 52, double radius = 8}) {
+  Widget _buildBase64Thumbnail(
+    String? dataUri, {
+    double size = 52,
+    double radius = 8,
+    VoidCallback? onTap,
+    String? tooltip,
+  }) {
+    Widget content;
     if (dataUri == null || dataUri.isEmpty) {
-      return Container(
+      content = Container(
         width: size,
         height: size,
         decoration: BoxDecoration(
@@ -580,36 +620,281 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         ),
         child: Icon(Icons.person, size: size * 0.5, color: Colors.grey.shade400),
       );
-    }
-    try {
-      final base64Str = dataUri.contains(',') ? dataUri.split(',').last : dataUri;
-      final bytes = base64Decode(base64Str.trim());
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(radius),
-        child: Image.memory(
-          bytes,
-          width: size,
-          height: size,
-          fit: BoxFit.cover,
-          errorBuilder: (_, __, ___) => Container(
+    } else {
+      try {
+        final base64Str = dataUri.contains(',') ? dataUri.split(',').last : dataUri;
+        final bytes = base64Decode(base64Str.trim());
+        content = ClipRRect(
+          borderRadius: BorderRadius.circular(radius),
+          child: Image.memory(
+            bytes,
             width: size,
             height: size,
-            color: Colors.grey.shade200,
-            child: Icon(Icons.broken_image, size: size * 0.4, color: Colors.grey),
+            fit: BoxFit.cover,
+            alignment: Alignment.topCenter,
+            errorBuilder: (_, __, ___) => Container(
+              width: size,
+              height: size,
+              color: Colors.grey.shade200,
+              child: Icon(Icons.broken_image, size: size * 0.4, color: Colors.grey),
+            ),
           ),
-        ),
-      );
-    } catch (_) {
-      return Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          color: Colors.grey.shade200,
-          borderRadius: BorderRadius.circular(radius),
-        ),
-        child: Icon(Icons.person, size: size * 0.5, color: Colors.grey.shade400),
+        );
+      } catch (_) {
+        content = Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            color: Colors.grey.shade200,
+            borderRadius: BorderRadius.circular(radius),
+          ),
+          child: Icon(Icons.person, size: size * 0.5, color: Colors.grey.shade400),
+        );
+      }
+    }
+
+    if (onTap != null) {
+      return InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(radius),
+        child: tooltip != null ? Tooltip(message: tooltip, child: content) : content,
       );
     }
+    return content;
+  }
+
+  void _showPhotoComparisonDialog({
+    required String title,
+    required String rollNumber,
+    required String? faceCropBase64,
+    required String? referencePhotoBase64,
+    required double? similarityScore,
+    required double? effectiveThreshold,
+    required double? margin,
+    required bool isPresent,
+  }) {
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        return Dialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          backgroundColor: Colors.white,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(6),
+                      decoration: BoxDecoration(
+                        color: (isPresent ? const Color(0xFF10B981) : Colors.amber.shade700).withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Icon(
+                        isPresent ? Icons.verified_user_outlined : Icons.person_search_outlined,
+                        color: isPresent ? const Color(0xFF059669) : Colors.amber.shade800,
+                        size: 20,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: Color(0xFF0F172A)),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          Text(
+                            rollNumber,
+                            style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: isPresent ? const Color(0xFFECFDF5) : Colors.red.shade50,
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: isPresent ? const Color(0xFF10B981) : Colors.red.shade300,
+                          width: 1,
+                        ),
+                      ),
+                      child: Text(
+                        isPresent ? 'PRESENT' : 'ABSENT',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          color: isPresent ? const Color(0xFF065F46) : Colors.red.shade700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                const Divider(height: 1),
+                const SizedBox(height: 16),
+
+                // Side by Side High-Res Comparison Box
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    // Classroom Observation Crop
+                    Column(
+                      children: [
+                        Container(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: Colors.blueGrey.shade200, width: 1.5),
+                            boxShadow: [
+                              BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 6, offset: const Offset(0, 2)),
+                            ],
+                          ),
+                          child: _buildBase64Thumbnail(faceCropBase64, size: 96, radius: 11),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          'Classroom Crop',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF334155)),
+                        ),
+                        const Text(
+                          '(Live Frame)',
+                          style: TextStyle(fontSize: 9.5, color: Color(0xFF94A3B8)),
+                        ),
+                      ],
+                    ),
+
+                    // Directional Biometric Match Arrow & Metric
+                    Column(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: const BoxDecoration(
+                            color: Color(0xFFF1F5F9),
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(
+                            Icons.compare_arrows_rounded,
+                            size: 26,
+                            color: isPresent ? const Color(0xFF10B981) : Colors.grey.shade600,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        if (similarityScore != null) ...[
+                          Text(
+                            'Sim: ${similarityScore.toStringAsFixed(3)}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                              color: isPresent ? const Color(0xFF065F46) : Colors.black87,
+                            ),
+                          ),
+                          Text(
+                            'Req: ${(effectiveThreshold ?? _matchThreshold).toStringAsFixed(3)}',
+                            style: const TextStyle(fontSize: 9, color: Color(0xFF64748B)),
+                          ),
+                        ],
+                      ],
+                    ),
+
+                    // Database Registered Reference Portrait
+                    Column(
+                      children: [
+                        Container(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: const Color(0xFF10B981), width: 1.5),
+                            boxShadow: [
+                              BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 6, offset: const Offset(0, 2)),
+                            ],
+                          ),
+                          child: _buildBase64Thumbnail(referencePhotoBase64, size: 96, radius: 11),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          'DB Reference',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF334155)),
+                        ),
+                        const Text(
+                          '(Enrolled)',
+                          style: TextStyle(fontSize: 9.5, color: Color(0xFF94A3B8)),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+
+                const SizedBox(height: 16),
+                // Biometric Evidence Details Card
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFF8FAFC),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: const Color(0xFFE2E8F0)),
+                  ),
+                  child: Column(
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Model Architecture:', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                          Text(_currentModelOption['title'] ?? _selectedModel, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          const Text('Cosine Similarity:', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                          Text(
+                            similarityScore != null ? similarityScore.toStringAsFixed(4) : 'Unobserved / N/A',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.bold,
+                              color: isPresent ? const Color(0xFF059669) : const Color(0xFF64748B),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (margin != null) ...[
+                        const SizedBox(height: 4),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Margin to Second Match:', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                            Text(margin.toStringAsFixed(4), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF0F172A))),
+                          ],
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 16),
+
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.primaryNavy,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+                    padding: const EdgeInsets.symmetric(vertical: 10),
+                  ),
+                  child: const Text('Close Inspection', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   void _showSettingsModal() {
@@ -684,6 +969,74 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                               if (selected) {
                                 setModalState(() => _selectedDepartment = dept);
                                 setState(() => _selectedDepartment = dept);
+                                _loadEnrolledGalleryCount();
+                              }
+                            },
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  const Text('Academic Year Scope:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: _yearOptions.map((yr) {
+                        final isSelected = _selectedYear == yr;
+                        final label = yr == 'ALL' ? 'All Years (I-IV)' : 'Year $yr';
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                            label: Text(label),
+                            selected: isSelected,
+                            selectedColor: AppTheme.primaryNavy.withValues(alpha: 0.15),
+                            labelStyle: TextStyle(
+                              fontSize: 11,
+                              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                              color: isSelected ? AppTheme.primaryNavy : Colors.black87,
+                            ),
+                            onSelected: (selected) {
+                              if (selected) {
+                                setModalState(() => _selectedYear = yr);
+                                setState(() => _selectedYear = yr);
+                                _loadEnrolledGalleryCount();
+                              }
+                            },
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  const Text('Candidate Pool Mode:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: _poolModeOptions.map((mode) {
+                        final isSelected = _selectedPoolMode == mode;
+                        final label = mode == 'ALL'
+                            ? 'Open Pool (Universal)'
+                            : mode == 'STANDARD'
+                                ? 'Single Cohort'
+                                : 'Mixed / Joint Elective';
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                            label: Text(label),
+                            selected: isSelected,
+                            selectedColor: AppTheme.primaryNavy.withValues(alpha: 0.15),
+                            labelStyle: TextStyle(
+                              fontSize: 11,
+                              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                              color: isSelected ? AppTheme.primaryNavy : Colors.black87,
+                            ),
+                            onSelected: (selected) {
+                              if (selected) {
+                                setModalState(() => _selectedPoolMode = mode);
+                                setState(() => _selectedPoolMode = mode);
                                 _loadEnrolledGalleryCount();
                               }
                             },
@@ -883,7 +1236,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
 
         // Photo Canvas with Uncluttered Bounding Boxes
         Expanded(
-          flex: 5,
+          flex: _isRosterExpanded ? 1 : 4,
           child: Container(
             color: Colors.black,
             child: Stack(
@@ -1077,23 +1430,40 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         // Metrics Summary Bar (Single Frame or Multi-Frame Consolidated)
         _buildMetricsSummaryBar(),
 
-        // Reconciled Breakdown Tabs
+        // Reconciled Breakdown Tabs with Roster Fullscreen Toggle
         Container(
           color: Colors.white,
-          child: TabBar(
-            controller: _tabController,
-            labelColor: AppTheme.primaryNavy,
-            unselectedLabelColor: Colors.grey,
-            indicatorColor: AppTheme.primaryNavy,
-            tabs: [
-              Tab(text: 'Granted (${_consolidatedGranted.length})'),
-              Tab(text: 'Absent (${_consolidatedAbsent.length})'),
-              Tab(text: 'Strangers (${_activeFrameUnidentified.length})'),
+          child: Row(
+            children: [
+              Expanded(
+                child: TabBar(
+                  controller: _tabController,
+                  labelColor: AppTheme.primaryNavy,
+                  unselectedLabelColor: Colors.grey,
+                  indicatorColor: AppTheme.primaryNavy,
+                  tabs: [
+                    Tab(text: 'Granted (${_consolidatedGranted.length})'),
+                    Tab(text: 'Absent (${_consolidatedAbsent.length})'),
+                    Tab(text: 'Strangers (${_activeFrameUnidentified.length})'),
+                  ],
+                ),
+              ),
+              IconButton(
+                icon: Icon(_isRosterExpanded ? Icons.fullscreen_exit : Icons.fullscreen, size: 22),
+                tooltip: _isRosterExpanded ? 'Collapse Roster' : 'Expand Roster (View 8-10 Students)',
+                color: AppTheme.primaryNavy,
+                onPressed: () {
+                  setState(() {
+                    _isRosterExpanded = !_isRosterExpanded;
+                  });
+                },
+              ),
+              const SizedBox(width: 4),
             ],
           ),
         ),
         Expanded(
-          flex: 4,
+          flex: _isRosterExpanded ? 8 : 5,
           child: TabBarView(
             controller: _tabController,
             children: [
@@ -1290,7 +1660,21 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
             Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                _buildBase64Thumbnail(face.faceCropBase64, size: 44),
+                _buildBase64Thumbnail(
+                  face.faceCropBase64,
+                  size: 44,
+                  onTap: () => _showPhotoComparisonDialog(
+                    title: isMatched ? (face.fullName ?? 'Face #${face.faceIndex}') : 'Face #${face.faceIndex}',
+                    rollNumber: face.rollNumber ?? '',
+                    faceCropBase64: face.faceCropBase64,
+                    referencePhotoBase64: face.referencePhotoBase64,
+                    similarityScore: face.similarityScore,
+                    effectiveThreshold: face.effectiveThreshold ?? _matchThreshold,
+                    margin: face.margin,
+                    isPresent: isMatched,
+                  ),
+                  tooltip: 'Tap to inspect face crop',
+                ),
                 const SizedBox(height: 2),
                 const Text('Face Crop', style: TextStyle(fontSize: 8, color: Colors.grey)),
               ],
@@ -1302,7 +1686,21 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
               Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  _buildBase64Thumbnail(face.referencePhotoBase64, size: 44),
+                  _buildBase64Thumbnail(
+                    face.referencePhotoBase64,
+                    size: 44,
+                    onTap: () => _showPhotoComparisonDialog(
+                      title: face.fullName ?? 'Student Portrait',
+                      rollNumber: face.rollNumber ?? '',
+                      faceCropBase64: face.faceCropBase64,
+                      referencePhotoBase64: face.referencePhotoBase64,
+                      similarityScore: face.similarityScore,
+                      effectiveThreshold: face.effectiveThreshold ?? _matchThreshold,
+                      margin: face.margin,
+                      isPresent: true,
+                    ),
+                    tooltip: 'Tap to inspect reference portrait',
+                  ),
                   const SizedBox(height: 2),
                   const Text('DB Portrait', style: TextStyle(fontSize: 8, color: Colors.grey)),
                 ],
@@ -1577,9 +1975,9 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     }
 
     return ListView.separated(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       itemCount: granted.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      separatorBuilder: (_, __) => const SizedBox(height: 6),
       itemBuilder: (context, index) {
         final item = granted[index];
         return Card(
@@ -1587,61 +1985,106 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           color: Colors.white,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(10),
-            side: BorderSide(color: const Color(0xFF10B981).withValues(alpha: 0.3)),
+            side: BorderSide(color: const Color(0xFF10B981).withValues(alpha: 0.35)),
           ),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              children: [
-                Column(
-                  children: [
-                    _buildBase64Thumbnail(item.faceCropBase64, size: 48),
-                    const SizedBox(height: 2),
-                    const Text('Classroom Crop', style: TextStyle(fontSize: 8, color: Colors.grey)),
-                  ],
-                ),
-                const SizedBox(width: 8),
-                const Icon(Icons.compare_arrows, size: 16, color: Color(0xFF10B981)),
-                const SizedBox(width: 8),
-                Column(
-                  children: [
-                    _buildBase64Thumbnail(item.referencePhotoBase64, size: 48),
-                    const SizedBox(height: 2),
-                    const Text('DB Portrait', style: TextStyle(fontSize: 8, color: Colors.grey)),
-                  ],
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+          child: InkWell(
+            onTap: () => _showPhotoComparisonDialog(
+              title: item.fullName,
+              rollNumber: item.rollNumber,
+              faceCropBase64: item.faceCropBase64,
+              referencePhotoBase64: item.referencePhotoBase64,
+              similarityScore: item.similarityScore,
+              effectiveThreshold: _matchThreshold,
+              margin: null,
+              isPresent: true,
+            ),
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                children: [
+                  Column(
                     children: [
-                      Text(item.fullName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                      Text(item.rollNumber, style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFECFDF5),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              'Sim: ${item.similarityScore?.toStringAsFixed(3) ?? "N/A"}',
-                              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          const Text(
-                            'PRESENT',
-                            style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF10B981)),
-                          ),
-                        ],
+                      _buildBase64Thumbnail(
+                        item.faceCropBase64,
+                        size: 42,
+                        onTap: () => _showPhotoComparisonDialog(
+                          title: item.fullName,
+                          rollNumber: item.rollNumber,
+                          faceCropBase64: item.faceCropBase64,
+                          referencePhotoBase64: item.referencePhotoBase64,
+                          similarityScore: item.similarityScore,
+                          effectiveThreshold: _matchThreshold,
+                          margin: null,
+                          isPresent: true,
+                        ),
+                        tooltip: 'Tap to inspect classroom observation face crop',
                       ),
+                      const SizedBox(height: 2),
+                      const Text('Classroom Crop', style: TextStyle(fontSize: 8, color: Colors.grey)),
                     ],
                   ),
-                ),
-              ],
+                  const SizedBox(width: 8),
+                  const Icon(Icons.compare_arrows, size: 16, color: Color(0xFF10B981)),
+                  const SizedBox(width: 8),
+                  Column(
+                    children: [
+                      _buildBase64Thumbnail(
+                        item.referencePhotoBase64,
+                        size: 42,
+                        onTap: () => _showPhotoComparisonDialog(
+                          title: item.fullName,
+                          rollNumber: item.rollNumber,
+                          faceCropBase64: item.faceCropBase64,
+                          referencePhotoBase64: item.referencePhotoBase64,
+                          similarityScore: item.similarityScore,
+                          effectiveThreshold: _matchThreshold,
+                          margin: null,
+                          isPresent: true,
+                        ),
+                        tooltip: 'Tap to inspect enrolled reference portrait',
+                      ),
+                      const SizedBox(height: 2),
+                      const Text('DB Portrait', style: TextStyle(fontSize: 8, color: Colors.grey)),
+                    ],
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(item.fullName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        Text(item.rollNumber, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                        const SizedBox(height: 3),
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFECFDF5),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                'Sim: ${item.similarityScore?.toStringAsFixed(3) ?? "N/A"}',
+                                style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            const Text(
+                              'PRESENT',
+                              style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF10B981)),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  Tooltip(
+                    message: 'Click to view photo comparison',
+                    child: Icon(Icons.zoom_in, size: 20, color: Colors.blueGrey.shade300),
+                  ),
+                ],
+              ),
             ),
           ),
         );
@@ -1661,9 +2104,9 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     }
 
     return ListView.separated(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       itemCount: absent.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      separatorBuilder: (_, __) => const SizedBox(height: 6),
       itemBuilder: (context, index) {
         final item = absent[index];
         return Card(
@@ -1673,35 +2116,62 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
             borderRadius: BorderRadius.circular(10),
             side: BorderSide(color: Colors.grey.shade300),
           ),
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Row(
-              children: [
-                _buildBase64Thumbnail(item.referencePhotoBase64, size: 48),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(item.fullName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                      Text(item.rollNumber, style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                      if (item.departmentCode != null)
-                        Text(item.departmentCode!, style: const TextStyle(fontSize: 10, color: Colors.blueGrey)),
-                    ],
+          child: InkWell(
+            onTap: () => _showPhotoComparisonDialog(
+              title: item.fullName,
+              rollNumber: item.rollNumber,
+              faceCropBase64: null,
+              referencePhotoBase64: item.referencePhotoBase64,
+              similarityScore: null,
+              effectiveThreshold: _matchThreshold,
+              margin: null,
+              isPresent: false,
+            ),
+            borderRadius: BorderRadius.circular(10),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                children: [
+                  _buildBase64Thumbnail(
+                    item.referencePhotoBase64,
+                    size: 42,
+                    onTap: () => _showPhotoComparisonDialog(
+                      title: item.fullName,
+                      rollNumber: item.rollNumber,
+                      faceCropBase64: null,
+                      referencePhotoBase64: item.referencePhotoBase64,
+                      similarityScore: null,
+                      effectiveThreshold: _matchThreshold,
+                      margin: null,
+                      isPresent: false,
+                    ),
+                    tooltip: 'Tap to inspect reference portrait',
                   ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: Colors.red.shade50,
-                    borderRadius: BorderRadius.circular(6),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(item.fullName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        Text(item.rollNumber, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                        if (item.departmentCode != null)
+                          Text(item.departmentCode!, style: const TextStyle(fontSize: 10, color: Colors.blueGrey)),
+                      ],
+                    ),
                   ),
-                  child: Text(
-                    'ABSENT',
-                    style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.red.shade700),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: Colors.red.shade50,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      'ABSENT',
+                      style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.red.shade700),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         );

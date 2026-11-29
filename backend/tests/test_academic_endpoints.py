@@ -88,9 +88,8 @@ def test_academic_groups_endpoint(auth_client):
     assert isinstance(data["data"], list)
 
 
-def test_academic_offering_class_pack_endpoint(auth_client):
-    """Verifies MOB-05: Authenticated faculty/admin can fetch class pack for an offering."""
-    # First get an offering
+def test_academic_offering_class_pack_endpoint(auth_client, db_session, seed_data):
+    """Verifies MOB-05 & Section 4.4: Authenticated faculty/admin can fetch class pack with security controls."""
     offerings_res = auth_client.get("/api/v1/academic/offerings")
     assert offerings_res.status_code == 200
     offerings = offerings_res.json()["data"]
@@ -99,12 +98,60 @@ def test_academic_offering_class_pack_endpoint(auth_client):
 
     res = auth_client.get(f"/api/v1/academic/offerings/{offering_id}/class-pack")
     assert res.status_code == 200
+    assert "no-store" in res.headers.get("cache-control", "").lower()
     pack = res.json()["data"]
     assert pack["pack_id"] == offering_id
     assert "students" in pack
     assert "subject_code" in pack
     assert "department" in pack
     assert "enrolled_student_count" in pack
+    assert pack["schema_version"] == "1.0.0"
+    assert pack["consent_version"] == "DPDP_ACT_2023_V1"
+    assert "expires_at" in pack
+    assert len(pack["integrity_hmac_sha256"]) == 64
+
+    # Negative test 1: Student role strictly denied (Section 4.4)
+    from app.domain.models.academic import User
+    from app.domain.enums import UserRole
+    from app.core.security import hash_password
+    student_user = User(
+        email="student@kucet.ac.in",
+        hashed_password=hash_password("student_pass_123"),
+        role=UserRole.STUDENT,
+        department_id=seed_data["department"].id,
+    )
+    db_session.add(student_user)
+    db_session.commit()
+
+    student_token = create_access_token(subject=str(student_user.id), role="STUDENT")
+    student_client = TestClient(auth_client.app)
+    student_client.headers.update({"Authorization": f"Bearer {student_token}"})
+    res_student = student_client.get(f"/api/v1/academic/offerings/{offering_id}/class-pack")
+    assert res_student.status_code == 403
+    assert res_student.json()["error"]["reason_code"] == "ROLE_NOT_AUTHORIZED_FOR_BIOMETRIC_DISTRIBUTION"
+
+    # Negative test 2: Unauthenticated request strictly rejected (401)
+    unauth_client = TestClient(auth_client.app)
+    res_unauth = unauth_client.get(f"/api/v1/academic/offerings/{offering_id}/class-pack")
+    assert res_unauth.status_code == 401
+
+    # Negative test 3: Faculty with expired assignment date range strictly rejected (403)
+    from datetime import date, timedelta
+    from app.domain.models.academic import FacultyAssignment
+    assignment = db_session.query(FacultyAssignment).filter_by(offering_id=offering_id).first()
+    assert assignment is not None
+    # Expire the assignment in the past
+    assignment.start_date = date.today() - timedelta(days=60)
+    assignment.end_date = date.today() - timedelta(days=1)
+    db_session.commit()
+
+    faculty_user = seed_data["faculty_user"]
+    faculty_token = create_access_token(subject=str(faculty_user.id), role="FACULTY")
+    fac_client = TestClient(auth_client.app)
+    fac_client.headers.update({"Authorization": f"Bearer {faculty_token}"})
+    res_expired = fac_client.get(f"/api/v1/academic/offerings/{offering_id}/class-pack")
+    assert res_expired.status_code == 403
+    assert res_expired.json()["error"]["reason_code"] == "ASSIGNMENT_DATE_OUT_OF_RANGE"
 
 
 def test_academic_students_endpoint(auth_client):

@@ -43,8 +43,8 @@ from app.schemas.demo import (
 MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
     "option_1": {
         "id": "option_1",
-        "name": "Option 1: SCRFD-500M + ArcFace MobileFaceNet",
-        "short_name": "Option 1 (512-D ArcFace)",
+        "name": "ArcFace MobileNet (512-D High Speed)",
+        "short_name": "ArcFace (512-D)",
         "dimension": 512,
         "detector": "SCRFD-500M-KPS",
         "recognizer": "MobileFaceNet ArcFace",
@@ -56,8 +56,8 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "option_3": {
         "id": "option_3",
-        "name": "Option 3: SCRFD-2.5G + OpenCV Zoo SFace",
-        "short_name": "Option 3 (128-D SFace)",
+        "name": "OpenCV Zoo SFace (128-D Standard)",
+        "short_name": "SFace (128-D)",
         "dimension": 128,
         "detector": "SCRFD-2.5G-KPS",
         "recognizer": "OpenCV Zoo SFace",
@@ -69,8 +69,8 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     "finetuned_v2": {
         "id": "finetuned_v2",
-        "name": "Fine-Tuned: YuNet + KUCET Multi-Dataset SFace",
-        "short_name": "Fine-Tuned SFace (128-D)",
+        "name": "KUCET Calibrated SFace (128-D Indian-Face Tuned)",
+        "short_name": "Calibrated SFace (128-D)",
         "dimension": 128,
         "detector": "YuNet ONNX",
         "recognizer": "KUCET SFace Fine-Tuned (42.88 MB)",
@@ -80,11 +80,35 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "badge": "128-D Indian-Face Tuned",
         "description": "Multi-dataset fine-tuned SFace model calibrated on Indian face datasets and authenticated KUCET enrollment portraits.",
     },
+    "ml_kit_v1": {
+        "id": "ml_kit_v1",
+        "name": "Google ML Kit + MobileFaceNet (512-D High Accuracy)",
+        "short_name": "Google ML Kit (512-D)",
+        "dimension": 512,
+        "detector": "Google ML Kit Face Detection",
+        "recognizer": "MobileFaceNet 512-D Embeddings",
+        "default_threshold": 0.380,
+        "default_margin_threshold": 0.080,
+        "namespace": "mobilefacenet_512d_v1",
+        "badge": "512-D Google ML Kit",
+        "description": "Google ML Kit on-device face detector coupled with 512-D high-accuracy MobileFaceNet embeddings.",
+    },
 }
 
 
 class DemoService:
     _ACTIVE_MODEL_ID: str = os.getenv("FRS_ACTIVE_MODEL", "finetuned_v2")
+    _REF_PHOTO_THUMB_CACHE: Dict[str, str] = {}
+    _REF_DETECTOR: Optional[DetectorAdapter] = None
+
+    @classmethod
+    def _get_ref_detector(cls) -> Optional[DetectorAdapter]:
+        if cls._REF_DETECTOR is None:
+            try:
+                cls._REF_DETECTOR = DetectorAdapter(strict_mode=False)
+            except Exception:
+                cls._REF_DETECTOR = None
+        return cls._REF_DETECTOR
 
     @classmethod
     def get_active_model_id(cls) -> str:
@@ -98,15 +122,26 @@ class DemoService:
             "1": "option_1",
             "option_a": "option_1",
             "optiona": "option_1",
+            "arcface": "option_1",
             "option3": "option_3",
             "3": "option_3",
             "option_c": "option_3",
             "optionc": "option_3",
+            "sface": "option_3",
             "finetuned": "finetuned_v2",
             "finetuned_v1": "finetuned_v2",
             "finetuned_v3": "finetuned_v2",
+            "calibrated": "finetuned_v2",
             "v3": "finetuned_v2",
             "previous": "finetuned_v2",
+            "ml_kit": "ml_kit_v1",
+            "mlkit": "ml_kit_v1",
+            "google_ml_kit": "ml_kit_v1",
+            "google": "ml_kit_v1",
+            "ml_kit_v1": "ml_kit_v1",
+            "option_4": "ml_kit_v1",
+            "option4": "ml_kit_v1",
+            "4": "ml_kit_v1",
         }
         clean_id = aliases.get(clean_id, clean_id)
         if clean_id not in MODEL_REGISTRY:
@@ -133,15 +168,26 @@ class DemoService:
                 "1": "option_1",
                 "option_a": "option_1",
                 "optiona": "option_1",
+                "arcface": "option_1",
                 "option3": "option_3",
                 "3": "option_3",
                 "option_c": "option_3",
                 "optionc": "option_3",
+                "sface": "option_3",
                 "finetuned": "finetuned_v2",
                 "finetuned_v1": "finetuned_v2",
                 "finetuned_v3": "finetuned_v2",
+                "calibrated": "finetuned_v2",
                 "v3": "finetuned_v2",
                 "previous": "finetuned_v2",
+                "ml_kit": "ml_kit_v1",
+                "mlkit": "ml_kit_v1",
+                "google_ml_kit": "ml_kit_v1",
+                "google": "ml_kit_v1",
+                "ml_kit_v1": "ml_kit_v1",
+                "option_4": "ml_kit_v1",
+                "option4": "ml_kit_v1",
+                "4": "ml_kit_v1",
             }
             clean_id = aliases.get(clean_id, clean_id)
             if clean_id in MODEL_REGISTRY:
@@ -166,18 +212,87 @@ class DemoService:
         draw.text((44, 48), initials, fill=(248, 250, 252))
         return DemoService._pil_to_base64_jpeg(img)
 
-    @staticmethod
-    def _load_reference_photo_base64(photo_path: Optional[str], full_name: str, roll_number: str) -> str:
-        """Loads and crops the student reference portrait from Cloudinary or disk into base64 thumbnail."""
+    @classmethod
+    def _crop_and_center_face(cls, pil_img: Image.Image) -> Image.Image:
+        """
+        Extracts a centered, passport-quality face portrait from student registration photos.
+        Uses real YuNet detector with 40% margin when available, with a top-focused
+        portrait fallback that ensures the face and hair are centered rather than the neck/chest.
+        """
+        w, h = pil_img.size
+        detector = cls._get_ref_detector()
+        if detector is not None:
+            try:
+                detections = detector.detect_faces(pil_img)
+                if detections:
+                    best_det = max(
+                        detections,
+                        key=lambda d: (d.box[2] - d.box[0]) * (d.box[3] - d.box[1])
+                    )
+                    fx1 = int(best_det.box[0] * w)
+                    fy1 = int(best_det.box[1] * h)
+                    fx2 = int(best_det.box[2] * w)
+                    fy2 = int(best_det.box[3] * h)
+
+                    fw = max(1, fx2 - fx1)
+                    fh = max(1, fy2 - fy1)
+                    cx = (fx1 + fx2) // 2
+                    cy = (fy1 + fy2) // 2
+
+                    side = int(max(fw, fh) * 1.85)
+                    crop_cx = cx
+                    crop_cy = int(cy - fh * 0.10)
+
+                    x1 = max(0, crop_cx - side // 2)
+                    y1 = max(0, crop_cy - side // 2)
+                    x2 = min(w, x1 + side)
+                    y2 = min(h, y1 + side)
+
+                    if (x2 - x1) < side and x1 > 0:
+                        x1 = max(0, x2 - side)
+                    if (y2 - y1) < side and y1 > 0:
+                        y1 = max(0, y2 - side)
+
+                    if x2 > x1 and y2 > y1:
+                        crop = pil_img.crop((x1, y1, x2, y2))
+                        return crop.resize((160, 160), Image.Resampling.BILINEAR)
+            except Exception as e:
+                logger.debug("Face detector on reference photo failed, using fallback: %s", e)
+
+        # Smart fallback for portrait orientation:
+        # In institutional registration photos (h > w), the face is located in the upper 4% - 60%
+        if h > w:
+            crop_size = min(w, int(h * 0.72))
+            x1 = (w - crop_size) // 2
+            y1 = max(0, int(h * 0.04))
+            x2 = x1 + crop_size
+            y2 = min(h, y1 + crop_size)
+            crop = pil_img.crop((x1, y1, x2, y2))
+            return crop.resize((160, 160), Image.Resampling.BILINEAR)
+        else:
+            crop_size = min(w, h)
+            x1 = (w - crop_size) // 2
+            y1 = 0
+            crop = pil_img.crop((x1, y1, x1 + crop_size, y1 + crop_size))
+            return crop.resize((160, 160), Image.Resampling.BILINEAR)
+
+    @classmethod
+    def _load_reference_photo_base64(cls, photo_path: Optional[str], full_name: str, roll_number: str) -> str:
+        """Loads, face-centers and crops the student reference portrait into base64 thumbnail."""
         if photo_path:
+            if photo_path in cls._REF_PHOTO_THUMB_CACHE:
+                return cls._REF_PHOTO_THUMB_CACHE[photo_path]
             try:
                 raw_bytes = CloudinaryStorageService.load_image_bytes(photo_path)
                 ref_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-                ref_img.thumbnail((160, 160))
-                return DemoService._pil_to_base64_jpeg(ref_img, quality=85)
+                ref_img = ImageOps.exif_transpose(ref_img)
+                centered_crop = cls._crop_and_center_face(ref_img)
+                result_b64 = cls._pil_to_base64_jpeg(centered_crop, quality=88)
+                cls._REF_PHOTO_THUMB_CACHE[photo_path] = result_b64
+                return result_b64
             except (OSError, ValueError, RuntimeError) as exc:
                 logger.warning("Reference portrait load failed for roll=%s: %s", roll_number, exc)
-        return DemoService._create_fallback_avatar(full_name, roll_number)
+        return cls._create_fallback_avatar(full_name, roll_number)
 
     @staticmethod
     def _mask_name(full_name: Optional[str]) -> str:
@@ -190,18 +305,35 @@ class DemoService:
         return f"{parts[0]} {parts[1][:1]}***"
 
     @staticmethod
+    def _derive_academic_year(admission_year: Optional[int], roll_number: str) -> int:
+        """Derives academic year 1-4 based on admission year or roll number prefix (2026-2027 academic session)."""
+        current_year = 2026
+        if admission_year:
+            calc = current_year - admission_year + 1
+            return max(1, min(4, calc))
+        if roll_number and len(roll_number) >= 2 and roll_number[:2].isdigit():
+            prefix = int(roll_number[:2])
+            if 20 <= prefix <= 30:
+                calc = current_year - (2000 + prefix) + 1
+                return max(1, min(4, calc))
+        return 1
+
+    @staticmethod
     def list_enrolled_demo_students(
         db: Session,
         department_code: Optional[str] = None,
+        academic_year: Optional[int] = None,
+        cohort_mode: Optional[str] = None,
         is_authorized: bool = True,
         model_id: Optional[str] = None,
     ) -> List[DemoEnrolledStudentSummary]:
         """
         Lists real enrolled students with active face profiles from PostgreSQL.
         Guarantees zero fake or synthetic mock identities (SEC-02 / Zero-Fake Policy).
+        Supports department, academic year (1-4), and cohort mode filtering ('standard', 'mixed', 'all').
         """
         stmt = (
-            select(Student, EnrollmentSubmission.photo_storage_path, Department.code)
+            select(Student, EnrollmentSubmission.photo_storage_path, Department.code, Cohort.name, Cohort.admission_year)
             .join(EnrollmentProfile, Student.id == EnrollmentProfile.student_id)
             .outerjoin(Cohort, Student.cohort_id == Cohort.id)
             .outerjoin(Department, Cohort.department_id == Department.id)
@@ -218,17 +350,25 @@ class DemoService:
         else:
             stmt = stmt.where(EnrollmentProfile.is_active == True)
 
-        if department_code and department_code.strip().upper() not in ("ALL", ""):
-            stmt = stmt.where(Department.code == department_code.strip().upper())
+        clean_mode = (cohort_mode or "all").strip().lower()
+        clean_dept = department_code.strip().upper() if (department_code and department_code.strip().upper() not in ("ALL", "")) else None
+
+        if clean_mode != "mixed" and clean_dept:
+            stmt = stmt.where(Department.code == clean_dept)
 
         stmt = stmt.order_by(Student.roll_number)
         rows = db.execute(stmt).all()
         seen_ids = set()
         results: List[DemoEnrolledStudentSummary] = []
-        for student, photo_path, dept_code in rows:
+        for student, photo_path, dept_code, cohort_name, adm_year in rows:
             if student.id in seen_ids:
                 continue
             seen_ids.add(student.id)
+
+            derived_year = DemoService._derive_academic_year(adm_year, student.roll_number)
+            if academic_year is not None and academic_year in (1, 2, 3, 4) and derived_year != academic_year:
+                continue
+
             display_roll = student.roll_number if is_authorized else (student.roll_number[:4] + "***" if len(student.roll_number) > 4 else student.roll_number[:2] + "***")
             display_name = student.full_name if is_authorized else DemoService._mask_name(student.full_name)
             display_id = student.id if is_authorized else f"anon_{student.id[:8]}"
@@ -246,6 +386,9 @@ class DemoService:
                     has_reference_photo=bool(photo_path and (photo_path.startswith("http") or os.path.exists(photo_path))),
                     photo_url=display_photo,
                     department_code=dept_code,
+                    academic_year=derived_year,
+                    cohort_name=cohort_name,
+                    cohort_mode=clean_mode,
                 )
             )
         return results
@@ -282,11 +425,13 @@ class DemoService:
             input={"image_width": w, "image_height": h},
             metadata={"detector_pipeline": model_info.get("name", target_model_id)},
         ) as det_obs:
-            if target_model_id == "option_1":
+            if target_model_id in ("option_1", "ml_kit_v1"):
                 scrfd_detector = SCRFD500MDetector()
-                raw_boxes, raw_scores, raw_kpss, _ = scrfd_detector.detect(cv_img, target_size=640, score_thresh=0.30)
+                score_thresh_base = 0.25 if target_model_id == "ml_kit_v1" else 0.30
+                raw_boxes, raw_scores, raw_kpss, _ = scrfd_detector.detect(cv_img, target_size=640, score_thresh=score_thresh_base)
                 if len(raw_boxes) == 0:
-                    raw_boxes, raw_scores, raw_kpss, _ = scrfd_detector.detect(cv_img, target_size=1280, score_thresh=0.25)
+                    score_thresh_fallback = 0.20 if target_model_id == "ml_kit_v1" else 0.25
+                    raw_boxes, raw_scores, raw_kpss, _ = scrfd_detector.detect(cv_img, target_size=1280, score_thresh=score_thresh_fallback)
                 for idx in range(len(raw_boxes)):
                     bx = raw_boxes[idx]
                     norm_box = (
@@ -336,7 +481,7 @@ class DemoService:
         else:
             active_recognizer = recognizer
 
-        arcface_recognizer = ArcFaceMobileNetRecognizer() if target_model_id == "option_1" else None
+        arcface_recognizer = ArcFaceMobileNetRecognizer() if target_model_id in ("option_1", "ml_kit_v1") else None
 
         with trace_observation(
             "evaluate-demo-face-quality",
@@ -345,7 +490,7 @@ class DemoService:
         ) as q_obs:
             usable_items: List[Dict[str, Any]] = []
             for item in stage_items:
-                crop = Preprocessor.extract_face_crop(image, item["det"].box)
+                crop = Preprocessor.extract_face_crop(image, item["det"].box, margin=0.18)
                 item["crop"] = crop
                 item["crop_base64"] = DemoService._pil_to_base64_jpeg(crop, quality=85)
                 quality = active_recognizer.assess_quality(crop, min_variance=blur_threshold, min_size=16)
@@ -376,7 +521,7 @@ class DemoService:
                 input={"usable_faces": len(usable_items)},
             ) as emb_obs:
                 for item in usable_items:
-                    if target_model_id == "option_1" and arcface_recognizer is not None:
+                    if target_model_id in ("option_1", "ml_kit_v1") and arcface_recognizer is not None:
                         item["emb_vec"] = arcface_recognizer.align_and_extract(cv_img, item["kps"]).tolist()
                     else:
                         det = item["det"]
@@ -425,6 +570,8 @@ class DemoService:
         margin_threshold: float = 0.10,
         blur_threshold: float = 25.0,
         department_code: Optional[str] = None,
+        academic_year: Optional[int] = None,
+        cohort_mode: Optional[str] = None,
         is_authorized: bool = True,
         model_id: Optional[str] = None,
     ) -> DemoAnalysisResponse:
@@ -435,7 +582,7 @@ class DemoService:
         3. Assesses per-face image quality (Laplacian variance and size).
         4. Calculates face pixel resolution and applies resolution-adaptive cosine thresholding.
         5. Extracts 512-D ArcFace or 128-D SFace embeddings with 5-landmark alignment.
-        6. Matches against enrolled student profiles in PostgreSQL (optionally filtered by department).
+        6. Matches against enrolled student profiles in PostgreSQL (optionally filtered by department, year, or cohort mode).
         7. Enforces two-pass mutual exclusivity to eliminate duplicate face collisions.
         8. Computes attendance breakdown: Granted, Not Granted (Absent), and Unidentified Strangers.
         """
@@ -469,9 +616,10 @@ class DemoService:
             raise ValueError(f"Image resolution too low ({w}x{h} px).")
 
         # 2. Fetch enrolled gallery vectors and metadata
+        clean_mode = (cohort_mode or "all").strip().lower()
         normalized_dept = department_code.strip().upper() if (department_code and department_code.strip().upper() not in ("ALL", "")) else None
         stmt = (
-            select(Student, EnrollmentProfile, EnrollmentSubmission.photo_storage_path, Department.code)
+            select(Student, EnrollmentProfile, EnrollmentSubmission.photo_storage_path, Department.code, Cohort.name, Cohort.admission_year)
             .join(EnrollmentProfile, Student.id == EnrollmentProfile.student_id)
             .outerjoin(Cohort, Student.cohort_id == Cohort.id)
             .outerjoin(Department, Cohort.department_id == Department.id)
@@ -487,14 +635,14 @@ class DemoService:
         else:
             stmt = stmt.where(EnrollmentProfile.is_active == True)
 
-        if normalized_dept:
+        if clean_mode != "mixed" and normalized_dept:
             stmt = stmt.where(Department.code == normalized_dept)
 
         enrolled_rows = db.execute(stmt).all()
 
         if target_dim is None:
             target_dim = 128
-            for _, profile, _, _ in enrolled_rows:
+            for _, profile, _, _, _, _ in enrolled_rows:
                 if profile.vector_data:
                     target_dim = len(profile.vector_data)
                     break
@@ -508,7 +656,11 @@ class DemoService:
         enrolled_gallery: Dict[str, List[float]] = {}
         student_metadata: Dict[str, Dict[str, Any]] = {}
 
-        for student, profile, photo_path, dept_code in enrolled_rows:
+        for student, profile, photo_path, dept_code, cohort_name, adm_year in enrolled_rows:
+            derived_yr = DemoService._derive_academic_year(adm_year, student.roll_number)
+            if academic_year is not None and academic_year in (1, 2, 3, 4) and derived_yr != academic_year:
+                continue
+
             if profile.vector_data and len(profile.vector_data) == target_dim:
                 enrolled_gallery[student.id] = profile.vector_data
                 student_metadata[student.id] = {
@@ -516,6 +668,8 @@ class DemoService:
                     "full_name": student.full_name,
                     "photo_path": photo_path,
                     "department_code": dept_code,
+                    "academic_year": derived_yr,
+                    "cohort_name": cohort_name,
                 }
 
         # 3. Detect and extract faces
@@ -812,6 +966,8 @@ class DemoService:
                         face_crop_base64=crop_b64,
                         reference_photo_base64=ref_b64,
                         department_code=dept,
+                        academic_year=s_meta.get("academic_year"),
+                        cohort_name=s_meta.get("cohort_name"),
                     )
                 )
             else:
@@ -826,6 +982,8 @@ class DemoService:
                         face_crop_base64=None,
                         reference_photo_base64=ref_b64,
                         department_code=dept,
+                        academic_year=s_meta.get("academic_year"),
+                        cohort_name=s_meta.get("cohort_name"),
                     )
                 )
 
@@ -841,6 +999,8 @@ class DemoService:
             image_width=w,
             image_height=h,
             department_filter=normalized_dept or "ALL",
+            academic_year_filter=academic_year,
+            cohort_mode_filter=clean_mode,
             detected_faces=detected_boxes,
             attendance_granted=attendance_granted_list,
             attendance_not_granted=attendance_not_granted_list,

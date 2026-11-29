@@ -34,7 +34,7 @@ interface NavItem {
 const allNavigationItems: NavItem[] = [
   { name: "Executive Overview", href: "/", icon: LayoutDashboard, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
   { name: "Developer Database Control", href: "/students", icon: Database, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
-  { name: "Demo Visualizer", href: "/demo", icon: Camera, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
+  { name: "Vision Inspector", href: "/demo", icon: Camera, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
   { name: "Biometric Queue", href: "/admin/enrollment", icon: ShieldAlert, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
   { name: "Attendance Appeals", href: "/admin/appeals", icon: FileText, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
   { name: "Academic Structure", href: "/academic/structure", icon: Building2, allowedRoles: ["DEVELOPER", "SUPER_ADMIN"] },

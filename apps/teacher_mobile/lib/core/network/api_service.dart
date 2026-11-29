@@ -471,7 +471,7 @@ class FrsApiService {
   }
 
   /// POST /demo/analyze
-  /// Universal demo photo analysis with visual bounding boxes, resolution-adaptive thresholding, and optional department/model scoping.
+  /// Universal demo photo analysis with visual bounding boxes, resolution-adaptive thresholding, and optional department/year/model scoping.
   Future<DemoAnalysisResponse> analyzeDemoImage({
     required List<int> imageBytes,
     required String filename,
@@ -479,6 +479,8 @@ class FrsApiService {
     double marginThreshold = 0.10,
     double blurThreshold = 50.0,
     String? departmentCode,
+    String? academicYear,
+    String? cohortMode,
     String? modelId,
   }) async {
     final uri = Uri.parse('$baseUrl/demo/analyze');
@@ -492,6 +494,12 @@ class FrsApiService {
     request.fields['blur_threshold'] = blurThreshold.toString();
     if (departmentCode != null && departmentCode.isNotEmpty && departmentCode != 'ALL') {
       request.fields['department_code'] = departmentCode;
+    }
+    if (academicYear != null && academicYear.isNotEmpty && academicYear != 'ALL') {
+      request.fields['academic_year'] = academicYear;
+    }
+    if (cohortMode != null && cohortMode.isNotEmpty && cohortMode != 'ALL') {
+      request.fields['cohort_mode'] = cohortMode.toLowerCase();
     }
     if (modelId != null && modelId.isNotEmpty) {
       request.fields['model_id'] = modelId;
@@ -516,11 +524,19 @@ class FrsApiService {
   /// GET /demo/enrolled-students
   Future<List<Map<String, dynamic>>> getDemoEnrolledStudents({
     String? departmentCode,
+    String? academicYear,
+    String? cohortMode,
     String? modelId,
   }) async {
     final params = <String>[];
     if (departmentCode != null && departmentCode.isNotEmpty && departmentCode != 'ALL') {
       params.add('department_code=$departmentCode');
+    }
+    if (academicYear != null && academicYear.isNotEmpty && academicYear != 'ALL') {
+      params.add('academic_year=$academicYear');
+    }
+    if (cohortMode != null && cohortMode.isNotEmpty && cohortMode != 'ALL') {
+      params.add('cohort_mode=${cohortMode.toLowerCase()}');
     }
     if (modelId != null && modelId.isNotEmpty) {
       params.add('model_id=$modelId');
@@ -673,7 +689,7 @@ class FrsApiService {
   }
 
   /// POST /academic/students/{studentId}/photo
-  /// Developer replaces/changes student photo. Saves to Cloudinary & recalculates AI embeddings.
+  /// Developer replaces/changes student photo. Saves portrait & recalculates biometric feature embeddings.
   Future<Map<String, dynamic>> updateStudentPhoto({
     required String studentId,
     required List<int> photoBytes,

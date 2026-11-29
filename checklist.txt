@@ -1,0 +1,282 @@
+- [ ] Reproducible deployment configurations.
+- [ ] Complete CI quality gates.
+- [ ] Environment and secrets management.
+- [ ] Health, readiness and startup checks.
+- [ ] Automated database backup and tested restoration.
+- [ ] Centralized structured logging.
+- [ ] Metrics and distributed tracing.
+- [ ] Security and dependency scanning.
+- [ ] Load and integration tests.
+
+
+
+- [ ] Timeouts on external calls.
+- [ ] Consistent retries and exponential backoff.
+- [ ] Circuit breakers for failure-prone dependencies.
+- [ ] Idempotency for important writes.
+- [ ] Durable job processing.
+- [ ] Dead-letter queues where asynchronous processing requires them.
+- [ ] Graceful shutdown and recovery.
+- [ ] Failure-injection tests.
+
+
+
+- [ ] Define SLIs and SLOs.
+- [ ] Create P95/P99 latency dashboards.
+- [ ] Establish actionable alerts.
+- [ ] Define error budgets.
+- [ ] Create deployment and incident runbooks.
+- [ ] Record production incidents and postmortems.
+- [ ] Test disaster recovery.
+
+
+- [ ] Horizontal scaling.
+- [ ] Load balancing.
+- [ ] Shared caching.
+- [ ] Service discovery.
+- [ ] Database replication.
+- [ ] Read replicas.
+- [ ] Kubernetes and Helm where appropriate.
+- [ ] Infrastructure as code.
+- [ ] Multi-region recovery if availability requirements justify it.
+
+
+What you should establish:
+
+Unit test coverage with meaningful coverage thresholds.
+Integration testing against real database instances.
+API contract testing.
+End-to-end workflow testing.
+Negative authorization testing.
+Concurrent request and race-condition testing.
+Database migration upgrade and downgrade testing.
+Load and stress testing.
+Spike testing.
+Soak testing.
+Fault-injection testing.
+Property-based testing where appropriate.
+Mutation testing for critical business logic.
+Automated regression tests for production bugs.
+Test reports retained as CI artifacts.
+
+
+
+B. Release engineering
+
+What is needed for mature deployment:
+
+Separate development, staging and production environments.
+Reproducible deployments.
+Automated integration and regression checks before release.
+Deployment approval for sensitive applications.
+Artifact versioning.
+Container image tagging and provenance.
+Database migration validation before deployment.
+Automated rollback or documented recovery.
+Deployment smoke tests.
+Release changelogs.
+Version compatibility policies.
+Deployment audit history.
+Secrets injected through deployment infrastructure rather than source code.
+
+
+
+C. Security engineering
+
+
+Threat modelling for each application.
+Explicit trust boundaries.
+Least-privilege IAM.
+Secrets rotation.
+Key rotation and revocation.
+Encryption configuration verification.
+Dependency vulnerability scanning.
+Software Bill of Materials (SBOM) generation where appropriate.
+Secure dependency update automation.
+Audit logs for sensitive administrative actions.
+Session revocation.
+Rate-limit abuse testing.
+Security incident response.
+Data retention and deletion enforcement.
+Backup encryption.
+Recovery testing.
+Security regression testing.
+For projects handling face images, personal safety information, location data, healthcare-related information or academic documents, privacy and access-control requirements should be documented particularly carefully.
+
+D. Database engineering
+
+Backup restoration drills.
+Point-in-time recovery testing.
+Database capacity planning.
+Connection exhaustion testing.
+Query-plan regression testing.
+Lock contention analysis.
+Long-running transaction detection.
+Migration compatibility with old application versions.
+Recovery after partially completed workflows.
+Data reconciliation.
+Database availability monitoring.
+Replication lag monitoring where replicas exist.
+
+E. Observability and production operations
+
+
+Is the application healthy?
+Which dependency is failing?
+How many users are affected?
+Which endpoint is slow?
+What percentage of requests are failing?
+Has the system breached its latency target?
+Can the issue be traced across services?
+Can the previous deployment be restored safely?
+Add:
+
+Structured JSON logging with correlation IDs.
+Request and job tracing.
+Service and business metrics.
+Error-rate dashboards.
+P50/P95/P99 latency dashboards.
+Queue depth and processing-time metrics.
+Database pool and connection metrics.
+External dependency availability metrics.
+Actionable alert rules.
+SLO dashboards.
+Error-budget tracking.
+Operational runbooks.
+Incident severity definitions.
+On-call escalation.
+Postmortems.
+
+
+F. Product maturity and real-world validation
+Actual users or clearly defined pilot users.
+User feedback.
+Measured task success rates.
+Known limitations.
+Documented product requirements.
+Acceptance criteria.
+Operational usage metrics.
+Support and bug-reporting workflows.
+Accessibility evaluation with actual users where relevant.
+Data-quality validation.
+Versioned product releases.
+A roadmap based on observed problems.
+
+Who's gonna tell vibe coders about...
+
+Rate Limiting
+Caching
+Load Balancing
+Reverse Proxies
+API Gateways
+CI/CD
+Docker
+Kubernetes
+Service Discovery
+Circuit Breakers
+Timeouts
+Retries
+Exponential Backoff
+Idempotency
+Message Queues
+Pub/Sub
+Event-Driven Architecture
+Distributed Transactions
+Saga Pattern
+Dead Letter Queues
+Cron Jobs
+WebSockets
+Long Polling
+Server-Sent Events
+Database Indexing
+Query Optimization
+N+1 Queries
+Connection Pooling
+Read Replicas
+Sharding
+Partitioning
+Replication
+Leader Election
+CAP Theorem
+Eventual Consistency
+Optimistic Locking
+Pessimistic Locking
+Distributed Locks
+Race Conditions
+Deadlocks
+Memory Leaks
+Garbage Collection
+Thread Safety
+Backpressure
+Autoscaling
+Horizontal Scaling
+Vertical Scaling
+CDN
+Edge Caching
+Cache Invalidation
+Feature Flags
+Blue-Green Deployment
+Canary Releases
+Rolling Deployments
+Rollbacks
+Health Checks
+Liveness & Readiness Probes
+Monitoring
+Logging
+Distributed Tracing
+Metrics
+Alerts
+SLOs
+SLIs
+Error Budgets
+Observability
+Secrets Management
+IAM
+OAuth
+JWT Rotation
+TLS
+Encryption at Rest
+Encryption in Transit
+WAF
+DDoS Protection
+CORS
+CSRF
+SQL Injection
+XSS
+SSRF
+Database Migrations
+Schema Versioning
+Disaster Recovery
+Backups
+Failover
+Multi-Region Deployment
+Chaos Engineering
+Cost Optimization
+Cold Starts
+Serverless Limits
+Latency
+Throughput
+P99 Latency
+Tail Latency
+Network Partitions
+Clock Skew
+DNS
+TCP vs UDP
+HTTP/2 & HTTP/3
+gRPC
+Webhooks
+API Versioning
+Semantic Versioning
+Infrastructure as Code
+Terraform
+Helm Charts
+Build Caching
+Dependency Hell
+Production Incidents
+On-Call
+Postmortems
+
+
+check all this checklist against the project
+there are few repeated maybe
+but all are not repeated so verfiy everything

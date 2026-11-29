@@ -14,12 +14,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.config import settings
-from app.core.errors import PermissionDeniedError, ResourceNotFoundError
-from app.domain.enums import SessionState, AttendanceStatus, UnitStatus, AuditAction, UserRole, EnrollmentSubmissionStatus, StudentLifecycleStatus
+from app.core.errors import PermissionDeniedError, ResourceNotFoundError, BusinessRuleViolationError
+from app.domain.enums import SessionState, AttendanceStatus, UnitStatus, AuditAction, UserRole, EnrollmentSubmissionStatus, StudentLifecycleStatus, BiometricDeletionStatus
 from app.domain.models.academic import User, Faculty, Cohort
 from app.domain.models.session import AttendanceSession, AttendanceUnit, RosterSnapshot, SnapshotStudentItem
 from app.domain.models.capture import CaptureBatch, Frame
-from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubmission
+from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubmission, BiometricDeletionRecord
 from app.domain.models.attendance import AttendanceRecord
 from app.domain.models.audit import CommitReceipt, AuditEvent
 from app.schemas.attendance import AttendanceCommitRequest, StudentUnitDecision
@@ -525,15 +525,39 @@ def test_biometric_physical_purge_on_consent_revocation_and_graduation(db_sessio
     db_session.refresh(profile)
     db_session.refresh(submission)
     assert profile.is_active is False
+    assert profile.vector_data == []
     assert submission.status == EnrollmentSubmissionStatus.WITHDRAWN
     assert submission.consent_acknowledged is False
-    assert submission.photo_storage_path.startswith("[PURGED_CONSENT_REVOKED")
+    assert submission.photo_storage_path.startswith("[CONFIRMED_PURGED")
     mock_delete.assert_called_with(fake_photo_url)
 
-    # Phase 2: Lifecycle graduation
+    # Verify BiometricDeletionRecord was durably created with CONFIRMED state
+    del_rec = db_session.query(BiometricDeletionRecord).filter(
+        BiometricDeletionRecord.target_id == submission.id,
+        BiometricDeletionRecord.target_type == "ENROLLMENT_PORTRAIT",
+    ).first()
+    assert del_rec is not None
+    assert del_rec.status == BiometricDeletionStatus.CONFIRMED.value
+    assert del_rec.confirmed_deleted_at is not None
+
+    # Test reactivation attempt without new enrollment is strictly blocked (Section 4.1)
+    with pytest.raises(BusinessRuleViolationError) as exc_reactivate:
+        GovernanceService.toggle_student_biometric_consent(
+            db=db_session,
+            request=ConsentToggleRequest(
+                student_id=student.id,
+                consent_active=True,
+                reason="Attempting to reactivate without new enrollment",
+            ),
+            user=admin_user,
+            correlation_id="corr-reactivate-blocked",
+        )
+    assert exc_reactivate.value.reason_code == "ENROLLMENT_REQUIRED_FOR_CONSENT"
+
+    # Phase 2: Failure injection and bounded retry engine verification
     mock_delete.reset_mock()
-    # Reset submission with new photo for graduation test
-    submission.photo_storage_path = "https://res.cloudinary.com/k2frs/image/upload/v1/portraits/grad_portrait.jpg"
+    mock_delete.return_value = False  # Simulate storage transient failure
+    submission.photo_storage_path = "https://res.cloudinary.com/k2frs/image/upload/v1/portraits/retry_portrait.jpg"
     submission.status = EnrollmentSubmissionStatus.APPROVED
     db_session.commit()
 
@@ -551,11 +575,88 @@ def test_biometric_physical_purge_on_consent_revocation_and_graduation(db_sessio
     assert student.lifecycle_status == StudentLifecycleStatus.GRADUATED
     assert student.is_active is False
     assert submission.status == EnrollmentSubmissionStatus.WITHDRAWN
-    assert submission.photo_storage_path.startswith("[PURGED_LIFECYCLE_GRADUATED")
-    mock_delete.assert_called_with("https://res.cloudinary.com/k2frs/image/upload/v1/portraits/grad_portrait.jpg")
+    assert submission.photo_storage_path.startswith("[PENDING_PURGE_RETRY_LIFECYCLE_GRADUATED")
+
+    del_rec_retry = db_session.query(BiometricDeletionRecord).filter(
+        BiometricDeletionRecord.target_id == submission.id,
+        BiometricDeletionRecord.storage_path == "https://res.cloudinary.com/k2frs/image/upload/v1/portraits/retry_portrait.jpg",
+    ).first()
+    assert del_rec_retry is not None
+    assert del_rec_retry.status == BiometricDeletionStatus.FAILED.value
+    assert del_rec_retry.attempt_count == 1
+
+    # Now fix storage and execute bounded retry engine
+    mock_delete.return_value = True
+    retry_summary = GovernanceService.process_pending_biometric_deletions(db=db_session)
+    assert retry_summary["processed"] >= 1
+    assert retry_summary["confirmed"] >= 1
+
+    db_session.refresh(del_rec_retry)
+    db_session.refresh(submission)
+    assert del_rec_retry.status == BiometricDeletionStatus.CONFIRMED.value
+    assert submission.photo_storage_path.startswith("[CONFIRMED_PURGED")
 
     # Assert enrollment profile was deleted
     assert db_session.query(EnrollmentProfile).filter(EnrollmentProfile.student_id == student.id).count() == 0
+
+
+def test_biometric_deletion_summary_and_process_endpoints(db_session, seed_data):
+    """
+    Verifies GET /governance/biometric-deletions/summary and POST /governance/biometric-deletions/process
+    with strict role-based access control and state execution.
+    """
+    from fastapi.testclient import TestClient
+    from app.main import create_application
+    from app.core.database import get_db
+    from app.core.security import create_access_token
+    from app.domain.models.academic import User
+    from app.domain.enums import UserRole
+
+    app = create_application()
+    app.dependency_overrides[get_db] = lambda: db_session
+
+    admin_user = seed_data["admin_user"]
+    faculty_user = seed_data["faculty_user"]
+    student_user = User(
+        id="u-student-0099",
+        email="stu0099@kucet.ac.in",
+        hashed_password="hashed_pw_test",
+        role=UserRole.STUDENT,
+        is_active=True,
+    )
+    db_session.add(student_user)
+    db_session.commit()
+
+    admin_token = create_access_token(subject=str(admin_user.id), role="ADMIN")
+    faculty_token = create_access_token(subject=str(faculty_user.id), role="FACULTY")
+    student_token = create_access_token(subject=str(student_user.id), role="STUDENT")
+
+    client = TestClient(app)
+
+    # 1. Faculty / Student should be rejected (403)
+    resp_fac = client.get("/api/v1/governance/biometric-deletions/summary", headers={"Authorization": f"Bearer {faculty_token}"})
+    assert resp_fac.status_code == 403
+
+    resp_stu = client.post("/api/v1/governance/biometric-deletions/process", headers={"Authorization": f"Bearer {student_token}"})
+    assert resp_stu.status_code == 403
+
+    # 2. Admin can retrieve summary
+    resp_adm = client.get("/api/v1/governance/biometric-deletions/summary", headers={"Authorization": f"Bearer {admin_token}"})
+    assert resp_adm.status_code == 200
+    data = resp_adm.json()["data"]
+    assert "pending_count" in data
+    assert "confirmed_count" in data
+    assert "failed_count" in data
+    assert "total_records" in data
+
+    # 3. Admin can trigger batch processing
+    resp_proc = client.post("/api/v1/governance/biometric-deletions/process?limit=10", headers={"Authorization": f"Bearer {admin_token}"})
+    assert resp_proc.status_code == 200
+    proc_data = resp_proc.json()["data"]
+    assert "processed" in proc_data
+    assert "confirmed" in proc_data
+    assert "failed" in proc_data
+
 
 
 

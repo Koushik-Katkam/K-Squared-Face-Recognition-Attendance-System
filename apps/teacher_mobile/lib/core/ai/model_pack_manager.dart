@@ -3,7 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'model_pack.dart';
 
-/// Manages downloadable AI model packs on the local mobile device.
+/// Manages downloadable biometric vision model packs on the local mobile device.
 /// Enforces single-active-model memory budget and manages local model weights directory.
 class ModelPackManager extends ChangeNotifier {
   static final ModelPackManager _instance = ModelPackManager._internal();

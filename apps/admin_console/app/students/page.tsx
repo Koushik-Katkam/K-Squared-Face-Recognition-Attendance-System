@@ -429,7 +429,7 @@ export default function StudentsDirectoryPage() {
             className="inline-flex items-center space-x-1.5 px-3 py-1.5 border border-emerald-300 rounded-lg text-xs font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 transition shadow-xs"
           >
             <Camera className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Face Visualizer</span>
+            <span>Vision Inspector</span>
           </Link>
           <Link
             href="/admin/enrollment"
@@ -535,7 +535,7 @@ export default function StudentsDirectoryPage() {
                         <button
                           type="button"
                           onClick={() => handleOpenChangePhoto(student)}
-                          title="Change / Upload portrait photo to Cloudinary and recalculate AI embeddings"
+                          title="Upload official portrait photograph and regenerate biometric feature embeddings"
                           className="inline-flex items-center space-x-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-colors shadow-xs"
                         >
                           <Camera className="w-3.5 h-3.5" />
@@ -782,7 +782,7 @@ export default function StudentsDirectoryPage() {
                     Change Student Photo
                   </h3>
                   <p className="text-xs text-slate-500 font-mono">
-                    Uploads to Cloudinary & recalculates AI embeddings
+                    Uploads portrait & generates biometric feature vectors
                   </p>
                 </div>
               </div>

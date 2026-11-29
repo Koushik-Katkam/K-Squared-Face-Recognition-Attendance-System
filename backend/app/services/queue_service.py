@@ -4,7 +4,7 @@ Implements atomic lease claiming, heartbeat renewal, and safe recovery from work
 """
 
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional
 from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import Session
 from app.core.config import settings
@@ -151,3 +151,56 @@ class QueueService:
         job.error_message = error_message
         db.flush()
         return job
+
+    @staticmethod
+    def get_dead_letter_jobs(
+        db: Session,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> List[VisionJob]:
+        """Retrieves terminal failure jobs from the dead-letter queue for inspection and triage."""
+        stmt = (
+            select(VisionJob)
+            .where(VisionJob.status == JobState.TERMINAL_FAILURE)
+            .order_by(VisionJob.updated_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(db.execute(stmt).scalars().all())
+
+    @staticmethod
+    def retry_dead_letter_job(db: Session, job_id: str) -> VisionJob:
+        """Re-enqueues a dead-lettered job for reprocessing, resetting attempts and clearing errors."""
+        stmt = select(VisionJob).where(
+            and_(
+                VisionJob.id == job_id,
+                VisionJob.status == JobState.TERMINAL_FAILURE,
+            )
+        )
+        job = db.execute(stmt).scalar_one_or_none()
+        if not job:
+            raise ValueError(f"Job {job_id} not found in dead-letter queue")
+
+        job.status = JobState.PENDING
+        job.attempt_count = 0
+        job.lease_expires_at = None
+        job.worker_id = None
+        job.error_message = None
+        db.flush()
+        return job
+
+    @staticmethod
+    def get_queue_metrics(db: Session) -> Dict[str, int]:
+        """Returns consolidated queue depth metrics across all states including dead-letter counts."""
+        from sqlalchemy import func
+        stmt = select(VisionJob.status, func.count(VisionJob.id)).group_by(VisionJob.status)
+        counts = dict(db.execute(stmt).all())
+        return {
+            "pending": counts.get(JobState.PENDING, 0),
+            "leased": counts.get(JobState.LEASED, 0),
+            "running": counts.get(JobState.RUNNING, 0),
+            "succeeded": counts.get(JobState.SUCCEEDED, 0),
+            "retryable_failure": counts.get(JobState.RETRYABLE_FAILURE, 0),
+            "dead_letter": counts.get(JobState.TERMINAL_FAILURE, 0),
+        }
+

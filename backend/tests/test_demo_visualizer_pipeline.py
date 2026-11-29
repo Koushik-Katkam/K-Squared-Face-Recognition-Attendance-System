@@ -202,3 +202,34 @@ def test_demo_privacy_sanitization_for_unauthenticated_callers(client: TestClien
     assert not admin_students[0]["full_name"].endswith("***")
     assert not admin_students[0]["student_id"].startswith("anon_")
 
+
+def test_list_demo_enrolled_students_with_year_and_mixed_filters(client: TestClient, db_session, seed_data):
+    """Verifies that demo enrolled students can be queried with year, department, and mixed mode filters."""
+    from app.core.security import create_access_token
+
+    token = create_access_token(
+        subject=str(seed_data["faculty_user"].id),
+        role=seed_data["faculty_user"].role.value,
+        additional_claims={"email": seed_data["faculty_user"].email, "user_id": seed_data["faculty_user"].id},
+    )
+
+    # 1. Query with Year filter
+    res_year = client.get(
+        "/api/v1/demo/enrolled-students?academic_year=4",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert res_year.status_code == 200
+    data_yr = res_year.json()["data"]
+    for s in data_yr:
+        assert s.get("academic_year") == 4
+
+    # 2. Query with mixed pool mode
+    res_mixed = client.get(
+        "/api/v1/demo/enrolled-students?cohort_mode=mixed",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert res_mixed.status_code == 200
+    data_mixed = res_mixed.json()["data"]
+    assert isinstance(data_mixed, list)
+
+

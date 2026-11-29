@@ -2,6 +2,7 @@ import { fetchFromApi } from "./client";
 import type {
   AuditEventItem,
   GovernanceSummary,
+  BiometricDeletionSummary,
   PurgeResult,
   ReadinessTelemetry,
   ReceiptVerificationResult,
@@ -50,3 +51,15 @@ export async function verifyReceipt(sessionId: string): Promise<ReceiptVerificat
 export async function getAuditEvents(): Promise<AuditEventItem[] | null> {
   return fetchFromApi<AuditEventItem[]>("/audit/events");
 }
+
+export async function getBiometricDeletionSummary(): Promise<BiometricDeletionSummary | null> {
+  return fetchFromApi<BiometricDeletionSummary>("/governance/biometric-deletions/summary");
+}
+
+export async function processBiometricDeletions(limit: number = 50): Promise<{ processed: number; confirmed: number; failed: number } | null> {
+  return fetchFromApi<{ processed: number; confirmed: number; failed: number }>("/governance/biometric-deletions/process", {
+    method: "POST",
+    body: JSON.stringify({ limit }),
+  });
+}
+

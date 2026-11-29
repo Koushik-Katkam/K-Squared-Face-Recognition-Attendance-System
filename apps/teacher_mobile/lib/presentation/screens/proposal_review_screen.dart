@@ -83,7 +83,7 @@ class ProposalReviewScreen extends ConsumerWidget {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'AI proposals are non-binding. Faculty review is mandatory before committing.',
+                      'Automated recognition proposals are non-binding. Faculty adjudication is mandatory before committing.',
                       style: theme.textTheme.bodyMedium?.copyWith(fontSize: 12),
                     ),
                   ),

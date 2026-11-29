@@ -218,7 +218,7 @@ def test_get_db_session_rollback_on_exception(monkeypatch):
 # ==============================================================================
 
 def test_all_domain_models_registered_in_base_metadata():
-    """Guarantees all 29 domain entity tables are registered in Base.metadata."""
+    """Guarantees all domain entity tables are registered in Base.metadata."""
     table_names = set(Base.metadata.tables.keys())
     expected_tables = {
         "academic_years",
@@ -228,6 +228,7 @@ def test_all_domain_models_registered_in_base_metadata():
         "attendance_units",
         "audit_events",
         "authorized_class_groups",
+        "biometric_deletion_records",
         "capture_batches",
         "class_group_member_cohorts",
         "cohorts",

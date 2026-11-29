@@ -1,4 +1,4 @@
-/// Model Pack Specification for K² FRS On-Device AI Subsystem.
+/// Model Pack Specification for K² FRS On-Device Vision Subsystem.
 /// Defines metadata, dimensions, namespaces, and runtime parameters
 /// for modular, downloadable onnxruntime vision pipelines.
 class ModelPack {
@@ -44,8 +44,8 @@ class ModelPack {
   static List<ModelPack> get standardPacks => [
     ModelPack(
       id: 'option_1',
-      name: 'Option 1: SCRFD-500M + ArcFace MobileFaceNet',
-      shortName: 'Option 1 (512-D ArcFace)',
+      name: 'ArcFace MobileNet (512-D High Speed)',
+      shortName: 'ArcFace (512-D)',
       description: 'Ultra-lightweight 512-D normalized ArcFace embeddings with SCRFD 5-keypoint affine alignment. Optimal for low memory and fast ARM CPU inference.',
       detectorFileName: 'scrfd_500m_kps.onnx',
       recognizerFileName: 'mobilefacenet_w600k.onnx',
@@ -60,8 +60,8 @@ class ModelPack {
     ),
     ModelPack(
       id: 'option_3',
-      name: 'Option 3: SCRFD-2.5G + OpenCV Zoo SFace',
-      shortName: 'Option 3 (128-D SFace)',
+      name: 'OpenCV Zoo SFace (128-D Standard)',
+      shortName: 'SFace (128-D)',
       description: 'High-recall 128-D official OpenCV Zoo SFace embeddings with SCRFD-2.5G detector. Delivers enhanced precision for distant and angled classroom faces.',
       detectorFileName: 'scrfd_2.5g_kps.onnx',
       recognizerFileName: 'face_recognition_sface_2021dec.onnx',
@@ -76,8 +76,8 @@ class ModelPack {
     ),
     ModelPack(
       id: 'finetuned_v2',
-      name: 'Multi-Dataset Fine-Tuned: YuNet + KUCET SFace',
-      shortName: 'Fine-Tuned SFace (128-D)',
+      name: 'KUCET Calibrated SFace (128-D Indian-Face Tuned)',
+      shortName: 'Calibrated SFace (128-D)',
       description: 'Domain fine-tuned SFace pipeline calibrated specifically for KUCET lecture halls, Indian facial distributions, and verified enrollment portraits.',
       detectorFileName: 'face_detection_yunet_2023mar.onnx',
       recognizerFileName: 'kucet_frs_sface_finetuned.onnx',
@@ -89,6 +89,22 @@ class ModelPack {
       isDefault: true,
       isInstalled: true,
       isActive: true,
+    ),
+    ModelPack(
+      id: 'ml_kit_v1',
+      name: 'Google ML Kit + MobileFaceNet (512-D High Accuracy)',
+      shortName: 'Google ML Kit (512-D)',
+      description: 'Google ML Kit on-device face detector coupled with 512-D high-accuracy MobileFaceNet embeddings for institutional lecture halls.',
+      detectorFileName: 'google_mlkit_face_detector',
+      recognizerFileName: 'mobilefacenet_w600k.onnx',
+      embeddingNamespace: 'mobilefacenet_512d_v1',
+      dimension: 512,
+      defaultThreshold: 0.380,
+      packSizeBytes: 6291456,
+      badge: '512-D Google ML Kit',
+      isDefault: false,
+      isInstalled: true,
+      isActive: false,
     ),
   ];
 }

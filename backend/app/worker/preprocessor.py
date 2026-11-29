@@ -15,10 +15,12 @@ class Preprocessor:
         image: Image.Image,
         normalized_box: Tuple[float, float, float, float],
         target_size: Tuple[int, int] = (112, 112),
+        margin: float = 0.0,
     ) -> Image.Image:
         """
         Extracts face crop from PIL image using normalized coordinates [0.0 - 1.0]
         and resizes to the exact input dimension expected by the recognizer.
+        Optional margin (e.g. 0.15) expands the bounding box to capture full face context.
         """
         img_w, img_h = image.size
         x1 = max(0, int(normalized_box[0] * img_w))
@@ -29,6 +31,16 @@ class Preprocessor:
         if x2 <= x1 or y2 <= y1:
             # Fallback for degenerate box
             return Image.new("RGB", target_size, (128, 128, 128))
+
+        if margin > 0.0:
+            box_w = x2 - x1
+            box_h = y2 - y1
+            pad_x = int(box_w * margin)
+            pad_y = int(box_h * margin)
+            x1 = max(0, x1 - pad_x)
+            y1 = max(0, y1 - pad_y)
+            x2 = min(img_w, x2 + pad_x)
+            y2 = min(img_h, y2 + pad_y)
 
         crop = image.crop((x1, y1, x2, y2))
         return crop.resize(target_size, Image.Resampling.BILINEAR)

@@ -15,10 +15,11 @@ from sqlalchemy import (
     UniqueConstraint,
     Index,
     JSON,
+    Integer,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
-from app.domain.enums import EnrollmentStatus, EnrollmentSubmissionStatus, StudentLifecycleStatus
+from app.domain.enums import EnrollmentStatus, EnrollmentSubmissionStatus, StudentLifecycleStatus, BiometricDeletionStatus
 
 
 def utc_now() -> datetime:
@@ -156,3 +157,35 @@ class StudentDataCorrection(Base):
         Index("idx_fk_student_data_corrections_student", "student_id"),
         Index("idx_fk_student_data_corrections_reviewed_by", "reviewed_by_user_id"),
     )
+
+
+class BiometricDeletionRecord(Base):
+    """
+    Durable, auditable tracking of biometric asset purges (Section 4.1).
+    Guarantees verified deletion from storage with bounded retries and no lost references.
+    """
+    __tablename__ = "biometric_deletion_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id"), nullable=False, index=True)
+    roll_number: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    target_type: Mapped[str] = mapped_column(String(50), nullable=False)  # "ENROLLMENT_PORTRAIT", "RAW_FRAME", "PROFILE_VECTORS"
+    target_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default=BiometricDeletionStatus.PENDING.value, nullable=False, index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    last_error: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    requested_by_user_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    confirmed_deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    student = relationship("Student")
+    requested_by = relationship("User")
+
+    __table_args__ = (
+        Index("idx_biometric_del_status_attempt", "status", "attempt_count"),
+        Index("idx_biometric_del_student", "student_id"),
+    )
+
