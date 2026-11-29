@@ -22,49 +22,8 @@ from app.services.enrollment_service import EnrollmentService
 
 # Student definition mapping: (suffix, name, filename, gender_group)
 STUDENTS_DATA = [
-    # Girls (24)
-    (51, "Sreeja", "51.jpeg"),
-    (62, "Spandana", "62.jpeg"),
-    (28, "Sindhuja", "28.jpeg"),
-    (55, "Sai Shivani", "55.jpeg"),
-    (11, "Kalyani", "11.jpeg"),
-    (15, "Bhagyasri", "15.jpeg"),
-    (57, "Geethika", "57.jpeg"),
-    (34, "Ramya", "34.jpeg"),
-    (18, "Abhihasa", "18.jpeg"),
-    (60, "Srilekha", "60.jpeg"),
-    (46, "Greeshmika", "46.jpeg"),
-    (36, "Anjali Devi", "36.jpeg"),
-    (30, "Bindu", "30.jpeg"),
-    (44, "Sandya", "44.jpeg"),
-    (20, "Sirivally", "20.jpeg"),
-    (2, "Varshini", "2.jpeg"),
-    (54, "Niharika", "54.jpg"),
-    (3, "Kavya Sri", "3.jpeg"),
-    (59, "Gouthami", "59.jpeg"),
-    (58, "Susmitha", "58.jpeg"),
-    (48, "Rudrani", "48.jpg"),
-    (39, "Reethu", "39.jpeg"),
-    (10, "Indira", "10.jpeg"),
-    # Soundharyao: image file is 9.jpeg, roll can be 07 or 09
-    (7, "Soundharyao", "9.jpeg"),
-
-    # Boys (15)
-    (1, "Akhil", "01.jpeg"),
-    (19, "Manoj", "19.jpeg"),
-    (38, "Rahub", "38.jpeg"),
-    (50, "Bharath Kumar", "50.jpeg"),
-    (32, "Pranith", "32.jpeg"),
-    (45, "Adithya", "45.jpeg"),
-    (47, "Tarun Teja", "47.jpeg"),
-    (49, "Bhanu Prasad", "49.jpeg"),
-    (25, "Srikar", "25.jpeg"),
-    (26, "Snehith", "26.jpeg"),
-    (56, "Santhosh", "56.jpeg"),
-    (23, "Sri Chaitanya Kanshiram", "23.jpeg"),
-    (61, "Shivaji", "61.jpeg"),
-    (27, "Sheshadri", "27.jpeg"),
-    (31, "Bhanu Prasad", "31.jpeg"),
+    (i, f"Demo Candidate {i:02d}", f"demo_{i:02d}.jpeg", "Cohort A" if i % 2 == 0 else "Cohort B")
+    for i in range(1, 40)
 ]
 
 

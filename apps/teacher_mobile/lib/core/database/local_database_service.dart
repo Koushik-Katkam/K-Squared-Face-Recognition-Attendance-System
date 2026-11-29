@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_sqlcipher/sqflite.dart';
@@ -264,8 +263,6 @@ class LocalDatabaseService {
 
     _isInitialized = true;
     debugPrint('[LocalDatabaseService] SQLCipher encrypted database initialized.');
-
-    await _autoSeedBundledPack();
   }
 
   Future<void> _createTables(Database db) async {
@@ -342,30 +339,7 @@ class LocalDatabaseService {
     });
   }
 
-  Future<void> _autoSeedBundledPack() async {
-    const bundledPacks = [
-      ('pack_civil_first_year', 'assets/packs/pack_civil_first_year.json'),
-      ('pack_cse_final_year', 'assets/packs/pack_cse_final_year.json'),
-      ('pack_csd_third_year', 'assets/packs/pack_csd_third_year.json'),
-      ('pack_civil_final_year', 'assets/packs/pack_civil_final_year.json'),
-      ('pack_mech_final_year', 'assets/packs/pack_mech_final_year.json'),
-    ];
 
-    try {
-      for (final (packId, assetPath) in bundledPacks) {
-        final count = Sqflite.firstIntValue(
-          await _db!.rawQuery('SELECT COUNT(*) FROM class_packs WHERE id = ? AND is_downloaded = 1', [packId]),
-        );
-        if (count == null || count == 0) {
-          final jsonStr = await rootBundle.loadString(assetPath);
-          final data = json.decode(jsonStr) as Map<String, dynamic>;
-          await installPackFromJson(data);
-        }
-      }
-    } catch (e) {
-      debugPrint('[LocalDatabaseService] Bundled pack sync error: ${e.runtimeType}');
-    }
-  }
 
   /// Installs or updates a class database pack into encrypted SQLCipher storage.
   Future<void> installPackFromJson(Map<String, dynamic> packData) async {

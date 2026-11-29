@@ -68,9 +68,9 @@ def test_finetuned_embeddings_strict_l2_normalization(finetuned_profiles):
 
 
 def test_finetuned_json_cache_integrity():
-    """Verify that backend/data/finetuned_student_embeddings.json exists and has 49 valid entries."""
-    json_path = Path(__file__).resolve().parent.parent / "data" / "finetuned_student_embeddings.json"
-    assert json_path.exists(), f"Missing cache file: {json_path}"
+    """Verify that test fixture finetuned_synthetic_embeddings.json exists and has valid synthetic entries."""
+    json_path = Path(__file__).resolve().parent / "fixtures" / "finetuned_synthetic_embeddings.json"
+    assert json_path.exists(), f"Missing fixture file: {json_path}"
     with open(json_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     assert "profiles" in data

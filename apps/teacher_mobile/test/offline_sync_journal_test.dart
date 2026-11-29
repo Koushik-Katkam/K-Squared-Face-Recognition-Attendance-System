@@ -212,16 +212,16 @@ void main() {
       final journalFile = File('${tempDir.path}/offline_queue_auto.wal');
 
       try {
-        // First app run: no key passed, storage resolves/persists key in companion file
-        final storage1 = EncryptedFileJournalStorage(journalFile);
+        // First app run: explicitly enabled key fallback resolves/persists key in companion file
+        final storage1 = EncryptedFileJournalStorage(journalFile, allowKeyFileFallback: true);
         storage1.writeJournalSync('{"secret_test": "persisted_value"}');
 
-        // Companion key file must exist
+        // Companion key file must exist when explicitly permitted
         final keyFile = File('${journalFile.path}.key');
         expect(keyFile.existsSync(), isTrue);
 
-        // Second app run: brand new storage instance with no key passed
-        final storage2 = EncryptedFileJournalStorage(journalFile);
+        // Second app run: brand new storage instance with fallback permitted
+        final storage2 = EncryptedFileJournalStorage(journalFile, allowKeyFileFallback: true);
         final readBack = storage2.readJournalSync();
         expect(readBack, isNotNull);
         expect(readBack, contains('persisted_value'));
@@ -283,5 +283,76 @@ void main() {
         }
       }
     });
+
+    test('EncryptedFileJournalStorage with JournalKeyProvider isolates key from disk (NEW-19)', () {
+      final tempDir = Directory.systemTemp.createTempSync('k2_key_provider_test_');
+      try {
+        final journalFile = File('${tempDir.path}/secure_journal.dat');
+
+        // Test in-memory provider implementation
+        final mockProvider = _MockJournalKeyProvider();
+        final storage1 = EncryptedFileJournalStorage(journalFile, keyProvider: mockProvider);
+        final journal1 = OfflineSyncJournal(storage: storage1);
+
+        journal1.enqueueMutation(QueuedMutation(
+          id: 'mut-keystore-001',
+          mutationType: 'SESSION_COMMIT',
+          accountId: 'FAC-KEYSTORE-01',
+          sessionId: 'SES-KEYSTORE-TEST',
+          idempotencyKey: 'idemp-keystore-001',
+          payload: {'secure': 'hardware_backed'},
+          createdAt: DateTime.now(),
+        ));
+
+        // Companion .key file must NOT be created on disk when KeyProvider is used
+        final companionKey = File('${journalFile.path}.key');
+        expect(companionKey.existsSync(), isFalse, reason: 'Plaintext companion key was written to disk!');
+
+        // Key was saved in provider
+        expect(mockProvider.storedKey, isNotNull);
+        expect(mockProvider.storedKey!.length, greaterThanOrEqualTo(32));
+
+        // Restart recovery using the same KeyProvider
+        final storage2 = EncryptedFileJournalStorage(journalFile, keyProvider: mockProvider);
+        final journal2 = OfflineSyncJournal(storage: storage2);
+        expect(journal2.queueLength, 1);
+        final restored = journal2.getPendingMutationsForAccount('FAC-KEYSTORE-01').first;
+        expect(restored.id, 'mut-keystore-001');
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
   });
+}
+
+class _MockJournalKeyProvider implements JournalKeyProvider {
+  String? storedKey;
+
+  @override
+  String? readKeySync() => storedKey;
+
+  @override
+  Future<String?> readKey() async => storedKey;
+
+  @override
+  void writeKeySync(String key) {
+    storedKey = key;
+  }
+
+  @override
+  Future<void> writeKey(String key) async {
+    storedKey = key;
+  }
+
+  @override
+  void deleteKeySync() {
+    storedKey = null;
+  }
+
+  @override
+  Future<void> deleteKey() async {
+    storedKey = null;
+  }
 }

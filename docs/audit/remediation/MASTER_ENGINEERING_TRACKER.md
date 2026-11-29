@@ -16,3 +16,32 @@
 | **H** | APK & Docker Size Optimization | `DONE` | [PERFORMANCE_BENCHMARK_REPORT.md](./PERFORMANCE_BENCHMARK_REPORT.md) |
 | **I–K** | CV Latency, Rust Decision & K2-UFIN | `DONE` | [RUST_ARCHITECTURE_DECISION.md](./RUST_ARCHITECTURE_DECISION.md), [MODEL_RESEARCH_AND_EVALUATION.md](./MODEL_RESEARCH_AND_EVALUATION.md) |
 | **L–N** | Release Acceptance & Remaining Blockers | `DONE` | [LOCAL_RELEASE_ACCEPTANCE.md](./LOCAL_RELEASE_ACCEPTANCE.md), [REMAINING_BLOCKERS.md](./REMAINING_BLOCKERS.md) |
+
+---
+
+## Post-Audit Remediation Register (NEW-01 through NEW-21)
+
+| ID | Priority | Finding & Remediation Scope | Status | Verification & Source Evidence |
+| :---: | :---: | :--- | :---: | :--- |
+| **NEW-01** | P0 | Dockerfiles missing ONNX model packaging | `RESOLVED` | `COPY models ./models` in `backend/Dockerfile` & `Dockerfile.worker`. |
+| **NEW-02** | P0 | Production Compose default PostgreSQL superuser | `RESOLVED` | Non-superuser roles `k2_app` & `k2_worker` created via `init-roles.sh` with `NOSUPERUSER NOBYPASSRLS`. |
+| **NEW-03** | P0 | Incomplete RLS write-isolation policies | `RESOLVED` | `d4e5f6a7b8c9` RLS `WITH CHECK` enforces department ownership; `test_postgresql_rls_isolation.py` verifies. |
+| **NEW-04** | P0 | Temporary CI Android signing fallback & verification | `RESOLVED` | Tagged releases strictly require institutional keystore; `apksigner verify --verbose --print-certs` implemented in `deploy.yml`. |
+| **NEW-05** | P0 | Deployment workflow silent no-op disclosure | `RESOLVED` | `deploy.yml` writes explicit `### ⚠️ Deployment Rollout: SKIPPED` step summary when deployment secrets are unconfigured. |
+| **NEW-06** | P1 | Offline journal restart persistence | `RESOLVED` | Persistent key resolution across app restarts implemented in `offline_sync_journal.dart`. |
+| **NEW-07** | P1 | Python security audit soft-fail removal | `RESOLVED` | `security.yml` audits `backend/requirements.lock` with zero-tolerance hard-fail. |
+| **NEW-08** | P1 | Seven-gate quality runner completeness | `RESOLVED` | `scripts/run_quality_gates.ps1` implements all 7 canonical gates with structured status matrix. |
+| **NEW-09** | P1 | Sentry PII sanitization breadth | `RESOLVED` | Deep recursive scrubbing across exceptions, breadcrumbs, stack variables, and logs in `sentry_setup.py`. |
+| **NEW-10** | P2 | Generated Rust executable committed | `RESOLVED` | `target/` and `*.exe` added to `.gitignore`; compiled binary purged from Git tracking. |
+| **NEW-11** | P1 | Cloudflare security audit completion status | `RESOLVED` | Accurately recorded as `PARTIALLY_VERIFIED` (recon/AST hunting complete; Linux validators required). |
+| **NEW-12** | P1 | Publicly committed device screenshots | `RESOLVED` | Untracked device screenshot PNGs purged from version control. |
+| **NEW-13** | P2 | Unpinned GitHub Actions | `RESOLVED` | All actions across `ci.yml`, `deploy.yml`, and `security.yml` pinned to immutable commit SHAs. |
+| **NEW-14** | P0 | Student biometric data in public repo | `RESOLVED` | Purged raw biometric files (`option1`, `option3`); replaced mobile packs and embeddings with 100% synthetic, non-biometric demonstration data and placeholder images. |
+| **NEW-15** | P0 | Hardcoded database runtime passwords | `RESOLVED` | Insecure fallbacks removed from `docker-compose.prod.yml`; passwords dynamically injected via `init-roles.sh` and mandatory environment variables. |
+| **NEW-16** | P0 | Potential RLS authentication bootstrap failure | `RESOLVED` | Added `k2_app_users_select` policy in `e5f6a7b8c9d0`; bootstrap RLS context applied in `get_current_user` before user lookup. |
+| **NEW-17** | P0 | Worker RLS context and transaction lifecycle | `RESOLVED` | SQLAlchemy `after_begin` listener re-applies RLS context across `session.commit()`; `VisionWorker` loop initializes worker context. |
+| **NEW-18** | P0 | Model volume masking baked artifacts | `RESOLVED` | Removed `./backend/models:/app/models:ro` from `docker-compose.prod.yml` to rely on authoritative baked container artifacts. |
+| **NEW-19** | P1 | Offline encryption key storage isolation | `RESOLVED` | `offline_sync_journal.dart` upgraded with `JournalKeyProvider` interface and Keystore integration (`SecureStorageJournalKeyProvider`), removing plaintext companion files. |
+| **NEW-20** | P1 | Quality gates overstate completed verification | `RESOLVED` | `run_quality_gates.ps1` refactored to report distinct `PASS`, `SKIPPED`, and `BLOCKED` states, explicitly disclosing that physical classroom sweeps remain blocked until field execution. |
+| **NEW-21** | P1 | Android lintVital subproject configuration | `RESOLVED` | Documented upstream Flutter plugin compatibility rationale; strict linting maintained via `flutter analyze`. |
+

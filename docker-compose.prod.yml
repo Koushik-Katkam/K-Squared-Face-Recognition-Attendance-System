@@ -15,11 +15,13 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-frs_k2_prod}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?CRITICAL_SECURITY_ERROR_POSTGRES_PASSWORD_MUST_BE_SET}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?CRITICAL_SECURITY_ERROR_APP_DB_PASSWORD_MUST_BE_SET}
+      APP_DB_WORKER_PASSWORD: ${APP_DB_WORKER_PASSWORD:?CRITICAL_SECURITY_ERROR_APP_DB_WORKER_PASSWORD_MUST_BE_SET}
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data_prod:/var/lib/postgresql/data
-      - ./infra/postgres/init-roles.sql:/docker-entrypoint-initdb.d/init-roles.sql:ro
+      - ./infra/postgres/init-roles.sh:/docker-entrypoint-initdb.d/init-roles.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d ${POSTGRES_DB:-frs_k2_prod}"]
       interval: 10s
@@ -77,7 +79,7 @@ services:
       alembic-migration:
         condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgresql+psycopg2://${APP_DB_USER:-k2_app}:${APP_DB_PASSWORD:-k2_app_secure_pass}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
+      DATABASE_URL: postgresql+psycopg2://${APP_DB_USER:-k2_app}:${APP_DB_PASSWORD:?CRITICAL_SECURITY_ERROR_APP_DB_PASSWORD_MUST_BE_SET}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
       SECRET_KEY: ${SECRET_KEY:?CRITICAL_SECURITY_ERROR_SECRET_KEY_MUST_BE_SET}
       ENVIRONMENT: production
       PORT: 8000
@@ -91,7 +93,6 @@ services:
       ALLOWED_HOSTS: '["${APP_DOMAIN:-kucet.ac.in}","kucet.ac.in","backend-api"]'
     volumes:
       - frame_storage_prod:/data/frames
-      - ./backend/models:/app/models:ro
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -128,7 +129,7 @@ services:
       backend-api:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql+psycopg2://${APP_DB_WORKER_USER:-k2_worker}:${APP_DB_WORKER_PASSWORD:-k2_worker_secure_pass}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
+      DATABASE_URL: postgresql+psycopg2://${APP_DB_WORKER_USER:-k2_worker}:${APP_DB_WORKER_PASSWORD:?CRITICAL_SECURITY_ERROR_APP_DB_WORKER_PASSWORD_MUST_BE_SET}@postgres:5432/${POSTGRES_DB:-frs_k2_prod}
       SECRET_KEY: ${SECRET_KEY:?CRITICAL_SECURITY_ERROR_SECRET_KEY_MUST_BE_SET}
       ENVIRONMENT: production
       STORAGE_DIR: /data/frames
@@ -140,7 +141,6 @@ services:
       JOB_LEASE_TIMEOUT_SECONDS: 60
     volumes:
       - frame_storage_prod:/data/frames
-      - ./backend/models:/app/models:ro
     deploy:
       resources:
         limits:

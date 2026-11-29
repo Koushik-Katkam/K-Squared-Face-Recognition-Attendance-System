@@ -132,24 +132,165 @@ def test_non_superuser_nobyppassrls_department_isolation():
             # Verify cross-department INSERT is blocked by WITH CHECK policy
             import sqlalchemy.exc
             with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
-                conn.execute(
-                    text(
-                        "INSERT INTO attendance_sessions (id, offering_id, faculty_id, state, planned_units) "
-                        "VALUES ('rls-ses-cross-ins', 'rls-off-ece', 'rls-fac-1', 'CAPTURING', 1)"
+                with conn.begin_nested():
+                    conn.execute(
+                        text(
+                            "INSERT INTO attendance_sessions (id, offering_id, faculty_id, state, planned_units) "
+                            "VALUES ('rls-ses-cross-ins', 'rls-off-ece', 'rls-fac-1', 'CAPTURING', 1)"
+                        )
                     )
-                )
             assert "row-level security policy" in str(exc_info.value).lower()
 
             # Verify cross-department transfer (changing offering_id to another department) is blocked
             with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
-                conn.execute(
-                    text(
-                        "UPDATE attendance_sessions SET offering_id = 'rls-off-ece' WHERE id = 'rls-ses-cse'"
+                with conn.begin_nested():
+                    conn.execute(
+                        text(
+                            "UPDATE attendance_sessions SET offering_id = 'rls-off-ece' WHERE id = 'rls-ses-cse'"
+                        )
                     )
-                )
             assert "row-level security policy" in str(exc_info.value).lower()
     finally:
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL app.bypass_rls = 'on'"))
             conn.execute(text("DELETE FROM attendance_sessions WHERE id IN ('rls-ses-cse', 'rls-ses-ece', 'rls-ses-cross-ins')"))
         engine.dispose()
+
+
+def test_rls_context_persists_across_commit():
+    """Verify SQLAlchemy after_begin listener re-applies RLS settings across session.commit() (NEW-17)."""
+    from app.core.database import set_rls_session_context
+    engine = create_engine(_pg_url())
+    SessionLocal = sessionmaker(bind=engine)
+    session = SessionLocal()
+    try:
+        set_rls_session_context(
+            session,
+            user_id="test-user-commit",
+            role="FACULTY",
+            department_id="dept-persists-test",
+            bypass_rls=False,
+        )
+
+        val1 = session.execute(text("SELECT current_setting('app.current_department_id', true)")).scalar()
+        assert val1 == "dept-persists-test"
+
+        # Explicit commit ending initial transaction
+        session.commit()
+
+        # In a new transaction on the same session, listener re-applies RLS settings
+        val2 = session.execute(text("SELECT current_setting('app.current_department_id', true)")).scalar()
+        assert val2 == "dept-persists-test", "RLS context lost across session.commit()!"
+
+        role_val = session.execute(text("SELECT current_setting('app.current_role', true)")).scalar()
+        assert role_val == "FACULTY"
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_k2_app_role_authentication_bootstrap():
+    """Verify non-superuser k2_app role can SELECT from users for authentication bootstrapping (NEW-16)."""
+    engine = create_engine(_pg_url())
+    try:
+        with engine.begin() as conn:
+            # Ensure k2_app role exists in test environment
+            conn.execute(
+                text(
+                    """
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'k2_app') THEN
+                            CREATE ROLE k2_app NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
+                        END IF;
+                    END $$;
+                    GRANT USAGE ON SCHEMA public TO k2_app;
+                    GRANT SELECT ON public.users TO k2_app;
+                    """
+                )
+            )
+
+        with engine.connect() as conn:
+            conn.execute(text("SET ROLE k2_app"))
+            # Must succeed without infinite recursion or RLS violations
+            user_count = conn.execute(text("SELECT count(*) FROM public.users")).scalar()
+            assert isinstance(user_count, int)
+            conn.execute(text("RESET ROLE"))
+    finally:
+        engine.dispose()
+
+
+def test_k2_worker_least_privilege_enforcement():
+    """Verify k2_worker role can process jobs but is DENIED user deletion and student profile deletion (NEW-15)."""
+    import sqlalchemy.exc
+    engine = create_engine(_pg_url())
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'k2_worker') THEN
+                            CREATE ROLE k2_worker NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
+                        END IF;
+                    END $$;
+                    GRANT USAGE ON SCHEMA public TO k2_worker;
+                    GRANT SELECT ON public.users, public.enrollment_profiles TO k2_worker;
+                    GRANT SELECT, INSERT, UPDATE ON public.vision_jobs, public.worker_heartbeats TO k2_worker;
+                    """
+                )
+            )
+
+        with engine.connect() as conn:
+            conn.execute(text("SET ROLE k2_worker"))
+
+            # Allowed operations: querying heartbeat/jobs
+            heartbeat_count = conn.execute(text("SELECT count(*) FROM public.worker_heartbeats")).scalar()
+            assert isinstance(heartbeat_count, int)
+
+            # Forbidden operations: DELETE from users (must raise ProgrammingError / InsufficientPrivilege)
+            with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
+                with conn.begin_nested():
+                    conn.execute(text("DELETE FROM public.users WHERE id = 'test-nonexistent'"))
+            assert "permission denied" in str(exc_info.value).lower()
+
+            # Forbidden operations: DELETE from enrollment_profiles
+            with pytest.raises(sqlalchemy.exc.ProgrammingError) as exc_info:
+                with conn.begin_nested():
+                    conn.execute(text("DELETE FROM public.enrollment_profiles WHERE id = 'test-nonexistent'"))
+            assert "permission denied" in str(exc_info.value).lower()
+
+            conn.execute(text("RESET ROLE"))
+    finally:
+        engine.dispose()
+
+
+def test_connection_reuse_and_identity_leakage_prevention():
+    """Verify connection pooling / reuse resets RLS context parameters to prevent tenant bleed."""
+    from app.core.database import set_rls_session_context
+    engine = create_engine(_pg_url(), pool_size=1, max_overflow=0)
+    SessionLocal = sessionmaker(bind=engine)
+
+    # Session 1: Sets Faculty A (dept A)
+    session1 = SessionLocal()
+    set_rls_session_context(
+        session1,
+        user_id="faculty-user-a",
+        role="FACULTY",
+        department_id="dept-secret-alpha",
+        bypass_rls=False,
+    )
+    val1 = session1.execute(text("SELECT current_setting('app.current_department_id', true)")).scalar()
+    assert val1 == "dept-secret-alpha"
+    session1.close()  # Connection returns to pool
+
+    # Session 2: Fresh session reusing pooled connection must NOT leak dept A
+    session2 = SessionLocal()
+    val2 = session2.execute(text("SELECT current_setting('app.current_department_id', true)")).scalar()
+    # In PostgreSQL, SET LOCAL settings are transaction-scoped and vanish when transaction ends
+    assert val2 is None or val2 == "", f"Identity leaked across pooled connection: {val2}"
+    session2.close()
+    engine.dispose()
+
+

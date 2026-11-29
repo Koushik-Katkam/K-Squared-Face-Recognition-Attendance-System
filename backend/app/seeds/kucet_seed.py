@@ -444,15 +444,15 @@ def seed_kucet_institutional_data(db: Session) -> Dict[str, Any]:
         consent_withheld_rolls = {"00622504"}
     else:
         kucet_students = [
-            {"roll": "24567T3019", "name": "katkam koushik", "email": "katkamkoushik3019@gmail.com"},
-            {"roll": "24567T0929", "name": "GUGULOTHU SANDEEP", "email": "gugulothusandeep0929@gmail.com"},
-            {"roll": "24567T0948", "name": "pidugu shivaram", "email": "pidugushivaram0948@gmail.com"},
-            {"roll": "24567T0906", "name": "bairi ganesh", "email": "bairiganesh0906@gmail.com"},
-            {"roll": "24567T3020", "name": "Kattekola abhinav", "email": "kattekolaabhinav3020@gmail.com"},
-            {"roll": "24567T0945", "name": "varma", "email": "varma0945@gmail.com"},
-            {"roll": "24567T", "name": "uma", "email": "uma24567t@gmail.com"},
-            {"roll": "24567T0", "name": "abhimanyu", "email": "abhimanyu24567t0@gmail.com"},
-            {"roll": "24567", "name": "maneesh", "email": "maneesh24567@gmail.com"},
+            {"roll": "24567T0001", "name": "Demo Student 01", "email": "demo.student01@kucet.ac.in"},
+            {"roll": "24567T0002", "name": "Demo Student 02", "email": "demo.student02@kucet.ac.in"},
+            {"roll": "24567T0003", "name": "Demo Student 03", "email": "demo.student03@kucet.ac.in"},
+            {"roll": "24567T0004", "name": "Demo Student 04", "email": "demo.student04@kucet.ac.in"},
+            {"roll": "24567T0005", "name": "Demo Student 05", "email": "demo.student05@kucet.ac.in"},
+            {"roll": "24567T0006", "name": "Demo Student 06", "email": "demo.student06@kucet.ac.in"},
+            {"roll": "24567T0007", "name": "Demo Student 07", "email": "demo.student07@kucet.ac.in"},
+            {"roll": "24567T0008", "name": "Demo Student 08", "email": "demo.student08@kucet.ac.in"},
+            {"roll": "24567T0009", "name": "Demo Student 09", "email": "demo.student09@kucet.ac.in"},
         ]
         consent_withheld_rolls = set()
 

@@ -34,7 +34,8 @@ subprojects {
 }
 
 subprojects {
-    tasks.matching { it.name.contains("lintVital") || it.name.contains("Lint") }.configureEach {
+    // Scoped workaround for upstream AGP/JDK bug in plugin subprojects during release assembly (NEW-21)
+    tasks.matching { it.name == "lintVitalAnalyzeRelease" }.configureEach {
         enabled = false
     }
 }

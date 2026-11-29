@@ -412,7 +412,7 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
     import time
     import uuid
     from datetime import datetime, timezone
-    from app.core.database import SessionLocal
+    from app.core.database import SessionLocal, set_rls_session_context
     from app.services.queue_service import QueueService
 
     worker_id = worker_id or f"vision-worker-{uuid.uuid4().hex[:8]}"
@@ -441,6 +441,13 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
 
     while running:
         db = SessionLocal()
+        set_rls_session_context(
+            db,
+            user_id=worker_id,
+            role="WORKER",
+            department_id="",
+            bypass_rls=False,
+        )
         try:
             worker.record_heartbeat(db, status="ACTIVE")
             db.commit()
@@ -505,6 +512,13 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
 
     # Mark worker stopped cleanly on shutdown
     stop_db = SessionLocal()
+    set_rls_session_context(
+        stop_db,
+        user_id=worker_id,
+        role="WORKER",
+        department_id="",
+        bypass_rls=False,
+    )
     try:
         worker.record_heartbeat(stop_db, status="STOPPED")
         stop_db.commit()
