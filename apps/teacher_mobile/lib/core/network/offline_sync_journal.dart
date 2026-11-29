@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 /// Lifecycle state of a queued offline mutation.
 enum MutationSyncStatus {
@@ -133,12 +134,52 @@ class FileJournalStorage implements JournalStorage {
   }
 }
 
+/// Key provider interface for hardware keystore / secure storage key isolation (NEW-19).
+abstract class JournalKeyProvider {
+  String? readKeySync();
+  void writeKeySync(String key);
+  void deleteKeySync();
+}
+
+/// Keystore/SecureStorage-backed key provider storing journal encryption keys in
+/// Android Keystore / iOS Keychain via FlutterSecureStorage.
+class SecureStorageJournalKeyProvider implements JournalKeyProvider {
+  static const String _storageKey = 'kucet_frs_journal_key_v1';
+  final FlutterSecureStorage _storage;
+  String? _cachedKey;
+
+  SecureStorageJournalKeyProvider({FlutterSecureStorage? storage, String? initialKey})
+      : _storage = storage ?? const FlutterSecureStorage(),
+        _cachedKey = initialKey;
+
+  @override
+  String? readKeySync() => _cachedKey;
+
+  Future<String?> loadFromKeystore() async {
+    _cachedKey = await _storage.read(key: _storageKey);
+    return _cachedKey;
+  }
+
+  @override
+  void writeKeySync(String key) {
+    _cachedKey = key;
+    _storage.write(key: _storageKey, value: key);
+  }
+
+  @override
+  void deleteKeySync() {
+    _cachedKey = null;
+    _storage.delete(key: _storageKey);
+  }
+}
+
 /// Authenticated, tamper-evident encrypted file storage using HMAC-SHA256 authenticated envelope.
 /// Protects sensitive offline biometric mutation journals against local tampering or physical extraction.
 class EncryptedFileJournalStorage implements JournalStorage {
   final File file;
   String secretKey;
   final File? keyFile;
+  final JournalKeyProvider? keyProvider;
 
   static String _generateEphemeralSecureKey() {
     final random = Random.secure();
@@ -149,7 +190,23 @@ class EncryptedFileJournalStorage implements JournalStorage {
     return base64UrlEncode(bytes);
   }
 
-  static String _resolveOrGeneratePersistentKey(File journalFile, File? customKeyFile) {
+  static String _resolveOrGeneratePersistentKey(
+    File journalFile,
+    File? customKeyFile,
+    JournalKeyProvider? provider,
+  ) {
+    // 1. Prefer Hardware Keystore Key Provider if available (NEW-19)
+    if (provider != null) {
+      final existingFromProvider = provider.readKeySync();
+      if (existingFromProvider != null && existingFromProvider.length >= 32) {
+        return existingFromProvider;
+      }
+      final newKey = _generateEphemeralSecureKey();
+      provider.writeKeySync(newKey);
+      return newKey;
+    }
+
+    // 2. Custom companion key file (for isolated test harnesses)
     try {
       final kFile = customKeyFile ?? File('${journalFile.path}.key');
       if (kFile.existsSync()) {
@@ -171,10 +228,14 @@ class EncryptedFileJournalStorage implements JournalStorage {
     }
   }
 
-  EncryptedFileJournalStorage(this.file, {String? secretKey, this.keyFile})
-      : secretKey = (secretKey != null && secretKey.isNotEmpty)
+  EncryptedFileJournalStorage(
+    this.file, {
+    String? secretKey,
+    this.keyFile,
+    this.keyProvider,
+  }) : secretKey = (secretKey != null && secretKey.isNotEmpty)
             ? secretKey
-            : _resolveOrGeneratePersistentKey(file, keyFile);
+            : _resolveOrGeneratePersistentKey(file, keyFile, keyProvider);
 
   List<int> _deriveKeyStream(List<int> nonce, int length) {
     final keyBytes = utf8.encode(secretKey);

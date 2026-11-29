@@ -1,7 +1,7 @@
 """
 K² FRS — Delete All First Year Students.
 Only deletes First Year (2026-2030 / 26567T...) students from PostgreSQL.
-All other students (24567T3019 katkam koushik, 24567T0929, etc.) are strictly preserved.
+All other cohorts are strictly preserved.
 """
 
 from pathlib import Path

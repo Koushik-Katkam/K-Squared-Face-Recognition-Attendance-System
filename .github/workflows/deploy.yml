@@ -25,15 +25,15 @@ jobs:
       packages: write
     steps:
       - name: Checkout Source
-        uses: actions/checkout@v7
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@b5ca514310cf82a3acb673af75d24210cfc32c50 # v3.10.0
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -44,7 +44,7 @@ jobs:
           echo "IMAGE_OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
 
       - name: Setup Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
         with:
           python-version: "3.12"
 
@@ -53,7 +53,7 @@ jobs:
 
       # Build & Push Backend API
       - name: Build & Push Backend API Image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c45610b041 # v6.15.0
         with:
           context: ./backend
           file: ./backend/Dockerfile
@@ -64,7 +64,7 @@ jobs:
 
       # Build & Push Vision Worker
       - name: Build & Push Vision Worker Image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c45610b041 # v6.15.0
         with:
           context: ./backend
           file: ./backend/Dockerfile.worker
@@ -75,7 +75,7 @@ jobs:
 
       # Build & Push Admin Console
       - name: Build & Push Admin Console Web Image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@471d1dc4e07e5cdedd4c2171150001c45610b041 # v6.15.0
         with:
           context: ./apps/admin_console
           file: ./apps/admin_console/Dockerfile
@@ -98,18 +98,18 @@ jobs:
         working-directory: apps/teacher_mobile
     steps:
       - name: Checkout Source
-        uses: actions/checkout@v7
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
       - name: Setup Java
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
         with:
           distribution: "temurin"
           java-version: "17"
 
       - name: Setup Flutter SDK
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@f2c4f66bb15b251bf4520938341fe570c256e1a1 # v2.18.0
         with:
           channel: "stable"
           cache: true
@@ -153,10 +153,15 @@ jobs:
           fi
           echo "Release APK generated successfully: $(ls -lh $APK_FILE)"
 
-          # Certificate Verification
-          CERT_INFO=$(keytool -printcert -jarfile "$APK_FILE" 2>/dev/null || true)
-          echo "=== APK Certificate Information ==="
-          echo "$CERT_INFO"
+          # Authoritative apksigner verification (v1, v2, v3, v4 schemes) (NEW-04)
+          APKSIGNER=$(find $ANDROID_HOME/build-tools -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
+            echo "Executing apksigner verification ($APKSIGNER)..."
+            "$APKSIGNER" verify --verbose --print-certs "$APK_FILE"
+          else
+            echo "Falling back to keytool certificate inspection..."
+            keytool -printcert -jarfile "$APK_FILE"
+          fi
 
           if [ -n "${{ secrets.KEYSTORE_BASE64 }}" ]; then
             echo "IS_OFFICIAL_RELEASE=true" >> $GITHUB_ENV
@@ -168,7 +173,7 @@ jobs:
           fi
 
       - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
           name: ${{ env.ARTIFACT_NAME || 'frs-teacher-app-ci-test-build' }}
           path: apps/teacher_mobile/build/app/outputs/flutter-apk/app-release.apk
@@ -201,7 +206,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     steps:
       - name: Checkout Source
-        uses: actions/checkout@v7
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
@@ -233,11 +238,21 @@ jobs:
             echo "HOST_SSH secrets not configured. Skipping SSH docker compose rollout."
           fi
 
-      - name: Log Deployment Pipeline Summary
+      - name: Log Deployment Pipeline Summary & Step Audit
         run: |
           echo "=== K² FRS CD Pipeline Execution Complete ==="
           echo "1. Container images pushed to ghcr.io/${{ github.repository_owner }}"
           echo "2. Android APK compiled and archived in GitHub Artifacts"
+          
+          if [ -z "${{ secrets.DEPLOY_WEBHOOK_URL }}" ] && [ -z "${{ secrets.HOST_SSH_IP }}" ]; then
+            echo "### ⚠️ Deployment Rollout: SKIPPED (Unconfigured Remote Target)" >> $GITHUB_STEP_SUMMARY
+            echo "Container images built and pushed to GHCR, and Android APK verified." >> $GITHUB_STEP_SUMMARY
+            echo "However, neither DEPLOY_WEBHOOK_URL nor HOST_SSH_IP secrets exist in repository." >> $GITHUB_STEP_SUMMARY
+            echo "No live server deployment was executed (NEW-05 disclosure compliant)." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "### ✅ Deployment Rollout: EXECUTED" >> $GITHUB_STEP_SUMMARY
+            echo "Target infrastructure rollout triggered via authorized secrets." >> $GITHUB_STEP_SUMMARY
+          fi
           if [ -n "${{ secrets.DEPLOY_WEBHOOK_URL }}" ] || ([ -n "${{ secrets.HOST_SSH_IP }}" ] && [ -n "${{ secrets.HOST_SSH_KEY }}" ]); then
             echo "3. Remote Infrastructure: Rollout initiated to target host."
           else

@@ -54,6 +54,17 @@ def get_current_user(
 
     user_id = payload.get("user_id") or payload.get("sub")
     email = payload.get("email")
+    payload_role = payload.get("role")
+    payload_dept = payload.get("department_id")
+
+    # Bootstrap RLS context for user lookup under restricted non-superuser roles (NEW-16)
+    set_rls_session_context(
+        db,
+        user_id=str(user_id or ""),
+        role=str(payload_role or "AUTHENTICATING"),
+        department_id=str(payload_dept or ""),
+        bypass_rls=False,
+    )
 
     user = None
     if user_id:
@@ -100,6 +111,16 @@ def get_optional_current_user(
 
         user_id = payload.get("user_id") or payload.get("sub")
         email = payload.get("email")
+        payload_role = payload.get("role")
+        payload_dept = payload.get("department_id")
+
+        set_rls_session_context(
+            db,
+            user_id=str(user_id or ""),
+            role=str(payload_role or "AUTHENTICATING"),
+            department_id=str(payload_dept or ""),
+            bypass_rls=False,
+        )
 
         user = None
         if user_id:

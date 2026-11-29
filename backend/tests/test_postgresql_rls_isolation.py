@@ -153,3 +153,36 @@ def test_non_superuser_nobyppassrls_department_isolation():
             conn.execute(text("SET LOCAL app.bypass_rls = 'on'"))
             conn.execute(text("DELETE FROM attendance_sessions WHERE id IN ('rls-ses-cse', 'rls-ses-ece', 'rls-ses-cross-ins')"))
         engine.dispose()
+
+
+def test_rls_context_persists_across_commit():
+    """Verify SQLAlchemy after_begin listener re-applies RLS settings across session.commit() (NEW-17)."""
+    from app.core.database import set_rls_session_context
+    engine = create_engine(_pg_url())
+    SessionLocal = sessionmaker(bind=engine)
+    session = SessionLocal()
+    try:
+        set_rls_session_context(
+            session,
+            user_id="test-user-commit",
+            role="FACULTY",
+            department_id="dept-persists-test",
+            bypass_rls=False,
+        )
+
+        val1 = session.execute(text("SELECT current_setting('app.current_department_id', true)")).scalar()
+        assert val1 == "dept-persists-test"
+
+        # Explicit commit ending initial transaction
+        session.commit()
+
+        # In a new transaction on the same session, listener re-applies RLS settings
+        val2 = session.execute(text("SELECT current_setting('app.current_department_id', true)")).scalar()
+        assert val2 == "dept-persists-test", "RLS context lost across session.commit()!"
+
+        role_val = session.execute(text("SELECT current_setting('app.current_role', true)")).scalar()
+        assert role_val == "FACULTY"
+    finally:
+        session.close()
+        engine.dispose()
+
