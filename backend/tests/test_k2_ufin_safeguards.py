@@ -9,6 +9,9 @@ import sys
 from PIL import Image
 import pytest
 
+torch = pytest.importorskip("torch")
+torchvision = pytest.importorskip("torchvision")
+
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "research" / "k2_ufin"))
 
