@@ -326,6 +326,15 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   SweepFrame? get _currentFrame =>
       _sweepFrames.isNotEmpty && _activeFrameIndex < _sweepFrames.length ? _sweepFrames[_activeFrameIndex] : null;
 
+  String _offlineOfferingId() {
+    final offering = ref.read(sessionProvider).selectedOffering;
+    final id = offering?['id'] ?? offering?['offeringId'];
+    if (id is! String || id.trim().isEmpty) {
+      throw StateError('Select a course offering before using offline recognition.');
+    }
+    return id;
+  }
+
   Future<void> _loadEnrolledGalleryCount() async {
     try {
       final students = await ref.read(apiProvider).getDemoEnrolledStudents(
@@ -345,6 +354,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     // Fallback: Read directly from Phone Local SQLite Database in Mobile RAM
     try {
       final localStudents = await LocalDatabaseService().getLocalEnrolledStudents(
+        packId: _offlineOfferingId(),
         departmentCode: _selectedDepartment,
         academicYear: _selectedYear,
         modelNamespace: OnDeviceVisionService.resolveNamespace(_selectedModel),
@@ -517,6 +527,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       // Laptop backend is offline -> Run 100% on-device vision pipeline on mobile processors and RAM
       try {
         final localResult = await OnDeviceVisionService().analyzeFrameLocally(
+          packId: _offlineOfferingId(),
           imageBytes: frame.bytes,
           filename: frame.name,
           modelId: _selectedModel,

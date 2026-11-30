@@ -407,14 +407,14 @@ class _CommitReceiptScreenState extends ConsumerState<CommitReceiptScreen> {
                       onPressed: () async {
                         setState(() => _isCommitting = true);
                         final synced = await ref.read(sessionProvider.notifier).syncOfflineJournal();
-                        setState(() => _isCommitting = false);
                         if (context.mounted) {
+                          setState(() => _isCommitting = false);
                           ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(
                               content: Text(
                                 synced > 0
                                     ? 'Synchronized with control plane. Receipt issued.'
-                                    : 'Server still unreachable. Change remains safely in offline journal.',
+                                    : 'No new receipt. Check the offline journal and review status.',
                               ),
                             ),
                           );

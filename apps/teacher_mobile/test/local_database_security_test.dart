@@ -111,23 +111,27 @@ void main() {
       );
       final studentSql = studentSpec['sql'] as String;
       expect(studentSql, contains('JOIN class_packs cp ON s.pack_id = cp.id'));
-      expect(studentSql, contains('cp.expires_at IS NOT NULL'));
+      expect(studentSql, contains("julianday(cp.expires_at) > julianday('now')"));
       expect(studentSql, contains('cp.owner_account_id = ?'));
       expect(studentSql, contains('s.owner_account_id = ?'));
       expect(studentSql.contains('IS NULL OR'), isFalse);
 
       final vecSpec = LocalDatabaseService.buildVectorMatchQuerySpec(
         namespace: 'sface_128d_v1',
+        packId: 'course-1',
         academicYear: '2026-2027',
         activeAccountId: 'fac-123',
       );
       final vecSql = vecSpec['sql'] as String;
       expect(vecSql, contains('JOIN class_packs cp ON s.pack_id = cp.id'));
-      expect(vecSql, contains('cp.expires_at IS NOT NULL'));
+      expect(vecSql, contains("julianday(cp.expires_at) > julianday('now')"));
       expect(vecSql, contains('cp.owner_account_id = ?'));
       expect(vecSql, contains('s.owner_account_id = ?'));
+      expect(vecSql, contains('e.pack_id = s.pack_id'));
+      expect(vecSql, contains('cp.embedding_namespace = e.namespace'));
+      expect(vecSql, contains('s.pack_id = ?'));
       expect(vecSql.contains('IS NULL OR'), isFalse);
-      expect(vecSpec['args'], equals(['sface_128d_v1', '2026-2027', 'fac-123', 'fac-123']));
+      expect(vecSpec['args'], equals(['sface_128d_v1', 'fac-123', 'fac-123', 'course-1', '2026-2027']));
     });
   });
 }

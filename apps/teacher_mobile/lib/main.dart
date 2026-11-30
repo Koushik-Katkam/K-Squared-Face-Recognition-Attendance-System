@@ -1,4 +1,7 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'core/network/android_background_sync.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/database/local_database_service.dart';
 import 'core/network/offline_sync_journal.dart';
@@ -22,6 +25,7 @@ void main() async {
 
   JournalKeyProvider? keyProviderInstance;
   try {
+    OfflineSyncJournal.useApplicationDirectory(await getApplicationSupportDirectory());
     keyProviderInstance = await SecureStorageJournalKeyProvider.create();
   } catch (e) {
     debugPrint('[Main] Hardware keystore initialization notice: $e');
@@ -39,6 +43,36 @@ void main() async {
   );
 }
 
+/// Android starts this entrypoint in a headless engine only while the UI
+/// engine is absent. Server-side authorization is repeated for every replay.
+@pragma('vm:entry-point')
+Future<void> syncAttendanceInBackground() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  ProviderContainer? container;
+  var retry = false;
+  try {
+    final api = await AndroidBackgroundSync.readSession();
+    if (api != null) {
+      OfflineSyncJournal.useApplicationDirectory(await getApplicationSupportDirectory());
+      final key = await SecureStorageJournalKeyProvider.create();
+      container = ProviderContainer(overrides: [
+        apiProvider.overrideWithValue(api),
+        journalKeyProvider.overrideWithValue(key),
+      ]);
+      final journal = container.read(offlineSyncJournalProvider);
+      if (!journal.isStorageAvailable) throw StateError('Offline journal requires recovery');
+      await container.read(sessionProvider.notifier).syncOfflineJournal();
+      retry = api.authToken != null && journal.getPendingMutationsForAccount(api.currentUserId!).isNotEmpty;
+    }
+  } catch (e) {
+    retry = true;
+    debugPrint('[BackgroundSync] Journal replay deferred (${e.runtimeType}).');
+  } finally {
+    container?.dispose();
+    await AndroidBackgroundSync.channel.invokeMethod<void>('finished', retry);
+  }
+}
+
 class FrsTeacherApp extends ConsumerStatefulWidget {
   final String? initialRecoveryError;
   const FrsTeacherApp({super.key, this.initialRecoveryError});
@@ -54,6 +88,20 @@ class _FrsTeacherAppState extends ConsumerState<FrsTeacherApp> {
   void initState() {
     super.initState();
     _requiresRecovery = widget.initialRecoveryError != null;
+    if (Platform.isAndroid) {
+      AndroidBackgroundSync.channel.setMethodCallHandler((call) async {
+        if (call.method == 'run' && !_requiresRecovery && ref.read(authProvider).isAuthenticated) {
+          await ref.read(sessionProvider.notifier).syncOfflineJournal();
+        }
+        return null;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    if (Platform.isAndroid) AndroidBackgroundSync.channel.setMethodCallHandler(null);
+    super.dispose();
   }
 
   @override

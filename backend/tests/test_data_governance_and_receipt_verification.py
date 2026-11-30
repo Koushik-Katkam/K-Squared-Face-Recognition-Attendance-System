@@ -542,6 +542,13 @@ def test_biometric_physical_purge_on_consent_revocation_and_graduation(db_sessio
         correlation_id="corr-revoke-test",
     )
 
+    mock_delete.assert_not_called()
+    db_session.commit()
+    queued = db_session.query(BiometricDeletionRecord).filter_by(target_id=submission.id).one()
+    assert queued.status == "PENDING"
+    assert queued.storage_path == fake_photo_url
+    assert queued.attempt_count == 0
+    GovernanceService.process_pending_biometric_deletions(db_session)
     db_session.refresh(profile)
     db_session.refresh(submission)
     assert profile.is_active is False
@@ -595,7 +602,10 @@ def test_biometric_physical_purge_on_consent_revocation_and_graduation(db_sessio
     assert student.lifecycle_status == StudentLifecycleStatus.GRADUATED
     assert student.is_active is False
     assert submission.status == EnrollmentSubmissionStatus.WITHDRAWN
-    assert submission.photo_storage_path.startswith("[PENDING_PURGE_RETRY_LIFECYCLE_GRADUATED")
+    assert submission.photo_storage_path.startswith("[PENDING_PURGE_")
+    mock_delete.assert_not_called()
+    db_session.commit()
+    assert GovernanceService.process_pending_biometric_deletions(db_session)["failed"] == 1
 
     del_rec_retry = db_session.query(BiometricDeletionRecord).filter(
         BiometricDeletionRecord.target_id == submission.id,
@@ -680,3 +690,67 @@ def test_biometric_deletion_summary_and_process_endpoints(db_session, seed_data)
 
 
 
+
+def test_replaced_deletion_claim_cannot_confirm_storage(db_session, seed_data, monkeypatch):
+    from sqlalchemy import update
+
+    job = BiometricDeletionRecord(
+        target_type="RAW_FRAME", target_id="test-frame", storage_path="test-path", roll_number="N/A",
+    )
+    db_session.add(job)
+    db_session.commit()
+
+    def reclaim_while_storage_call_runs(path):
+        assert path == "test-path"
+        db_session.refresh(job)
+        assert job.status == "CLAIMED"
+        assert job.claim_token
+        db_session.execute(update(BiometricDeletionRecord).where(
+            BiometricDeletionRecord.id == job.id,
+        ).values(claim_token="replacement-token"))
+        db_session.commit()
+        return True, 12, None
+
+    monkeypatch.setattr(GovernanceService, "_perform_physical_storage_deletion", reclaim_while_storage_call_runs)
+    result = GovernanceService.process_pending_biometric_deletions(db_session)
+    assert result == {"processed": 1, "confirmed": 0, "failed": 0, "freed_bytes": 0}
+    db_session.refresh(job)
+    assert job.status == "CLAIMED" and job.claim_token == "replacement-token"
+    assert job.confirmed_deleted_at is None
+
+
+def test_interrupted_deletion_reclaims_same_locator_after_lease(db_session, monkeypatch):
+    from datetime import timedelta
+    from app.services.governance_service import utc_now
+
+    job = BiometricDeletionRecord(
+        target_type="RAW_FRAME", target_id="interrupted-frame", storage_path="original-path", roll_number="N/A",
+    )
+    db_session.add(job)
+    db_session.commit()
+    calls = []
+
+    def interrupt_after_claim(path):
+        calls.append(path)
+        raise RuntimeError("Interrupted before completion")
+
+    monkeypatch.setattr(GovernanceService, "_perform_physical_storage_deletion", interrupt_after_claim)
+    with pytest.raises(RuntimeError, match="Interrupted"):
+        GovernanceService.process_pending_biometric_deletions(db_session)
+    db_session.rollback()
+    db_session.refresh(job)
+    assert job.claim_token and job.attempt_count == 1 and job.status == "CLAIMED"
+    assert GovernanceService.process_pending_biometric_deletions(db_session)["processed"] == 0
+
+    job.updated_at = utc_now() - timedelta(minutes=6)
+    db_session.commit()
+
+    def confirm_on_retry(path):
+        calls.append(path)
+        return True, 0, None
+
+    monkeypatch.setattr(GovernanceService, "_perform_physical_storage_deletion", confirm_on_retry)
+    assert GovernanceService.process_pending_biometric_deletions(db_session)["confirmed"] == 1
+    db_session.refresh(job)
+    assert calls == ["original-path", "original-path"]
+    assert job.status == "CONFIRMED" and job.claim_token is None and job.attempt_count == 2

@@ -288,7 +288,7 @@ def test_enrollment_resubmission_updates_pending(db_session: Session, seed_data)
     assert "already been approved" in str(exc_info.value.message)
 
 
-def test_enrollment_photo_access_control(client: TestClient, db_session: Session, seed_data, admin_headers):
+def test_enrollment_photo_access_control(client: TestClient, db_session: Session, seed_data, admin_headers, monkeypatch):
     """SEC-01: Anonymous and unauthorized users must not be permitted to fetch enrollment photographs."""
     import uuid
     sub = EnrollmentSubmission(
@@ -329,6 +329,12 @@ def test_enrollment_photo_access_control(client: TestClient, db_session: Session
         follow_redirects=False,
     )
     assert stud_resp.status_code == 403
+
+    # Keep the authorized redirect test independent of external DNS.
+    import socket
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+    ])
 
     # 3. Admin role -> 307 redirect
     admin_resp = client.get(

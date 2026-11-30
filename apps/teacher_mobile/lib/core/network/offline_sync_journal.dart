@@ -159,8 +159,6 @@ abstract class JournalKeyProvider {
   Future<void> writeKey(String key);
   Future<void> deleteKey();
   String? readKeySync();
-  void writeKeySync(String key);
-  void deleteKeySync();
 }
 
 /// Keystore/SecureStorage-backed key provider storing journal encryption keys in
@@ -175,9 +173,14 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
         _cachedKey = initialKey;
 
   static Future<SecureStorageJournalKeyProvider> create({FlutterSecureStorage? storage}) async {
-    final s = storage ?? const FlutterSecureStorage();
+    final provider = SecureStorageJournalKeyProvider(storage: storage);
+    await provider.initialize();
+    return provider;
+  }
+
+  Future<void> initialize() async {
     try {
-      var key = await s.read(key: _storageKey);
+      var key = await _storage.read(key: _storageKey);
       if (key == null || key.length < 32) {
         final existingJournal = OfflineSyncJournal.defaultJournalFile();
         if (existingJournal.existsSync() && existingJournal.lengthSync() > 0) {
@@ -186,15 +189,20 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
           );
         }
         key = EncryptedFileJournalStorage.generateEphemeralSecureKey();
-        await s.write(key: _storageKey, value: key);
+        await writeKey(key);
       }
-      return SecureStorageJournalKeyProvider(storage: s, initialKey: key);
+      _cachedKey = key;
     } catch (e) {
       debugPrint('SecureStorageJournalKeyProvider.create secure storage access error: $e');
       throw SecureStorageUnavailableException(
         'Failed to initialize journal encryption key from Android Keystore / iOS Keychain: $e',
       );
     }
+  }
+
+  Future<bool> isKeyMissing() async {
+    final key = await _storage.read(key: _storageKey);
+    return key == null || key.length < 32;
   }
 
   @override
@@ -221,22 +229,13 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
   }
 
   @override
-  void writeKeySync(String key) {
-    _cachedKey = key;
-    try {
-      _storage.write(key: _storageKey, value: key).catchError((e) {
-        debugPrint('Secure storage writeKeySync error: $e');
-      });
-    } catch (e) {
-      debugPrint('Secure storage writeKeySync synchronous error: $e');
-    }
-  }
-
-  @override
   Future<void> writeKey(String key) async {
-    _cachedKey = key;
     try {
       await _storage.write(key: _storageKey, value: key);
+      if (await _storage.read(key: _storageKey) != key) {
+        throw const SecureStorageUnavailableException('Journal key read-back verification failed.');
+      }
+      _cachedKey = key;
     } catch (e) {
       debugPrint('Secure storage writeKey error: $e');
       throw SecureStorageUnavailableException('Failed to persist journal key to hardware keystore: $e');
@@ -244,24 +243,12 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
   }
 
   @override
-  void deleteKeySync() {
-    _cachedKey = null;
-    try {
-      _storage.delete(key: _storageKey).catchError((e) {
-        debugPrint('Secure storage deleteKeySync error: $e');
-      });
-    } catch (e) {
-      debugPrint('Secure storage deleteKeySync synchronous error: $e');
-    }
-  }
-
-  @override
   Future<void> deleteKey() async {
-    _cachedKey = null;
     try {
       await _storage.delete(key: _storageKey);
+      _cachedKey = null;
     } catch (e) {
-      debugPrint('Secure storage deleteKey error: $e');
+      throw SecureStorageUnavailableException('Failed to delete journal key from hardware keystore: $e');
     }
   }
 }
@@ -300,9 +287,9 @@ class EncryptedFileJournalStorage implements JournalStorage {
           'Encrypted journal exists on disk but hardware keystore returned no key. Refusing to generate temporary key to prevent unrecoverable data state.',
         );
       }
-      final newKey = generateEphemeralSecureKey();
-      provider.writeKeySync(newKey);
-      return newKey;
+      throw const SecureStorageUnavailableException(
+        'Initialize and persist the journal key before opening encrypted storage.',
+      );
     }
 
     // 2. Custom companion key file strictly when explicitly requested
@@ -493,10 +480,25 @@ class OfflineSyncJournal extends ChangeNotifier {
   static const int maxQueueCapacity = 500; // Bounded storage (20-N005)
   static const int maxRetryAttempts = 5;
 
+  static Directory _directory = Directory('.kucet_offline');
+
+  static void useApplicationDirectory(Directory supportDirectory) {
+    final dir = Directory('${supportDirectory.path}/.kucet_offline');
+    final legacy = File('.kucet_offline/kucet_offline_journal.enc');
+    final target = File('${dir.path}/kucet_offline_journal.enc');
+    if (legacy.absolute.path != target.absolute.path && legacy.existsSync()) {
+      if (target.existsSync()) {
+        throw const JournalStorageException('Two offline journals require recovery.');
+      }
+      dir.createSync(recursive: true);
+      legacy.renameSync(target.path);
+    }
+    _directory = dir;
+  }
+
   static File defaultJournalFile({String? filename}) {
     final name = filename ?? 'kucet_offline_journal.enc';
-    final directory = Directory('.kucet_offline');
-    return File('${directory.path}/$name');
+    return File('${_directory.path}/$name');
   }
 
   final Map<String, QueuedMutation> _queue = {};
@@ -600,6 +602,10 @@ class OfflineSyncJournal extends ChangeNotifier {
         .toList();
   }
 
+  List<QueuedMutation> getFailedMutationsForAccount(String accountId) => _queue.values
+      .where((m) => m.accountId == accountId && m.status == MutationSyncStatus.failedTerminal)
+      .toList();
+
   /// Computes exponential backoff with jitter in milliseconds (20-N012).
   int calculateBackoffMs(int attemptCount, {int baseMs = 500, int maxMs = 30000}) {
     if (attemptCount <= 0) return 0;
@@ -611,14 +617,21 @@ class OfflineSyncJournal extends ChangeNotifier {
   }
 
   /// Mark mutation as successfully synced and update sync timestamp (20-N007, 20-N015).
-  void markSynced(String mutationId) {
+  bool markSynced(String mutationId) {
     final mutation = _queue[mutationId];
     if (mutation != null) {
+      final previous = mutation.status;
       mutation.status = MutationSyncStatus.synced;
+      if (!_persist()) {
+        mutation.status = previous;
+        notifyListeners();
+        return false;
+      }
       _lastSuccessfulSyncAt = DateTime.now();
-      _persist();
       notifyListeners();
+      return true;
     }
+    return false;
   }
 
   /// Mark mutation as failed with error details (20-N005, 20-N012).

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:frs_teacher_app/core/network/offline_sync_journal.dart';
 
 void main() {
@@ -345,13 +346,27 @@ void main() {
       }
     });
 
-    test('EncryptedFileJournalStorage with JournalKeyProvider isolates key from disk (NEW-19)', () {
+    test('Journal key cache changes only after durable key operations succeed', () async {
+      final store = _RejectingHardwareStorage();
+      final original = EncryptedFileJournalStorage.generateEphemeralSecureKey();
+      final provider = SecureStorageJournalKeyProvider(storage: store, initialKey: original);
+      await expectLater(provider.writeKey(EncryptedFileJournalStorage.generateEphemeralSecureKey()),
+          throwsA(isA<SecureStorageUnavailableException>()));
+      expect(provider.readKeySync(), original);
+      await expectLater(provider.deleteKey(), throwsA(isA<SecureStorageUnavailableException>()));
+      expect(provider.readKeySync(), original);
+    });
+
+    test('EncryptedFileJournalStorage with JournalKeyProvider isolates key from disk (NEW-19)', () async {
       final tempDir = Directory.systemTemp.createTempSync('k2_key_provider_test_');
       try {
         final journalFile = File('${tempDir.path}/secure_journal.dat');
 
         // Test in-memory provider implementation
         final mockProvider = _MockJournalKeyProvider();
+        expect(() => EncryptedFileJournalStorage(journalFile, keyProvider: mockProvider),
+            throwsA(isA<SecureStorageUnavailableException>()));
+        await mockProvider.writeKey(EncryptedFileJournalStorage.generateEphemeralSecureKey());
         final storage1 = EncryptedFileJournalStorage(journalFile, keyProvider: mockProvider);
         final journal1 = OfflineSyncJournal(storage: storage1);
 
@@ -388,6 +403,11 @@ void main() {
   });
 }
 
+class _RejectingHardwareStorage implements FlutterSecureStorage {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => throw StateError('Hardware unavailable');
+}
+
 class _MockJournalKeyProvider implements JournalKeyProvider {
   String? storedKey;
 
@@ -398,18 +418,8 @@ class _MockJournalKeyProvider implements JournalKeyProvider {
   Future<String?> readKey() async => storedKey;
 
   @override
-  void writeKeySync(String key) {
-    storedKey = key;
-  }
-
-  @override
   Future<void> writeKey(String key) async {
     storedKey = key;
-  }
-
-  @override
-  void deleteKeySync() {
-    storedKey = null;
   }
 
   @override

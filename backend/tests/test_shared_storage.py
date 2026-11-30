@@ -111,6 +111,8 @@ def test_worker_fails_gracefully_when_frame_storage_file_missing(db_session: Ses
     db_session.add(job)
     db_session.flush()
 
+    from app.services.queue_service import QueueService
     worker = VisionWorker(worker_id="test_worker")
+    [claimed] = QueueService.claim_jobs(db_session, worker_id="test_worker", limit=1)
     with pytest.raises(FileNotFoundError, match="Frame image not found at storage path"):
-        worker.execute_job(db_session, job)
+        worker.execute_job(db_session, claimed, claimed.lease_token)

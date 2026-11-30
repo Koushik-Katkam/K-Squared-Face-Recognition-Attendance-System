@@ -281,9 +281,9 @@ def test_postgresql_skip_locked_concurrent_job_claims_have_zero_overlap(pg_migra
         assert set(worker_a_ids) | set(worker_b_ids) == seeded_ids
 
         # Renew heartbeat & mark jobs completed on Worker A and B
-        assert QueueService.heartbeat(session_a, worker_a_ids[0], "worker-alpha") is True
-        QueueService.complete_job(session_a, worker_a_ids[0], "worker-alpha", success=True)
-        QueueService.complete_job(session_a, worker_a_ids[1], "worker-alpha", success=True)
+        assert QueueService.heartbeat(session_a, worker_a_ids[0], "worker-alpha", jobs_a[0].lease_token) is True
+        QueueService.complete_job(session_a, worker_a_ids[0], "worker-alpha", success=True, lease_token=jobs_a[0].lease_token)
+        QueueService.complete_job(session_a, worker_a_ids[1], "worker-alpha", success=True, lease_token=jobs_a[1].lease_token)
         session_a.commit()
         session_b.commit()
     finally:
@@ -472,3 +472,145 @@ def test_postgresql_department_isolation_and_duplicate_attendance_constraint(pg_
         assert "uq_attendance_ledger_unit_student" in str(exc_info.value)
         db.rollback()
     engine.dispose()
+
+
+def test_postgresql_reclaimed_job_rejects_prior_generation(pg_migrated_db_url):
+    engine = create_engine(pg_migrated_db_url)
+    sessions = sessionmaker(bind=engine)
+    try:
+        with sessions() as seed:
+            _, _, _, _, jobs = _create_minimal_session_and_frames(seed, frame_count=1)
+            job = jobs[0]
+            job.created_at = datetime(2000, 1, 1, tzinfo=timezone.utc)
+            job_id = job.id
+            seed.commit()
+
+        with sessions() as original, sessions() as replacement:
+            [first] = QueueService.claim_jobs(original, "shared-worker-id", limit=1)
+            assert first.id == job_id
+            first_token = first.lease_token
+            first.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            original.commit()
+
+            [second] = QueueService.claim_jobs(replacement, "shared-worker-id", limit=1)
+            assert second.id == job_id
+            second_token = second.lease_token
+            assert second_token and second_token != first_token
+            replacement.commit()
+
+            assert not QueueService.heartbeat(original, job_id, "shared-worker-id", first_token)
+            with pytest.raises(ValueError, match="stale or fenced"):
+                QueueService.complete_job(original, job_id, "shared-worker-id", True, lease_token=first_token)
+            with pytest.raises(ValueError, match="stale or fenced"):
+                QueueService.record_job_failure(
+                    original, job_id, "delayed failure", worker_id="shared-worker-id", lease_token=first_token,
+                )
+            original.rollback()
+            QueueService.complete_job(replacement, job_id, "shared-worker-id", True, lease_token=second_token)
+            replacement.commit()
+            assert original.get(VisionJob, job_id).status == JobState.SUCCEEDED
+    finally:
+        engine.dispose()
+
+
+def test_student_withdrawal_and_worker_purge_under_runtime_roles(pg_migrated_db_url, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.orm import Session
+    from app.core.config import settings
+    from app.core.database import get_db, set_rls_session_context
+    from app.core.security import create_access_token
+    from app.domain.models.student import BiometricDeletionRecord, EnrollmentProfile, EnrollmentSubmission
+    from app.domain.models.model_registry import ModelArtifact
+    from app.main import create_application
+    from app.services.governance_service import GovernanceService
+
+    base_url = make_url(pg_migrated_db_url)
+    owner = create_engine(base_url)
+    app_engine = create_engine(base_url.set(username="k2_app", password=os.environ["APP_DB_PASSWORD"]))
+    worker_engine = create_engine(base_url.set(username="k2_worker", password=os.environ["APP_DB_WORKER_PASSWORD"]))
+    monkeypatch.setattr(settings, "STORAGE_DIR", str(tmp_path))
+    asset = tmp_path / "synthetic-fixture.bin"
+    asset.write_bytes(b"synthetic-test-locator")
+
+    try:
+        with Session(owner) as db:
+            _, _, _, student, _ = _create_minimal_session_and_frames(db, frame_count=0)
+            student_id = student.id
+            actor = User(email=f"{student_id}@example.invalid", hashed_password="unused",
+                         role=UserRole.STUDENT, student_id=student.id)
+            model = ModelArtifact(name="fixture", task="RECOGNITION", source_uri="fixture",
+                                  source_revision="test", sha256_hash=uuid.uuid4().hex * 2,
+                                  code_license="fixture", weight_license="fixture", data_provenance="synthetic",
+                                  input_width=1, input_height=1, embedding_dimension=1)
+            db.add_all([actor, model])
+            db.flush()
+            profile = EnrollmentProfile(student_id=student.id, model_artifact_id=model.id,
+                                        embedding_namespace="fixture", embedding_dimension=1, vector_data=[1.0])
+            portrait = EnrollmentSubmission(roll_number=student.roll_number, full_name="Fixture",
+                                            institutional_email=actor.email, department="Fixture",
+                                            academic_year="2026", photo_storage_path=str(asset),
+                                            photo_sha256="0" * 64, photo_mime="image/jpeg", consent_acknowledged=True)
+            db.add_all([profile, portrait])
+            db.commit()
+            portrait_id, profile_id = portrait.id, profile.id
+            token = create_access_token(actor.email, "STUDENT", {"user_id": actor.id})
+
+        def runtime_db():
+            with Session(app_engine) as session:
+                yield session
+                session.commit()
+
+        app = create_application()
+        app.dependency_overrides[get_db] = runtime_db
+        response = TestClient(app).post("/api/v1/governance/consent", json={
+            "student_id": student_id, "consent_active": False, "reason": "Withdrawing for fixture test",
+        }, headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["biometric_consent_active"] is False
+        assert asset.exists()
+        with Session(owner) as db:
+            assert db.get(EnrollmentProfile, profile_id).vector_data == []
+            job = db.scalars(select(BiometricDeletionRecord).where(
+                BiometricDeletionRecord.target_id == portrait_id,
+            )).one()
+            assert job.status == "PENDING"
+            job_id = job.id
+
+        # Worker A is paused during storage I/O. Expire its committed claim,
+        # let worker B complete recovery, then return A's obsolete failure.
+        physical_delete = GovernanceService._perform_physical_storage_deletion
+        claim_tokens = []
+        def reclaim_and_delete(path):
+            with Session(worker_engine) as second:
+                set_rls_session_context(second, user_id="recovery-worker", role="WORKER")
+                pending = second.get(BiometricDeletionRecord, job_id)
+                claim_tokens.append(pending.claim_token)
+                pending.updated_at = datetime.now(timezone.utc) - timedelta(minutes=6)
+                second.commit()
+
+                def delete_under_new_claim(locator):
+                    second.refresh(pending)
+                    claim_tokens.append(pending.claim_token)
+                    return physical_delete(locator)
+
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(GovernanceService, "_perform_physical_storage_deletion", delete_under_new_claim)
+                    assert GovernanceService.process_pending_biometric_deletions(second, record_ids=[job_id])["confirmed"] == 1
+            return False, 0, "Late result from original worker"
+
+        monkeypatch.setattr(GovernanceService, "_perform_physical_storage_deletion", reclaim_and_delete)
+        with Session(worker_engine) as db:
+            set_rls_session_context(db, user_id="withdrawal-test-worker", role="WORKER")
+            outcome = GovernanceService.process_pending_biometric_deletions(db, record_ids=[job_id])
+            assert outcome["processed"] == 1 and outcome["failed"] == outcome["confirmed"] == 0
+            assert db.scalar(text("SELECT current_user")) == "k2_worker"
+        assert all(claim_tokens) and len(set(claim_tokens)) == 2
+        assert not asset.exists()
+        with Session(owner) as db:
+            assert db.get(BiometricDeletionRecord, job_id).status == "CONFIRMED"
+            assert db.get(EnrollmentSubmission, portrait_id).photo_storage_path.startswith("[CONFIRMED_PURGED_")
+    finally:
+        owner.dispose()
+        app_engine.dispose()
+        worker_engine.dispose()

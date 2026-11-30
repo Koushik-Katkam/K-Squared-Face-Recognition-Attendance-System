@@ -30,37 +30,34 @@ def admin_server():
     node_bin = "node"
     next_cli = os.path.join("node_modules", "next", "dist", "bin", "next")
 
-    proc = subprocess.Popen(
-        [node_bin, next_cli, "start", "-p", str(TEST_PORT)],
-        cwd=ADMIN_CONSOLE_DIR,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    # Poll server readiness
-    ready = False
-    start_time = time.time()
-    while time.time() - start_time < 20.0:
+    with tempfile.TemporaryFile(mode="w+b") as server_log:
+        proc = subprocess.Popen(
+            [node_bin, next_cli, "start", "--hostname", "127.0.0.1", "-p", str(TEST_PORT)],
+            cwd=ADMIN_CONSOLE_DIR,
+            stdout=server_log,
+            stderr=subprocess.STDOUT,
+        )
         try:
-            with urllib.request.urlopen(f"{BASE_URL}/", timeout=2.0) as resp:
-                if resp.status == 200:
-                    ready = True
-                    break
-        except Exception:
-            time.sleep(0.5)
+            deadline = time.monotonic() + 20
+            while proc.poll() is None and time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"{BASE_URL}/", timeout=2) as resp:
+                        if resp.status == 200:
+                            break
+                except OSError:
+                    time.sleep(0.5)
+            else:
+                server_log.seek(0)
+                pytest.fail(f"Next.js server startup failed: {server_log.read().decode(errors='replace')}")
 
-    if not ready:
-        proc.terminate()
-        stdout, stderr = proc.communicate(timeout=5.0)
-        pytest.fail(f"Next.js test server failed to start within 20s. Stderr: {stderr.decode('utf-8', errors='ignore')}")
-
-    yield BASE_URL
-
-    proc.terminate()
-    try:
-        proc.wait(timeout=5.0)
-    except Exception:
-        proc.kill()
+            yield BASE_URL
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 @pytest.fixture(scope="session")

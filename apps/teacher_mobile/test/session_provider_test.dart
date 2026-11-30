@@ -8,6 +8,8 @@ import 'package:frs_teacher_app/data/models/domain_contracts.dart';
 import 'fixtures/mock_test_candidates.dart';
 
 class MockServerSuccessApiService extends FrsApiService {
+  MockServerSuccessApiService() : super(currentUserId: 'FAC-KUCET-001', authToken: 'test-token');
+
   @override
   Future<String?> createSession({
     required String offeringId,
@@ -278,6 +280,7 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           apiProvider.overrideWithValue(MockServerOfflineCommitFailureApiService()),
+          offlineSyncJournalProvider.overrideWith((ref) => OfflineSyncJournal()),
         ],
       );
       addTearDown(container.dispose);
@@ -433,7 +436,13 @@ void main() {
         expect(initialRestartState.candidates, isEmpty);
 
         // 3. Perform background offline synchronization on restart
-        final syncedCount = await notifier2.syncOfflineJournal();
+        recordingApi.currentUserId = 'different-account';
+        expect(await notifier2.syncOfflineJournal(), 0);
+        expect(recordingApi.capturedCandidates, isNull);
+        recordingApi.currentUserId = 'FAC-KUCET-001';
+        final replay = notifier2.syncOfflineJournal();
+        expect(identical(replay, notifier2.syncOfflineJournal()), isTrue);
+        final syncedCount = await replay;
         expect(syncedCount, 1);
 
         // Verify server received restored candidates from queued payload, NOT empty in-memory list

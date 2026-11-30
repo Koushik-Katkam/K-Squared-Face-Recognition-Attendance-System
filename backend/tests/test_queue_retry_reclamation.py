@@ -67,6 +67,7 @@ def test_retryable_failure_reclaimed_after_backoff(db_session: Session, seed_dat
         job_id=job.id,
         worker_id="worker-1",
         success=False,
+        lease_token=claimed[0].lease_token,
         error_message="Transient GPU memory spike",
     )
     assert failed_job.status == JobState.RETRYABLE_FAILURE
@@ -94,6 +95,7 @@ def test_retryable_failure_reclaimed_after_backoff(db_session: Session, seed_dat
         job_id=job.id,
         worker_id="worker-2",
         success=False,
+        lease_token=reclaimed[0].lease_token,
         error_message="Second transient error",
     )
     reclaimed[0].lease_expires_at = utc_now() - timedelta(seconds=1)
@@ -108,6 +110,7 @@ def test_retryable_failure_reclaimed_after_backoff(db_session: Session, seed_dat
         job_id=job.id,
         worker_id="worker-3",
         success=False,
+        lease_token=reclaimed_3[0].lease_token,
         error_message="Permanent third failure",
     )
     assert terminal_job.status == JobState.TERMINAL_FAILURE

@@ -88,6 +88,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
     final journal = ref.watch(offlineSyncJournalProvider);
     final sessionState = ref.watch(sessionProvider);
     final auth = ref.watch(authProvider);
+    final accountPending = auth.userId == null
+        ? 0
+        : journal.getPendingMutationsForAccount(auth.userId!).length;
+    final failed = journal.getFailedMutationsForAccount(auth.userId ?? '');
     final facultyDisplayName = auth.email ?? 'Faculty Member';
     final facultyDisplayDesignation = 'Faculty & Academic Instructor';
     final facultyDisplayDept = auth.role != null ? '${auth.role} Access' : 'Department Faculty';
@@ -590,8 +594,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                   ),
                 ],
 
+                for (final mutation in failed)
+                  ListTile(
+                    leading: const Icon(Icons.report_problem_outlined),
+                    title: Text('Attendance needs review · ${mutation.sessionId}'),
+                    subtitle: Text(mutation.lastErrorMessage ?? 'Synchronization attempts exhausted.'),
+                  ),
+
                 // Offline Sync Pending / Retry Banner
-                if (journal.pendingCount > 0) ...[
+                if (accountPending > 0) ...[
                   const SizedBox(height: 16),
                   Container(
                     width: double.infinity,
@@ -616,7 +627,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '${journal.pendingCount} Pending Offline Mutation(s)',
+                                '$accountPending Pending Offline Mutation(s)',
                                 style: TextStyle(
                                   fontWeight: FontWeight.bold,
                                   color: Colors.amber.shade900,
@@ -644,7 +655,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                                   content: Text(
                                     count > 0
                                         ? 'Synchronized $count mutation(s) with control plane.'
-                                        : 'Server unreachable. Changes remain queued in journal.',
+                                        : 'No new receipt. Check pending items or review the session.',
                                   ),
                                 ),
                               );

@@ -6,6 +6,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.errors import AuthenticationError, PermissionDeniedError, ResourceNotFoundError, BusinessRuleViolationError
+from app.core.database import set_rls_session_context
 from app.core.security import verify_password, create_access_token, hash_password, verify_firebase_id_token
 from app.domain.enums import UserRole
 from app.domain.models.academic import User, Faculty
@@ -20,6 +21,9 @@ class AuthService:
         if not user.is_active:
             raise AuthenticationError("User account is inactive", reason_code="USER_INACTIVE")
 
+        # Use the verified database identity for faculty lookup at initial login.
+        role_str = user.role.value if isinstance(user.role, UserRole) else str(user.role)
+        set_rls_session_context(db, user_id=user.id, role=role_str, department_id=user.department_id)
         faculty_id = None
         if user.role in (UserRole.FACULTY, UserRole.SUB_ADMIN):
             fac_result = db.execute(select(Faculty).where(Faculty.user_id == user.id))
@@ -36,7 +40,6 @@ class AuthService:
         if faculty_id:
             claims["faculty_id"] = faculty_id
 
-        role_str = user.role.value if hasattr(user.role, "value") else str(user.role)
         role_enum = user.role if isinstance(user.role, UserRole) else UserRole(role_str)
         token = create_access_token(
             subject=user.email,

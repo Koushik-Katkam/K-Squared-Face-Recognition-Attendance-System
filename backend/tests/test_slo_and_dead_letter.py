@@ -82,6 +82,8 @@ def test_dead_letter_queue_transition_after_max_attempts():
     updated_job = QueueService.record_job_failure(
         db,
         "job-dlq-001",
+        worker_id="worker-1",
+        lease_token="test-lease",
         error_message="Repeated ONNX engine crash",
         retryable=True,
     )
@@ -186,7 +188,7 @@ def test_worker_fencing_and_dead_letter_retry_endpoint(db_session, seed_data):
     db_session.commit()
 
     with pytest.raises(ValueError, match="stale or fenced"):
-        QueueService.complete_job(db_session, "job-fence-001", worker_id="worker-stale", success=True)
+        QueueService.complete_job(db_session, "job-fence-001", worker_id="worker-stale", success=True, lease_token="token-generation-2")
 
     # Even same worker_id with stale lease_token from prior attempt is rejected (NEW-57)
     with pytest.raises(ValueError, match="stale or fenced"):
@@ -211,6 +213,18 @@ def test_worker_fencing_and_dead_letter_retry_endpoint(db_session, seed_data):
             worker_id="worker-active",
             lease_token="token-generation-1-stale",
         )
+
+    for missing_token in (None, ""):
+        assert not QueueService.heartbeat(db_session, leased_job.id, "worker-active", missing_token)
+        with pytest.raises(ValueError, match="stale or fenced"):
+            QueueService.record_job_failure(
+                db_session, leased_job.id, "err", worker_id="worker-active", lease_token=missing_token,
+            )
+        with pytest.raises(ValueError, match="stale or fenced"):
+            QueueService.complete_job(
+                db_session, leased_job.id, "worker-active", success=True, lease_token=missing_token,
+            )
+    assert leased_job.status == JobState.RUNNING
 
     # Expired lease on same worker is also rejected on heartbeat & complete_job
     leased_job.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)

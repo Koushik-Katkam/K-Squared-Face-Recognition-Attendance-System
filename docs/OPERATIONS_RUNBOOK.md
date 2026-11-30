@@ -55,32 +55,18 @@ docker compose down
 * **Recovery Point Objective (RPO):** $\le 1$ hour.
 * **Recovery Time Objective (RTO):** $\le 15$ minutes.
 
-### Automated Database Backup
-Execute the scheduled backup script or run manual dump:
-```bash
-# Create timestamped SQL snapshot
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-docker compose exec -t postgres pg_dump -U postgres -d frs_k2 -F c -b -v -f /tmp/frs_backup_${TIMESTAMP}.dump
+### Encrypted database backup and recovery drill
 
-# Copy backup archive out of container to secure isolated storage
-docker cp frs-k2-postgres:/tmp/frs_backup_${TIMESTAMP}.dump ./backups/
+Use the PostgreSQL client tools on the recovery host. Set `BACKUP_ENCRYPTION_KEY` and the source `DATABASE_URL` through the operational secret store. Create the destination database with a unique name on the recovery cluster. Set `RESTORE_DATABASE_URL` to its connection URL through the same secret store.
+
+```bash
+archive="backups/frs_$(date -u +%Y%m%d_%H%M%SZ).k2bak"
+python scripts/database_backup_restore.py pg-backup --out "$archive"
+python scripts/database_backup_restore.py pg-verify --in "$archive"
+python scripts/database_backup_restore.py pg-restore --in "$archive"
 ```
 
-### Disaster Restore Drill
-To restore the authoritative database from backup:
-```bash
-# 1. Stop write-capable API and Worker containers
-docker compose stop backend-api vision-worker
-
-# 2. Restore PostgreSQL schema and ledger data
-docker compose exec -T postgres pg_restore -U postgres -d frs_k2 --clean --if-exists -v < ./backups/frs_backup_TARGET.dump
-
-# 3. Restart Control Plane and Worker
-docker compose start backend-api vision-worker
-
-# 4. Verify post-restore readiness
-curl -f http://localhost:8000/api/v1/health/readiness
-```
+The restore command checks that the destination is empty and runs the archive in one PostgreSQL transaction. Compare its Alembic revision, attendance ledger totals and signed receipts with the backup manifest. Provision the restricted application roles and verify permissions before connecting an isolated API and worker. Record elapsed recovery time and the timestamp of the latest recovered transaction. A drill can run alongside the live application.
 
 ---
 

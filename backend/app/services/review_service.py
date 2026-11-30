@@ -44,6 +44,13 @@ class ReviewService:
         roster_items = session.snapshot.items
         total_eligible = len(roster_items)
 
+        from app.services.consent_service import consenting_students
+        from app.domain.models.student import Student
+        roster_ids = {r.student_id for r in roster_items}
+        consenting_ids = set(db.scalars(select(Student.id).where(
+            Student.id.in_(roster_ids), Student.id.in_(consenting_students())
+        )))
+
         frames_stmt = (
             select(Frame)
             .join(CaptureBatch, CaptureBatch.id == Frame.batch_id)
@@ -69,7 +76,7 @@ class ReviewService:
                 )
 
             for face in frame_faces:
-                if (face.evidence_state in [EvidenceState.CANDIDATE, EvidenceState.REVIEW]) and face.candidate_student_id:
+                if (face.evidence_state in [EvidenceState.CANDIDATE, EvidenceState.REVIEW]) and face.candidate_student_id in consenting_ids:
                     sightings_by_student.setdefault(face.candidate_student_id, []).append(face)
                 elif face.evidence_state == EvidenceState.UNKNOWN:
                     unknown_faces.append(
@@ -99,16 +106,6 @@ class ReviewService:
         candidate_proposals: List[CandidateProposalItem] = []
         proposed_present_count = 0
         uncertain_count = 0
-
-        from app.domain.models.student import EnrollmentProfile
-        inactive_consent_ids = set(
-            db.execute(
-                select(EnrollmentProfile.student_id).where(
-                    EnrollmentProfile.student_id.in_([r.student_id for r in roster_items]),
-                    EnrollmentProfile.is_active == False,
-                )
-            ).scalars().all()
-        )
 
         for roster_student in roster_items:
             student_id = roster_student.student_id
@@ -174,7 +171,7 @@ class ReviewService:
                 # Blur/quality explanations must NEVER be attributed to an unsighted student.
                 zero_sighting_reason = (
                     "NON_BIOMETRIC_ALTERNATIVE_REQUIRED (CONSENT WITHHELD)"
-                    if (student_id in inactive_consent_ids)
+                    if (student_id not in consenting_ids)
                     else "NO_CAMERA_SIGHTING"
                 )
                 candidate_proposals.append(

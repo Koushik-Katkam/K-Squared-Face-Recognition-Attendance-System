@@ -126,18 +126,28 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
 
       - name: Install Dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y postgresql-client-16
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          python -m pip install --only-binary=:all: -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e ".[dev]"
 
       - name: Download Approved Vision Models
         run: python ../scripts/download_vision_models.py
 
-      - name: Run Database Migrations
-        run: alembic upgrade head
+      - name: Provision restricted database roles and run migrations
+        env:
+          PGHOST: localhost
+          PGPASSWORD: postgrespassword
+          POSTGRES_USER: postgres
+          POSTGRES_DB: k2_test_db
+        run: |
+          sh ../infra/postgres/init-roles.sh
+          alembic upgrade head
 
       - name: Run Pytest Suite
         run: python -m pytest tests/ -v -m "not playwright"
@@ -235,12 +245,15 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
 
       - name: Install Backend & Playwright Dependencies
         run: |
           cd backend
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          python -m pip install --only-binary=:all: -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e ".[dev]"
           python -m playwright install --with-deps chromium
 
       - name: Run Playwright E2E Test Suite
@@ -270,11 +283,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
 
       - name: Install Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          python -m pip install --only-binary=:all: -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e ".[dev]"
 
       - name: Run 14-Day Pilot Simulation & Ledger Invariant Hardening
         run: python -m pytest tests/test_controlled_pilot_simulation.py tests/test_attendance_ledger_completeness_and_corrections.py tests/test_roster_snapshot.py -v
@@ -301,11 +317,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
 
       - name: Install Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          python -m pip install --only-binary=:all: -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e ".[dev]"
 
       - name: Download Approved Vision Models
         run: python ../scripts/download_vision_models.py
@@ -335,11 +354,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
 
       - name: Install Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          python -m pip install --only-binary=:all: -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e ".[dev]"
 
       - name: Download Approved Vision Models
         run: python ../scripts/download_vision_models.py
@@ -369,11 +391,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
 
       - name: Install Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          python -m pip install --only-binary=:all: -r requirements-dev.lock
+          python -m pip install --no-build-isolation --no-deps -e ".[dev]"
 
       - name: Download Approved Vision Models
         run: python ../scripts/download_vision_models.py
@@ -415,11 +440,13 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
 
       - name: Audit Backend Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install pip-audit
+          python -m pip install --only-binary=:all: -r backend/requirements-audit.lock
           pip-audit -r backend/requirements.lock --desc
 
   # ============================================================================
@@ -440,12 +467,16 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
 
       - name: Install PyTorch CPU & Backend Test Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install torch torchvision onnx onnxscript onnxruntime --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
-          pip install -e "./backend[dev]"
+          python -m pip install --only-binary=:all: -r research/k2_ufin/requirements-ci.lock
+          python -m pip install --no-build-isolation --no-deps -e "./backend[dev]"
+          python -m pip check
+          python -c "import torch, torchvision, onnx, onnxscript, onnxruntime"
 
       - name: Run K²-UFIN Training Safeguard Tests (PyTorch Active)
         run: python -m pytest backend/tests/test_k2_ufin_safeguards.py -v

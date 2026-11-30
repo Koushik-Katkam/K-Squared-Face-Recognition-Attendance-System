@@ -143,6 +143,10 @@ def seed_data(db_session: Session):
     e3 = Enrollment(student_id=s3.id, offering_id=offering.id, status=EnrollmentStatus.ACTIVE, effective_start=today - timedelta(days=30))
     db_session.add_all([e1, e2, e3])
 
+    from app.services.consent_service import record_consent
+    for student in (s1, s2, s3):
+        record_consent(db_session, student.id, True, admin_user.id, "TEST_FIXTURE")
+
     db_session.commit()
 
     return {

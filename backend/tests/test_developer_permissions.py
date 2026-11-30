@@ -204,3 +204,16 @@ def test_developer_can_delete_student_completely(db_session: Session, dev_client
 
     check = db_session.query(Student).filter(Student.id == temp_id).first()
     assert check is None
+
+
+def test_student_with_history_can_only_be_withdrawn(db_session, seed_data, dev_client):
+    from app.services.academic_service import AcademicService
+    from app.core.errors import BusinessRuleViolationError
+
+    student = seed_data["students"][0]
+    dev = db_session.query(User).filter_by(role=UserRole.DEVELOPER).one()
+    with pytest.raises(BusinessRuleViolationError) as error:
+        AcademicService.delete_student(db_session, student.id, dev, "retain-academic-history")
+    assert error.value.reason_code == "STUDENT_HISTORY_REQUIRES_WITHDRAWAL"
+    assert db_session.get(Student, student.id) is not None
+    assert student.enrollments

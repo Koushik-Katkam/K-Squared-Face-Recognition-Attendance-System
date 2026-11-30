@@ -233,21 +233,35 @@ class CloudinaryStorageService:
             return False
 
         is_remote = public_id_or_path.startswith("http://") or public_id_or_path.startswith("https://")
-        if cls._ensure_configured() and (is_remote or not os.path.isabs(public_id_or_path)):
+        configured = cls._ensure_configured()
+        if is_remote and not configured:
+            return False
+        if configured and (is_remote or not os.path.isabs(public_id_or_path)):
             try:
                 public_id = cls._extract_cloudinary_public_id(public_id_or_path)
                 options = {"type": "authenticated"} if is_authenticated else {}
+                if is_remote:
+                    from urllib.parse import urlsplit
+                    url = urlsplit(public_id_or_path)
+                    cloud = cloudinary.config().cloud_name
+                    parts = url.path.lstrip("/").split("/", 3)
+                    if (url.hostname != "res.cloudinary.com" or len(parts) != 4
+                            or parts[:2] != [cloud, "image"] or parts[2] not in {"authenticated", "private", "upload"}
+                            or public_id == public_id_or_path):
+                        return False
+                    options = {"type": parts[2]}
                 res = _cloudinary_breaker.call(cloudinary.uploader.destroy, public_id, invalidate=True, **options)
                 return res.get("result") in ("ok", "not found")
             except Exception as exc:
-                logger.error("Failed to delete Cloudinary asset '%s': %s", public_id_or_path, exc)
+                logger.error("Cloudinary deletion failed (%s)", type(exc).__name__)
+                return False
 
         base_storage = Path(settings.STORAGE_DIR).resolve()
         p = Path(public_id_or_path).resolve()
         try:
             p.relative_to(base_storage)
         except ValueError:
-            logger.warning("Attempted deletion outside allowed storage directory: %s", public_id_or_path)
+            logger.warning("Attempted deletion outside allowed storage directory")
             return False
 
         if p.exists() and p.is_file():
@@ -255,7 +269,7 @@ class CloudinaryStorageService:
                 p.unlink()
                 return True
             except OSError as exc:
-                logger.error("Failed to delete local image file '%s': %s", public_id_or_path, exc)
+                logger.error("Local image deletion failed (%s)", type(exc).__name__)
         return False
 
     @classmethod

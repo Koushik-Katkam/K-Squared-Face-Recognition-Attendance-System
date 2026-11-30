@@ -13,6 +13,14 @@ class SessionExpiredException implements Exception {
   String toString() => message;
 }
 
+class CommitRejectedException implements Exception {
+  final int statusCode;
+  const CommitRejectedException(this.statusCode);
+
+  @override
+  String toString() => 'Attendance commit rejected (HTTP $statusCode). Refresh and review the session.';
+}
+
 class FrsApiService {
   static const String defaultBaseUrl = String.fromEnvironment(
     'API_URL',
@@ -254,9 +262,11 @@ class FrsApiService {
   }
 
   /// GET /academic/offerings/{offering_id}/class-pack
-  Future<Map<String, dynamic>> getClassPack(String offeringId) async {
+  Future<Map<String, dynamic>> getClassPack(String offeringId, {String? embeddingNamespace}) async {
     final res = await _client.get(
-      Uri.parse('$baseUrl/academic/offerings/$offeringId/class-pack'),
+      Uri.parse('$baseUrl/academic/offerings/$offeringId/class-pack').replace(
+        queryParameters: embeddingNamespace == null ? null : {'embedding_namespace': embeddingNamespace},
+      ),
       headers: _headers(),
     ).timeout(const Duration(seconds: 15));
     _checkAuthError(res);
@@ -449,7 +459,10 @@ class FrsApiService {
         return CommitReceiptResponse.fromJson(payload);
       }
     }
-    throw Exception('Session commit failed on $baseUrl (HTTP ${res.statusCode}): ${res.body}');
+    if (res.statusCode >= 400 && res.statusCode < 500 && res.statusCode != 408 && res.statusCode != 429) {
+      throw CommitRejectedException(res.statusCode);
+    }
+    throw Exception('Session commit failed (HTTP ${res.statusCode})');
   }
 
   /// GET /sessions/{id}/receipt

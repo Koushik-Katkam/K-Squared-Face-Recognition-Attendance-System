@@ -380,6 +380,8 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
     // Persist faculty adjudication audit log
     await syncAdjudications();
 
+    final activeAccountId = _api.currentUserId;
+    String failure = 'No server receipt received';
     try {
       final serverReceipt = await _api.commitSession(
         sessionId: state.sessionId,
@@ -396,37 +398,23 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
         );
         return serverReceipt;
       }
-    } catch (e) {
-      final err = e.toString().replaceFirst('Exception: ', '');
-      final activeAccountId = _api.currentUserId ?? 'FACULTY-KUCET';
-      final candidatesPayload = state.candidates.map((c) => c.toJson()).toList();
-
-      _journal.enqueueMutation(
-        QueuedMutation(
-          id: 'MUT-${uuid.v4().substring(0, 8).toUpperCase()}',
-          mutationType: 'SESSION_COMMIT',
-          accountId: activeAccountId,
-          sessionId: state.sessionId,
-          idempotencyKey: idempotencyKey,
-          payload: {
-            'session_id': state.sessionId,
-            'conducted_units_count': state.conductedUnitsCount,
-            'candidates': candidatesPayload,
-          },
-          createdAt: DateTime.now(),
-        ),
-      );
-
-      state = state.copyWith(
-        errorMessage: 'Commit failed: $err. Mutation queued in offline journal.',
-      );
+    } on CommitRejectedException catch (e) {
+      state = state.copyWith(errorMessage: e.toString());
       return null;
+    } on SessionExpiredException catch (e) {
+      state = state.copyWith(errorMessage: e.toString());
+      return null;
+    } catch (e) {
+      failure = e.toString().replaceFirst('Exception: ', '');
     }
 
-    final activeAccountId = _api.currentUserId ?? 'FACULTY-KUCET';
+    if (activeAccountId == null || activeAccountId.isEmpty || activeAccountId != _api.currentUserId) {
+      state = state.copyWith(errorMessage: 'Attendance could not be queued without the original faculty account.');
+      return null;
+    }
     final candidatesPayload = state.candidates.map((c) => c.toJson()).toList();
 
-    _journal.enqueueMutation(
+    final queued = _journal.enqueueMutation(
       QueuedMutation(
         id: 'MUT-${uuid.v4().substring(0, 8).toUpperCase()}',
         mutationType: 'SESSION_COMMIT',
@@ -443,37 +431,51 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
     );
 
     state = state.copyWith(
-      errorMessage:
-          'Commit failed or server unreachable. Client-minted offline receipts are prohibited by institutional governance policy. Mutation queued in offline journal.',
+      errorMessage: queued
+          ? 'Commit failed: $failure. Mutation queued in offline journal.'
+          : 'Commit failed: $failure. Offline journal write failed or queue is full. Attendance was not queued.',
     );
     return null;
   }
 
-  Future<int> syncOfflineJournal() async {
-    final activeAccountId = _api.currentUserId ?? 'FACULTY-KUCET';
-    final pending = _journal.getPendingMutationsForAccount(activeAccountId);
+  Future<int>? _syncInFlight;
+
+  Future<int> syncOfflineJournal() {
+    return _syncInFlight ??= _replayJournal().whenComplete(() {
+      _syncInFlight = null;
+    });
+  }
+
+  Future<int> _replayJournal() async {
+    final api = _api;
+    final journal = _journal;
+    final activeAccountId = api.currentUserId;
+    if (activeAccountId == null || activeAccountId.isEmpty) return 0;
+    final pending = journal.getPendingMutationsForAccount(activeAccountId);
     int syncedCount = 0;
     for (final mutation in pending) {
+      if (api.currentUserId != activeAccountId || api.authToken == null) break;
+      final attempted = mutation.lastAttemptedAt;
+      if (attempted != null &&
+          DateTime.now().difference(attempted).inMilliseconds < journal.calculateBackoffMs(mutation.attemptCount)) {
+        continue;
+      }
       if (mutation.mutationType == 'SESSION_COMMIT') {
         try {
-          List<CandidateProposalItem> commitCandidates = state.candidates;
-          if (mutation.payload['candidates'] is List) {
-            final rawList = mutation.payload['candidates'] as List;
-            commitCandidates = rawList
-                .map((item) => CandidateProposalItem.fromJson(item as Map<String, dynamic>))
-                .toList();
-          }
-
-          final serverReceipt = await _api.commitSession(
+          final commitCandidates = (mutation.payload['candidates'] as List)
+              .map((item) => CandidateProposalItem.fromJson(item as Map<String, dynamic>))
+              .toList();
+          final serverReceipt = await api.commitSession(
             sessionId: mutation.sessionId,
             idempotencyKey: mutation.idempotencyKey,
-            conductedUnitsCount: mutation.payload['conducted_units_count'] as int? ?? state.conductedUnitsCount,
+            conductedUnitsCount: mutation.payload['conducted_units_count'] as int,
             candidates: commitCandidates,
           );
-          if (serverReceipt != null) {
-            _journal.markSynced(mutation.id);
+          if (serverReceipt != null && serverReceipt.sessionId == mutation.sessionId &&
+              serverReceipt.idempotencyKey == mutation.idempotencyKey) {
+            if (!journal.markSynced(mutation.id)) break;
             syncedCount++;
-            if (mutation.sessionId == state.sessionId) {
+            if (api.currentUserId == activeAccountId && mutation.sessionId == state.sessionId) {
               state = state.copyWith(
                 state: SessionState.finalized,
                 receipt: serverReceipt,
@@ -481,10 +483,14 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
               );
             }
           } else {
-            _journal.recordFailure(mutation.id, 'Connection unreachable during background sync');
+            journal.recordFailure(mutation.id, 'Connection unreachable during background sync');
           }
+        } on CommitRejectedException catch (e) {
+          journal.recordFailure(mutation.id, e.toString(), isTerminal: true);
+        } on SessionExpiredException {
+          break; // Resume after this account signs in again.
         } catch (e) {
-          _journal.recordFailure(mutation.id, e.toString().replaceFirst('Exception: ', ''));
+          journal.recordFailure(mutation.id, e.toString().replaceFirst('Exception: ', ''));
         }
       }
     }

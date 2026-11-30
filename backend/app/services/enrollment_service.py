@@ -36,6 +36,7 @@ from app.services.event_broadcaster import broadcaster
 from app.services.storage_service import CloudinaryStorageService
 from app.core.telemetry import flush_langfuse, trace_attributes, trace_observation
 from app.worker.adapters.detector_adapter import DetectorAdapter
+from app.services.consent_service import consenting_students, record_consent
 from app.worker.adapters.recognizer_adapter import RecognizerAdapter
 from app.worker.adapters.arcface_adapter import SCRFD500MDetector, ArcFaceMobileNetRecognizer
 
@@ -245,6 +246,7 @@ class EnrollmentService:
             existing_sub.photo_storage_path = photo_storage_url
             existing_sub.photo_sha256 = photo_sha256
             existing_sub.photo_mime = "image/jpeg"
+            existing_sub.consent_acknowledged = data.consent_acknowledged
             existing_sub.status = EnrollmentSubmissionStatus.PENDING_REVIEW
             existing_sub.rejection_reason = None
             submission = existing_sub
@@ -339,6 +341,9 @@ class EnrollmentService:
                 reason_code="ILLEGAL_SUBMISSION_TRANSITION",
             )
 
+        if not sub.consent_acknowledged:
+            raise ValueError("Individual consent acknowledgement is required before approval.")
+
         try:
             image_bytes = CloudinaryStorageService.load_image_bytes(sub.photo_storage_path)
             pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
@@ -381,7 +386,12 @@ class EnrollmentService:
             db.add(student)
             db.flush()
 
-        # 5. Deactivate older profiles and insert new active EnrollmentProfile
+        record_consent(db, student.id, True, admin_user_id, f"STUDENT_SUBMISSION:{sub.id}")
+
+        # 5. Deactivate older profiles and increment this namespace's revision.
+        last_version = db.scalar(select(func.max(EnrollmentProfile.profile_version)).where(
+            EnrollmentProfile.student_id == student.id, EnrollmentProfile.embedding_namespace == emb.namespace,
+        )) or 0
         db.query(EnrollmentProfile).filter(
             EnrollmentProfile.student_id == student.id,
             EnrollmentProfile.embedding_namespace == emb.namespace,
@@ -390,10 +400,11 @@ class EnrollmentService:
         profile = EnrollmentProfile(
             student_id=student.id,
             model_artifact_id=emb.recognizer_model_hash,
+            provenance_verified=True,
             embedding_namespace=emb.namespace,
             embedding_dimension=emb.dimension,
             vector_data=emb.vector,
-            profile_version=1,
+            profile_version=last_version + 1,
             is_active=True,
         )
         db.add(profile)
@@ -413,7 +424,6 @@ class EnrollmentService:
             db=db,
         )
         db.commit()
-        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
         RecognizerAdapter.invalidate_gallery_cache()
         db.refresh(sub)
 
@@ -436,7 +446,6 @@ class EnrollmentService:
             db=db,
         )
         db.commit()
-        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
         RecognizerAdapter.invalidate_gallery_cache()
         db.refresh(sub)
 
@@ -459,7 +468,6 @@ class EnrollmentService:
             db=db,
         )
         db.commit()
-        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
         RecognizerAdapter.invalidate_gallery_cache()
         db.refresh(sub)
 
@@ -505,6 +513,13 @@ class EnrollmentService:
             raise ValueError("Student portrait photo file is empty or corrupted.")
         if len(file_bytes) > 50 * 1024 * 1024:
             raise ValueError("Uploaded portrait exceeds maximum allowable size of 50MB.")
+
+        # Direct staff enrollment requires a prior individual grant, including on a portrait refresh.
+        student_id = db.scalar(select(Student.id).where(Student.roll_number == clean_roll).with_for_update())
+        if not student_id or not db.scalar(
+            select(Student.id).where(Student.id == student_id, Student.id.in_(consenting_students()))
+        ):
+            raise ValueError("Record individual biometric consent before direct enrollment, or use student self-enrollment.")
 
         # 1. Decode image and normalize orientation
         try:
@@ -570,31 +585,15 @@ class EnrollmentService:
                         fallback_cohort = db.execute(select(Cohort)).scalars().first()
                         assigned_cohort_id = fallback_cohort.id if fallback_cohort else str(uuid.uuid4())
 
-                # 5. Create or update Student record
-                student = db.execute(
-                    select(Student).where(Student.roll_number == clean_roll)
-                ).scalar_one_or_none()
-
-                if not student:
-                    student = Student(
-                        roll_number=clean_roll,
-                        full_name=clean_name,
-                        institutional_email=clean_email,
-                        cohort_id=assigned_cohort_id,
-                        is_active=True,
-                        lifecycle_status=StudentLifecycleStatus.ACTIVE,
-                    )
-                    db.add(student)
-                    db.flush()
-                else:
-                    student.full_name = clean_name
-                    student.is_active = True
-                    student.lifecycle_status = StudentLifecycleStatus.ACTIVE
-                    if clean_email:
-                        student.institutional_email = clean_email
-                    if assigned_cohort_id:
-                        student.cohort_id = assigned_cohort_id
-                    db.flush()
+                student = db.get(Student, student_id)
+                student.full_name = clean_name
+                student.is_active = True
+                student.lifecycle_status = StudentLifecycleStatus.ACTIVE
+                if clean_email:
+                    student.institutional_email = clean_email
+                if assigned_cohort_id:
+                    student.cohort_id = assigned_cohort_id
+                db.flush()
 
                 # 6. Create or update EnrollmentSubmission record
                 sub = db.execute(
@@ -647,6 +646,7 @@ class EnrollmentService:
                     ).scalar_one_or_none()
                     rounded_vec = [round(float(v), 6) for v in vec]
                     if existing_prof:
+                        existing_prof.provenance_verified = True
                         existing_prof.vector_data = rounded_vec
                         existing_prof.model_artifact_id = model_hash
                         existing_prof.embedding_dimension = dim
@@ -656,6 +656,7 @@ class EnrollmentService:
                         new_prof = EnrollmentProfile(
                             student_id=student.id,
                             model_artifact_id=model_hash,
+                            provenance_verified=True,
                             embedding_namespace=ns,
                             embedding_dimension=dim,
                             vector_data=rounded_vec,
@@ -691,16 +692,16 @@ class EnrollmentService:
                     primary_yunet = None
                     if len(yunet_dets) > 0:
                         primary_yunet = EnrollmentService._select_primary_face(yunet_dets)
-                        sface_zoo = RecognizerAdapter(strict_mode=False)
+                        sface_zoo = RecognizerAdapter(model_path=Path(__file__).resolve().parents[2] / "models" / RecognizerAdapter.DEFAULT_FILENAME, strict_mode=True)
                         opt3_emb = sface_zoo.align_and_compute_embedding(cv_img, primary_yunet.raw_face)
                         _upsert_profile(
-                            ns="sface_128d_v1",
-                            model_hash="0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
-                            dim=128,
+                            ns=opt3_emb.namespace,
+                            model_hash=opt3_emb.recognizer_model_hash,
+                            dim=opt3_emb.dimension,
                             vec=opt3_emb.vector,
                         )
                         models_enrolled.append("Option 3 (128-D SFace)")
-                        namespaces.append("sface_128d_v1")
+                        namespaces.append(opt3_emb.namespace)
 
                     # 7C. Fine-Tuned: KUCET SFace Fine-Tuned (128-D)
                     if primary_yunet is not None:
@@ -710,16 +711,16 @@ class EnrollmentService:
                             Path("models/kucet_frs_sface_finetuned.onnx").resolve(),
                         ]
                         ft_path = next((p for p in ft_candidates if p.exists()), ft_candidates[0])
-                        sface_ft = RecognizerAdapter(model_path=ft_path, strict_mode=False)
+                        sface_ft = RecognizerAdapter(model_path=ft_path, strict_mode=True)
                         ft_emb = sface_ft.align_and_compute_embedding(cv_img, primary_yunet.raw_face)
                         _upsert_profile(
-                            ns="kucet_frs_sface_finetuned_v2",
-                            model_hash="0d980b104c783bc4230b074d5b44b9bf329b6cc5d457ba92416b5d6b7000755f",
-                            dim=128,
+                            ns=ft_emb.namespace,
+                            model_hash=ft_emb.recognizer_model_hash,
+                            dim=ft_emb.dimension,
                             vec=ft_emb.vector,
                         )
                         models_enrolled.append("Fine-Tuned SFace (128-D)")
-                        namespaces.append("kucet_frs_sface_finetuned_v2")
+                        namespaces.append(ft_emb.namespace)
 
                     emb_obs.update(
                         usage_details={"models": len(namespaces)},
@@ -732,7 +733,6 @@ class EnrollmentService:
 
         # 8. Commit and broadcast
         db.commit()
-        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
         RecognizerAdapter.invalidate_gallery_cache()
         db.refresh(student)
         db.refresh(sub)

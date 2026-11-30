@@ -84,31 +84,32 @@ class VisionWorker:
         processed_count = 0
 
         for job in jobs:
+            job_id, lease_token = job.id, job.lease_token
             try:
-                self.process_job(db, job)
+                with db.begin_nested():
+                    self.process_job(db, job, lease_token)
                 processed_count += 1
             except Exception as e:
                 try:
                     QueueService.record_job_failure(
                         db,
-                        job.id,
+                        job_id,
                         error_message=str(e),
                         retryable=True,
                         worker_id=self.worker_id,
-                        lease_token=job.lease_token,
+                        lease_token=lease_token,
                     )
                 except ValueError as fence_exc:
                     logger.warning("Skipping failure record for fenced job %s: %s", job.id, fence_exc)
 
         return processed_count
 
-    def process_job(self, db: Session, job: VisionJob):
+    def process_job(self, db: Session, job: VisionJob, lease_token: str):
         """Processes a single vision job through the fenced state machine pipeline."""
-        QueueService.assert_active_lease(db, job.id, self.worker_id, lease_token=job.lease_token)
-        self.execute_job(db, job)
-        QueueService.complete_job(db, job.id, self.worker_id, success=True, lease_token=job.lease_token)
+        self.execute_job(db, job, lease_token)
+        QueueService.complete_job(db, job.id, self.worker_id, success=True, lease_token=lease_token)
 
-    def execute_job(self, db: Session, job: VisionJob):
+    def execute_job(self, db: Session, job: VisionJob, lease_token: str):
         """Executes full pipeline for one classroom frame."""
         frame = db.get(Frame, job.frame_id)
         if not frame:
@@ -137,7 +138,10 @@ class VisionWorker:
         pad_thresh = policy.pad_threshold if policy else 0.85
 
         # Fetch enrolled profile vectors for eligible students (BIO-01: strict namespace & dimension invariant)
+        from app.services.consent_service import consenting_students
         profiles_stmt = select(EnrollmentProfile).where(
+            EnrollmentProfile.student_id.in_(consenting_students()),
+            EnrollmentProfile.model_artifact_id == self.recognizer.model_hash,
             EnrollmentProfile.student_id.in_(eligible_student_ids),
             EnrollmentProfile.is_active == True,
             EnrollmentProfile.embedding_dimension == self.recognizer.embedding_dim,
@@ -155,6 +159,7 @@ class VisionWorker:
                 f"Frame image not found at storage path: {frame.storage_path}. Error: {e}"
             )
 
+        evidence = []
         with trace_observation(
             "process-classroom-frame",
             as_type="span",
@@ -223,7 +228,7 @@ class VisionWorker:
                             state_counts[EvidenceState.INSUFFICIENT_EVIDENCE.value] = (
                                 state_counts.get(EvidenceState.INSUFFICIENT_EVIDENCE.value, 0) + 1
                             )
-                            db.add(
+                            evidence.append(
                                 FaceEvidence(
                                     frame_id=frame.id,
                                     box_x1=det.box[0],
@@ -328,7 +333,7 @@ class VisionWorker:
                                     else (EvidenceState.SECURITY_UNCERTAIN if sec.status == "UNCERTAIN" else EvidenceState.PIPELINE_ERROR)
                                 )
                                 state_counts[pad_state.value] = state_counts.get(pad_state.value, 0) + 1
-                                db.add(
+                                evidence.append(
                                     FaceEvidence(
                                         frame_id=frame.id,
                                         box_x1=det.box[0],
@@ -356,7 +361,7 @@ class VisionWorker:
                                 state = EvidenceState.UNKNOWN
                             state_counts[state.value] = state_counts.get(state.value, 0) + 1
 
-                            db.add(
+                            evidence.append(
                                 FaceEvidence(
                                     frame_id=frame.id,
                                     box_x1=det.box[0],
@@ -385,8 +390,9 @@ class VisionWorker:
                 )
 
         # 10. Re-verify active worker lease fence before persisting evidence or updating frame/session state (NEW-57)
-        if job.status in (JobState.LEASED, JobState.RUNNING, "LEASED", "RUNNING") or job.lease_token is not None:
-            QueueService.assert_active_lease(db, job.id, self.worker_id, lease_token=job.lease_token)
+        QueueService.assert_active_lease(db, job.id, self.worker_id, lease_token=lease_token)
+
+        db.add_all(evidence)
 
         # 11. Update frame and session status
         frame.status = "PROCESSED"
@@ -522,15 +528,16 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
 
             claimed_jobs = QueueService.claim_jobs(db, worker_id=worker_id, limit=5)
             if claimed_jobs:
+                claims = [(job, job.id, job.lease_token) for job in claimed_jobs]
                 db.commit()
                 from app.core.slo import slo_registry
-                for job in claimed_jobs:
+                for job, job_id, lease_token in claims:
                     if not running:
                         break
                     logger.info(f"Processing vision job {job.id} (type={job.job_type.value}, frame={job.frame_id})...")
                     t_job_start = time.monotonic()
                     try:
-                        worker.process_job(db, job)
+                        worker.process_job(db, job, lease_token)
                         worker.record_heartbeat(db, status="ACTIVE", processed_delta=1)
                         db.commit()
                         elapsed_ms = (time.monotonic() - t_job_start) * 1000.0
@@ -544,11 +551,11 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                         try:
                             QueueService.record_job_failure(
                                 db,
-                                job.id,
+                                job_id,
                                 str(exc),
                                 retryable=True,
                                 worker_id=worker_id,
-                                lease_token=job.lease_token,
+                                lease_token=lease_token,
                             )
                             db.commit()
                         except ValueError as fence_exc:

@@ -256,6 +256,7 @@ def get_class_pack_signing_public_key(
 def get_offering_class_pack(
     offering_id: str,
     response: Response,
+    embedding_namespace: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
     correlation_id: str = Depends(get_correlation_id),
@@ -268,7 +269,7 @@ def get_offering_class_pack(
     response.headers["Cache-Control"] = "no-store, no-cache, private, must-revalidate"
     response.headers["Pragma"] = "no-cache"
     class_pack = AcademicService.get_offering_class_pack(
-        db, offering_id=offering_id, user=current_user, correlation_id=correlation_id
+        db, offering_id=offering_id, user=current_user, correlation_id=correlation_id, requested_namespace=embedding_namespace
     )
     return ResponseEnvelope(data=class_pack, correlation_id=correlation_id)
 

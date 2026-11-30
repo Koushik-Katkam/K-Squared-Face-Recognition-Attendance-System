@@ -11,7 +11,7 @@ class ClassDataPack {
   final int enrolledStudentCount;
   final int embeddingsCount;
   final int sizeBytes;
-  final DateTime? expiresAt;
+  DateTime? expiresAt;
   final bool isBundled;
   final String? assetPath;
   bool isDownloaded;

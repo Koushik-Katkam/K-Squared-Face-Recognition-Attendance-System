@@ -72,9 +72,13 @@ def test_pg_dump_and_pg_restore_aes256_gcm_workflow(tmp_path: Path):
             out_file.write_bytes(b"PGDMP-MOCK-BINARY-ARCHIVE-DATA")
             assert kwargs.get("env", {}).get("PGDATABASE") == "k2"
             return MagicMock(returncode=0, stdout="", stderr="")
+        if "psql" in cmd[0]:
+            nonempty = kwargs["env"]["PGDATABASE"] == "k2"
+            return MagicMock(returncode=0, stdout="t" if nonempty else "f", stderr="")
         if "pg_restore" in cmd[0]:
             if "--list" in cmd:
                 return MagicMock(returncode=0, stdout="; Archive created\n1; 1234 TABLE students\n", stderr="")
+            assert "--clean" not in cmd and "--single-transaction" in cmd
             assert kwargs.get("env", {}).get("PGDATABASE") == "k2_restore"
             return MagicMock(returncode=0, stdout="", stderr="")
         return MagicMock(returncode=1, stdout="", stderr="unexpected")
@@ -90,6 +94,9 @@ def test_pg_dump_and_pg_restore_aes256_gcm_workflow(tmp_path: Path):
         assert verify_res["status"] == "ARCHIVE_VERIFIED"
         assert verify_res["toc_entry_count"] == 1
 
+        for unsafe_database in ("k2", "postgres", "template0", "template1"):
+            with pytest.raises(ValueError, match="empty application database"):
+                mgr.restore_pg_dump_backup(archive_path, f"postgresql://user@localhost/{unsafe_database}")
         restore_res = mgr.restore_pg_dump_backup(
             archive_path, target_database_url="postgresql://user:pass@localhost:5432/k2_restore"
         )
@@ -106,16 +113,17 @@ def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
     import shutil
     from urllib.parse import urlparse
     import psycopg2
+    from uuid import uuid4
 
     pg_url = os.getenv("TEST_POSTGRES_URL")
     if not pg_url:
         pytest.skip("TEST_POSTGRES_URL not set; skipping live PostgreSQL backup/restore drill")
-    if not shutil.which("pg_dump") or not shutil.which("pg_restore"):
-        pytest.skip("pg_dump / pg_restore binaries unavailable on host PATH")
+    if not all(shutil.which(cmd) for cmd in ("pg_dump", "pg_restore", "psql")):
+        pytest.skip("PostgreSQL client tools unavailable on host PATH")
 
     clean_url = pg_url.replace("postgresql+psycopg2://", "postgresql://")
     parsed = urlparse(clean_url)
-    restore_db_name = f"k2_restore_drill_{tmp_path.name[:8].lower().replace('-', '_')}"
+    restore_db_name = f"k2_restore_drill_{uuid4().hex}"
     admin_url = parsed._replace(path="/postgres").geturl()
     target_url = parsed._replace(path=f"/{restore_db_name}").geturl()
 
@@ -124,7 +132,6 @@ def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
     conn_admin.autocommit = True
     try:
         with conn_admin.cursor() as cur:
-            cur.execute(f'DROP DATABASE IF EXISTS "{restore_db_name}"')
             cur.execute(f'CREATE DATABASE "{restore_db_name}"')
     finally:
         conn_admin.close()
@@ -136,6 +143,9 @@ def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
         pkg = mgr.create_pg_dump_backup(clean_url, archive_path)
         assert pkg["format"] == "K2_PG_DUMP_AES256GCM_V2"
         assert archive_path.stat().st_size > 0
+
+        with pytest.raises(ValueError, match="empty application database"):
+            mgr.restore_pg_dump_backup(archive_path, target_database_url=clean_url)
 
         restore_res = mgr.restore_pg_dump_backup(
             archive_path,
