@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/network/offline_sync_coordinator.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/domain_contracts.dart';
 import '../../logic/auth_provider.dart';
 import '../../logic/session_provider.dart';
+import 'attendance_history_screen.dart';
 import 'capture_gallery_screen.dart';
 import 'class_pack_screen.dart';
 import 'developer_student_manager_screen.dart';
@@ -22,16 +24,39 @@ class HomeScreen extends ConsumerStatefulWidget {
 
 class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObserver {
   bool _autoSyncInFlight = false;
+  OfflineSyncCoordinator? _syncCoordinator;
+  List<Map<String, dynamic>> _scheduleEntries = [];
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    Future.microtask(_attemptAutoSyncIfNeeded);
+    Future.microtask(() async {
+      final journal = ref.read(offlineSyncJournalProvider);
+      _syncCoordinator = OfflineSyncCoordinator(
+        journal: journal,
+        onSyncRequested: () => ref.read(sessionProvider.notifier).syncOfflineJournal(),
+      )..startListening();
+      await _attemptAutoSyncIfNeeded();
+      await _loadFacultySchedule();
+    });
+  }
+
+  Future<void> _loadFacultySchedule() async {
+    try {
+      final api = ref.read(apiProvider);
+      final sched = await api.getFacultySchedule(days: 7);
+      if (mounted) {
+        setState(() => _scheduleEntries = sched);
+      }
+    } catch (_) {
+      // Schedule unavailable offline; omit silently without synthetic rows
+    }
   }
 
   @override
   void dispose() {
+    _syncCoordinator?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -96,9 +121,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
             },
           ),
           IconButton(
+            icon: const Icon(Icons.history_edu_outlined),
+            tooltip: 'Attendance History & Receipts',
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const AttendanceHistoryScreen()),
+              );
+            },
+          ),
+          IconButton(
             icon: const Icon(Icons.refresh),
             tooltip: 'Refresh Offerings',
-            onPressed: () => ref.refresh(assignedOfferingsProvider),
+            onPressed: () {
+              ref.invalidate(assignedOfferingsProvider);
+              _loadFacultySchedule();
+            },
           ),
           IconButton(
             icon: const Icon(Icons.account_circle_outlined),
@@ -552,7 +590,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                   ),
                 ],
 
-                // Offline Sync Pending Banner
+                // Offline Sync Pending / Retry Banner
                 if (journal.pendingCount > 0) ...[
                   const SizedBox(height: 16),
                   Container(
@@ -565,7 +603,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                     ),
                     child: Row(
                       children: [
-                        Icon(Icons.cloud_off_rounded, color: Colors.amber.shade900, size: 24),
+                        Icon(
+                          (_syncCoordinator?.isOnline ?? true)
+                              ? Icons.sync_rounded
+                              : Icons.cloud_off_rounded,
+                          color: Colors.amber.shade900,
+                          size: 24,
+                        ),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
@@ -581,7 +625,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                'Attendance draft waiting to synchronize with control plane.',
+                                _syncCoordinator?.lastSyncStatus ??
+                                    'Auto-sync armed for connectivity restoration & periodic retry.',
                                 style: TextStyle(
                                   color: Colors.amber.shade800,
                                   fontSize: 11,
@@ -610,6 +655,77 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                       ],
                     ),
                   ),
+                ],
+
+                // Today's & Upcoming Timetable Schedule (if populated by control plane)
+                if (_scheduleEntries.isNotEmpty) ...[
+                  const SizedBox(height: 20),
+                  Text(
+                    'Today & Upcoming Schedule',
+                    style: theme.textTheme.headlineMedium?.copyWith(fontSize: 17),
+                  ),
+                  const SizedBox(height: 8),
+                  ..._scheduleEntries.take(4).map((slot) {
+                    final statusStr = slot['schedule_status']?.toString() ?? 'SCHEDULED';
+                    final isCancelled = statusStr == 'CANCELLED';
+                    final isSub = statusStr == 'SUBSTITUTE_DUTY';
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: isCancelled
+                              ? Colors.red.shade200
+                              : (isSub ? Colors.indigo.shade200 : Colors.grey.shade300),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${slot['subject_code']} · ${slot['subject_name']} (${slot['section']})',
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 12.5,
+                                    decoration: isCancelled ? TextDecoration.lineThrough : null,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '${slot['scheduled_date']} • ${slot['start_time']}–${slot['end_time']} • ${slot['room_code']}',
+                                  style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: isCancelled
+                                  ? Colors.red.shade50
+                                  : (isSub ? Colors.indigo.shade50 : Colors.green.shade50),
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              statusStr,
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                                color: isCancelled
+                                    ? Colors.red.shade800
+                                    : (isSub ? Colors.indigo.shade800 : Colors.green.shade800),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
                 ],
 
                 const SizedBox(height: 28),

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:uuid/uuid.dart';
 import '../../data/models/domain_contracts.dart';
+import '../../core/hardware/device_hardware_checker.dart';
 import '../../core/theme/app_theme.dart';
 import '../../logic/session_provider.dart';
 import 'proposal_review_screen.dart';
@@ -192,15 +193,24 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                                   children: [
                                     Icon(Icons.screen_rotation_outlined, color: badgeColor, size: 14),
                                     const SizedBox(width: 5),
-                                    Text(
-                                      isLandscape
-                                          ? 'Landscape Orientation Confirmed'
-                                          : 'Portrait Detected — Rotate to Landscape',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.bold,
-                                        color: badgeColor,
-                                      ),
+                                    FutureBuilder<double?>(
+                                      future: const DeviceHardwareChecker().getTiltDegrees(),
+                                      builder: (context, snapshot) {
+                                        final tilt = snapshot.data;
+                                        final tiltSuffix = tilt != null
+                                            ? ' · ${tilt.toStringAsFixed(0)}° tilt'
+                                            : '';
+                                        return Text(
+                                          isLandscape
+                                              ? 'Landscape Orientation Confirmed$tiltSuffix'
+                                              : 'Portrait Detected — Rotate to Landscape$tiltSuffix',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.bold,
+                                            color: badgeColor,
+                                          ),
+                                        );
+                                      },
                                     ),
                                   ],
                                 ),

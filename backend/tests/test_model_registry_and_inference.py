@@ -178,3 +178,32 @@ def test_finetuned_model_loading_and_inference(db_session: Session):
     assert finetuned_artifact.approval_status == "APPROVED"
     assert finetuned_artifact.embedding_dimension == 128
 
+
+def test_recognizer_gallery_cache_detects_intermediate_vector_change():
+    """Verifies NEW-51: mutating an intermediate student's vector invalidates gallery cache key."""
+    RecognizerAdapter.invalidate_gallery_cache()
+    adapter = RecognizerAdapter(strict_mode=False)
+
+    base = [0.0] * 128
+    v1 = base.copy(); v1[0] = 1.0
+    v2 = base.copy(); v2[1] = 1.0
+    v3 = base.copy(); v3[2] = 1.0
+
+    gallery = {"s1": v1, "s2": v2.copy(), "s3": v3}
+    query = base.copy(); query[1] = 1.0
+
+    cand_before = adapter.search_exact_roster(query, gallery, match_threshold=0.5, margin_threshold=0.05)
+    assert cand_before.is_matched is True
+    assert cand_before.student_id == "s2"
+
+    # Mutate intermediate student s2 ONLY (s1 and s3 unchanged)
+    v2_new = base.copy(); v2_new[5] = 1.0
+    gallery["s2"] = v2_new
+
+    cand_after = adapter.search_exact_roster(query, gallery, match_threshold=0.5, margin_threshold=0.05)
+    assert cand_after.is_matched is False
+    assert cand_after.similarity_score < 0.2
+
+    RecognizerAdapter.invalidate_gallery_cache()
+    assert RecognizerAdapter._GALLERY_CACHE == {}
+

@@ -24,6 +24,9 @@ from app.domain.models.academic import (
     ClassGroupMemberCohort,
     Faculty,
     FacultyAssignment,
+    TimetableSlot,
+    FacultySubstitution,
+    TimetableException,
 )
 from app.domain.models.student import Student, Enrollment, EnrollmentProfile, EnrollmentSubmission
 from app.domain.models.audit import AuditEvent
@@ -46,6 +49,11 @@ from app.schemas.academic import (
     SubjectOfferingUpdate,
     AuthorizedClassGroupCreate,
     FacultyAssignmentCreate,
+    TimetableSlotCreate,
+    TimetableSlotUpdate,
+    FacultySubstitutionCreate,
+    TimetableExceptionCreate,
+    FacultyScheduleEntry,
     StudentCreate,
     StudentUpdate,
     StudentLifecycleUpdate,
@@ -272,45 +280,89 @@ class AcademicService:
         dept = db.get(Department, subject.department_id) if subject and subject.department_id else None
         cohort = db.get(Cohort, offering.primary_cohort_id)
 
+        from sqlalchemy import or_
+        from app.domain.models.model_registry import ModelArtifact
+        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
+
+        today = utc_now().date()
         enrollments = db.query(Enrollment).filter(
             Enrollment.offering_id == offering_id,
             Enrollment.status == EnrollmentStatus.ACTIVE,
+            Enrollment.effective_start <= today,
+            or_(Enrollment.effective_end.is_(None), Enrollment.effective_end >= today),
         ).all()
 
         student_ids = [e.student_id for e in enrollments]
         students = db.query(Student).filter(
             Student.id.in_(student_ids),
             Student.is_active == True,
+            Student.lifecycle_status == StudentLifecycleStatus.ACTIVE,
         ).all() if student_ids else []
 
         now = utc_now()
         expires_at = now + timedelta(hours=24)
+
+        approved_recognition_artifact = (
+            db.query(ModelArtifact)
+            .filter(
+                ModelArtifact.task == "RECOGNITION",
+                ModelArtifact.approval_status == "APPROVED",
+            )
+            .order_by(ModelArtifact.created_at.desc())
+            .first()
+        )
+        observed_artifact_hashes = set()
+        observed_namespaces = set()
 
         students_data = []
         total_embeddings = 0
         for s in students:
             active_profiles = [p for p in s.profiles if p.is_active and p.vector_data]
             embeddings_map = {}
+            max_profile_version = 0
             for p in active_profiles:
                 embeddings_map[p.embedding_namespace] = p.vector_data
                 total_embeddings += 1
+                max_profile_version = max(max_profile_version, int(p.profile_version or 1))
+                if p.model_artifact_id:
+                    observed_artifact_hashes.add(p.model_artifact_id)
+                if p.embedding_namespace:
+                    observed_namespaces.add(p.embedding_namespace)
 
             students_data.append({
                 "student_id": s.id,
                 "roll_number": s.roll_number,
                 "full_name": s.full_name,
-                "department": dept.code if dept else (cohort.name.split("-")[0] if cohort else "GEN"),
+                "department": dept.code if dept else (cohort.name.split("-")[0] if cohort and cohort.name else "UNASSIGNED"),
                 "academic_year": year_str,
                 "section": offering.section,
+                "biometric_consent_active": len(active_profiles) > 0,
+                "profile_version": max_profile_version,
                 "portrait_base64": "",
                 "embeddings": embeddings_map,
             })
 
-        dept_code = dept.code if dept else "CSE"
-        subj_code = subject.code if subject else "CS101"
-        subj_name = subject.name if subject else "Subject"
+        dept_code = dept.code if dept else (cohort.name.split("-")[0] if cohort and cohort.name else "UNASSIGNED")
+        subj_code = subject.code
+        subj_name = subject.name
 
-        # 4. Complete canonical pack assembly & asymmetric ECDSA P-256 signature (NEW-32)
+        if approved_recognition_artifact:
+            model_artifact_id = approved_recognition_artifact.name
+            model_artifact_hash = approved_recognition_artifact.sha256_hash
+        elif observed_artifact_hashes:
+            model_artifact_hash = sorted(observed_artifact_hashes)[0]
+            model_artifact_id = RecognizerAdapter.APPROVED_HASHES.get(model_artifact_hash, model_artifact_hash[:16])
+        else:
+            model_artifact_hash = RecognizerAdapter.MODEL_HASH
+            model_artifact_id = RecognizerAdapter.DEFAULT_FILENAME.replace(".onnx", "")
+
+        embedding_namespace = (
+            sorted(observed_namespaces)[0]
+            if observed_namespaces
+            else RecognizerAdapter.APPROVED_HASHES.get(model_artifact_hash, RecognizerAdapter.NAMESPACE)
+        )
+
+        # 4. Complete canonical pack assembly & asymmetric ECDSA P-256 signature (NEW-32, NEW-49)
         from app.core.class_pack_crypto import canonical_pack_bytes, sign_class_pack
 
         pack_payload = {
@@ -326,14 +378,21 @@ class AcademicService:
             "subject_name": subj_name,
             "enrolled_student_count": len(students_data),
             "embeddings_count": total_embeddings,
-            "size_bytes": 1024 * len(students_data) + 512 * total_embeddings,
-            "model_artifact_id": "face_recognition_sface_2021dec",
-            "embedding_namespace": "sface_128d_v1",
+            "size_bytes": 0,
+            "model_artifact_id": model_artifact_id,
+            "model_artifact_hash": model_artifact_hash,
+            "embedding_namespace": embedding_namespace,
             "consent_version": "DPDP_ACT_2023_V1",
             "issued_at": now.isoformat(),
             "expires_at": expires_at.isoformat(),
             "students": students_data,
         }
+        # Measure actual UTF-8 serialized byte size cleanly (converges in <= 2 passes)
+        for _ in range(3):
+            measured = len(canonical_pack_bytes(pack_payload))
+            if pack_payload["size_bytes"] == measured:
+                break
+            pack_payload["size_bytes"] = measured
 
         canonical_bytes = canonical_pack_bytes(pack_payload)
         integrity_hmac = hmac.new(settings.SECRET_KEY.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
@@ -449,7 +508,7 @@ class AcademicService:
             AuditEvent(
                 session_id=None,
                 actor_id=user.id,
-                action=AuditAction.CLASS_PACK_EXPORTED if hasattr(AuditAction, "ASSIGNMENT_UPDATED") is False else AuditAction.ASSIGNMENT_UPDATED,
+                action=AuditAction.ASSIGNMENT_UPDATED,
                 reason=f"Updated teaching assignment {assignment.id} validity window to {new_start}..{new_end}",
                 before_state=before_state,
                 after_state={
@@ -496,12 +555,26 @@ class AcademicService:
 
         result = db.execute(stmt)
         assignment = result.scalar_one_or_none()
-        if not assignment:
-            raise PermissionDeniedError(
-                message="Faculty member does not possess active, effective assignment for this academic offering.",
-                reason_code="FACULTY_NOT_ASSIGNED",
+        if assignment:
+            return assignment
+
+        # Check temporary delegated teaching authorization via approved FacultySubstitution
+        sub_stmt = select(FacultySubstitution).where(
+            and_(
+                FacultySubstitution.substitute_faculty_id == faculty_id,
+                FacultySubstitution.offering_id == offering_id,
+                FacultySubstitution.substitution_date == target_date,
+                FacultySubstitution.status == "APPROVED",
             )
-        return assignment
+        )
+        substitution = db.execute(sub_stmt).scalar_one_or_none()
+        if substitution:
+            return substitution
+
+        raise PermissionDeniedError(
+            message="Faculty member does not possess active, effective assignment or substitution for this academic offering on this date.",
+            reason_code="FACULTY_NOT_ASSIGNED",
+        )
 
     @staticmethod
     def create_student(db: Session, data: StudentCreate, user: Optional[User] = None) -> Student:
@@ -797,9 +870,11 @@ class AcademicService:
             # Biometric privacy & retention compliance (PRIV-18, Section 4.1):
             # Deactivate profiles and physically purge enrollment portraits
             from app.services.governance_service import GovernanceService
+            from app.worker.adapters.recognizer_adapter import RecognizerAdapter
             db.execute(
                 delete(EnrollmentProfile).where(EnrollmentProfile.student_id == student.id)
             )
+            RecognizerAdapter.invalidate_gallery_cache()
             subs = list(db.execute(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)).scalars().all())
             for s in subs:
                 old_path = s.photo_storage_path
@@ -1011,9 +1086,11 @@ class AcademicService:
             raise ResourceNotFoundError(resource="Student", identifier=student_id)
 
         # 1. Delete all EnrollmentProfile vectors across all namespaces
+        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
         profiles_deleted = db.execute(
             delete(EnrollmentProfile).where(EnrollmentProfile.student_id == student.id)
         ).rowcount
+        RecognizerAdapter.invalidate_gallery_cache()
 
         # 2. Update matching EnrollmentSubmission records: physically delete storage asset & mark RECAPTURE_REQUIRED
         from app.services.governance_service import GovernanceService
@@ -1190,3 +1267,326 @@ class AcademicService:
             "full_name": name,
             "message": f"Student {name} ({roll}) deleted permanently from the database.",
         }
+
+    # =========================================================================
+    # Timetable, Substitutions & Rescheduled/Cancelled Exceptions
+    # =========================================================================
+
+    @staticmethod
+    def create_timetable_slot(
+        db: Session,
+        data: TimetableSlotCreate,
+        user: User,
+    ) -> TimetableSlot:
+        offering = db.get(SubjectOffering, data.offering_id)
+        if not offering:
+            raise ResourceNotFoundError("SubjectOffering", data.offering_id)
+        subject = db.get(Subject, offering.subject_id)
+        if user.role == UserRole.ADMIN and (not subject or user.department_id != subject.department_id):
+            raise PermissionDeniedError(
+                message="Department administrators may only manage timetable slots within their assigned department.",
+                reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+            )
+        slot = TimetableSlot(
+            offering_id=data.offering_id,
+            class_group_id=data.class_group_id,
+            faculty_id=data.faculty_id,
+            day_of_week=data.day_of_week,
+            start_time=data.start_time,
+            end_time=data.end_time,
+            room_code=data.room_code,
+            is_active=True,
+        )
+        db.add(slot)
+        db.commit()
+        db.refresh(slot)
+        return slot
+
+    @staticmethod
+    def list_timetable_slots(
+        db: Session,
+        user: User,
+        offering_id: Optional[str] = None,
+    ) -> List[TimetableSlot]:
+        stmt = select(TimetableSlot).order_by(TimetableSlot.day_of_week, TimetableSlot.start_time)
+        if offering_id:
+            stmt = stmt.where(TimetableSlot.offering_id == offering_id)
+        if user.role == UserRole.ADMIN and user.department_id:
+            stmt = stmt.join(SubjectOffering, TimetableSlot.offering_id == SubjectOffering.id).join(
+                Subject, SubjectOffering.subject_id == Subject.id
+            ).where(Subject.department_id == user.department_id)
+        elif user.role in (UserRole.FACULTY, UserRole.SUB_ADMIN):
+            fac = db.execute(select(Faculty).where(Faculty.user_id == user.id)).scalar_one_or_none()
+            if not fac:
+                return []
+            stmt = stmt.where(TimetableSlot.faculty_id == fac.id)
+        return list(db.execute(stmt).scalars().all())
+
+    @staticmethod
+    def update_timetable_slot(
+        db: Session,
+        slot_id: str,
+        data: TimetableSlotUpdate,
+        user: User,
+    ) -> TimetableSlot:
+        slot = db.get(TimetableSlot, slot_id)
+        if not slot:
+            raise ResourceNotFoundError("TimetableSlot", slot_id)
+        offering = db.get(SubjectOffering, slot.offering_id)
+        subject = db.get(Subject, offering.subject_id) if offering else None
+        if user.role == UserRole.ADMIN and (not subject or user.department_id != subject.department_id):
+            raise PermissionDeniedError(
+                message="Department administrators may only update timetable slots within their assigned department.",
+                reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+            )
+        if data.day_of_week is not None:
+            slot.day_of_week = data.day_of_week
+        if data.start_time is not None:
+            slot.start_time = data.start_time
+        if data.end_time is not None:
+            slot.end_time = data.end_time
+        if data.room_code is not None:
+            slot.room_code = data.room_code
+        if data.is_active is not None:
+            slot.is_active = data.is_active
+        db.commit()
+        db.refresh(slot)
+        return slot
+
+    @staticmethod
+    def create_faculty_substitution(
+        db: Session,
+        data: FacultySubstitutionCreate,
+        user: User,
+    ) -> FacultySubstitution:
+        offering = db.get(SubjectOffering, data.offering_id)
+        if not offering:
+            raise ResourceNotFoundError("SubjectOffering", data.offering_id)
+        subject = db.get(Subject, offering.subject_id)
+        if user.role == UserRole.ADMIN and (not subject or user.department_id != subject.department_id):
+            raise PermissionDeniedError(
+                message="Department administrators may only authorize substitutions within their assigned department.",
+                reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+            )
+        if data.original_faculty_id == data.substitute_faculty_id:
+            raise BusinessRuleViolationError(
+                message="Substitute faculty must differ from original faculty.",
+                reason_code="INVALID_SUBSTITUTION",
+            )
+        sub = FacultySubstitution(
+            offering_id=data.offering_id,
+            slot_id=data.slot_id,
+            original_faculty_id=data.original_faculty_id,
+            substitute_faculty_id=data.substitute_faculty_id,
+            substitution_date=data.substitution_date,
+            reason=data.reason,
+            status="APPROVED",
+            approved_by_user_id=user.id,
+        )
+        db.add(sub)
+        db.commit()
+        db.refresh(sub)
+        return sub
+
+    @staticmethod
+    def list_faculty_substitutions(
+        db: Session,
+        user: User,
+        offering_id: Optional[str] = None,
+    ) -> List[FacultySubstitution]:
+        stmt = select(FacultySubstitution).order_by(FacultySubstitution.substitution_date.desc())
+        if offering_id:
+            stmt = stmt.where(FacultySubstitution.offering_id == offering_id)
+        if user.role == UserRole.ADMIN and user.department_id:
+            stmt = stmt.join(SubjectOffering, FacultySubstitution.offering_id == SubjectOffering.id).join(
+                Subject, SubjectOffering.subject_id == Subject.id
+            ).where(Subject.department_id == user.department_id)
+        return list(db.execute(stmt).scalars().all())
+
+    @staticmethod
+    def create_timetable_exception(
+        db: Session,
+        data: TimetableExceptionCreate,
+        user: User,
+    ) -> TimetableException:
+        offering = db.get(SubjectOffering, data.offering_id)
+        if not offering:
+            raise ResourceNotFoundError("SubjectOffering", data.offering_id)
+        subject = db.get(Subject, offering.subject_id)
+        if user.role == UserRole.ADMIN and (not subject or user.department_id != subject.department_id):
+            raise PermissionDeniedError(
+                message="Department administrators may only manage timetable exceptions within their assigned department.",
+                reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+            )
+        exc = TimetableException(
+            offering_id=data.offering_id,
+            slot_id=data.slot_id,
+            exception_date=data.exception_date,
+            exception_type=data.exception_type,
+            rescheduled_date=data.rescheduled_date,
+            rescheduled_start_time=data.rescheduled_start_time,
+            rescheduled_end_time=data.rescheduled_end_time,
+            rescheduled_room_code=data.rescheduled_room_code,
+            reason=data.reason,
+            created_by_user_id=user.id,
+        )
+        db.add(exc)
+        db.commit()
+        db.refresh(exc)
+        return exc
+
+    @staticmethod
+    def list_timetable_exceptions(
+        db: Session,
+        user: User,
+        offering_id: Optional[str] = None,
+    ) -> List[TimetableException]:
+        stmt = select(TimetableException).order_by(TimetableException.exception_date.desc())
+        if offering_id:
+            stmt = stmt.where(TimetableException.offering_id == offering_id)
+        if user.role == UserRole.ADMIN and user.department_id:
+            stmt = stmt.join(SubjectOffering, TimetableException.offering_id == SubjectOffering.id).join(
+                Subject, SubjectOffering.subject_id == Subject.id
+            ).where(Subject.department_id == user.department_id)
+        return list(db.execute(stmt).scalars().all())
+
+    @staticmethod
+    def get_faculty_schedule(
+        db: Session,
+        faculty_id: str,
+        start_date: Optional[date] = None,
+        days: int = 7,
+    ) -> List[FacultyScheduleEntry]:
+        anchor = start_date or date.today()
+        end_window = anchor + timedelta(days=max(0, days - 1))
+
+        own_slots = list(
+            db.execute(
+                select(TimetableSlot).where(
+                    TimetableSlot.faculty_id == faculty_id,
+                    TimetableSlot.is_active == True,
+                )
+            ).scalars().all()
+        )
+        subs_in = list(
+            db.execute(
+                select(FacultySubstitution).where(
+                    FacultySubstitution.substitute_faculty_id == faculty_id,
+                    FacultySubstitution.substitution_date >= anchor,
+                    FacultySubstitution.substitution_date <= end_window,
+                    FacultySubstitution.status == "APPROVED",
+                )
+            ).scalars().all()
+        )
+        subs_out = list(
+            db.execute(
+                select(FacultySubstitution).where(
+                    FacultySubstitution.original_faculty_id == faculty_id,
+                    FacultySubstitution.substitution_date >= anchor,
+                    FacultySubstitution.substitution_date <= end_window,
+                    FacultySubstitution.status == "APPROVED",
+                )
+            ).scalars().all()
+        )
+
+        offering_ids = {s.offering_id for s in own_slots} | {s.offering_id for s in subs_in}
+        if not offering_ids:
+            return []
+
+        offerings = {
+            o.id: o
+            for o in db.execute(select(SubjectOffering).where(SubjectOffering.id.in_(offering_ids))).scalars().all()
+        }
+        subjects = {
+            sub.id: sub
+            for sub in db.execute(
+                select(Subject).where(Subject.id.in_([o.subject_id for o in offerings.values()]))
+            ).scalars().all()
+        }
+        exceptions = list(
+            db.execute(
+                select(TimetableException).where(
+                    TimetableException.offering_id.in_(offering_ids),
+                    TimetableException.exception_date >= anchor,
+                    TimetableException.exception_date <= end_window,
+                )
+            ).scalars().all()
+        )
+        exc_by_key = {(e.offering_id, e.exception_date): e for e in exceptions}
+        sub_out_by_key = {(s.offering_id, s.substitution_date): s for s in subs_out}
+
+        entries: List[FacultyScheduleEntry] = []
+        for offset in range(max(1, days)):
+            cur_date = anchor + timedelta(days=offset)
+            dow = cur_date.weekday()
+            for slot in own_slots:
+                if slot.day_of_week != dow:
+                    continue
+                off = offerings.get(slot.offering_id)
+                sub = subjects.get(off.subject_id) if off else None
+                if not off or not sub:
+                    continue
+                exc = exc_by_key.get((off.id, cur_date))
+                sub_out = sub_out_by_key.get((off.id, cur_date))
+                status_label = "SCHEDULED"
+                sched_date = cur_date
+                start_t = slot.start_time
+                end_t = slot.end_time
+                room = slot.room_code
+                notes = None
+                if exc:
+                    status_label = exc.exception_type
+                    notes = exc.reason
+                    if exc.exception_type == "RESCHEDULED":
+                        sched_date = exc.rescheduled_date or cur_date
+                        start_t = exc.rescheduled_start_time or start_t
+                        end_t = exc.rescheduled_end_time or end_t
+                        room = exc.rescheduled_room_code or room
+                elif sub_out:
+                    status_label = "SUBSTITUTED_OUT"
+                    notes = sub_out.reason
+
+                entries.append(
+                    FacultyScheduleEntry(
+                        slot_id=slot.id,
+                        offering_id=off.id,
+                        subject_code=sub.code,
+                        subject_name=sub.name,
+                        section=off.section,
+                        scheduled_date=sched_date,
+                        day_of_week=sched_date.weekday(),
+                        start_time=start_t,
+                        end_time=end_t,
+                        room_code=room,
+                        schedule_status=status_label,
+                        notes=notes,
+                    )
+                )
+
+            for s_in in subs_in:
+                if s_in.substitution_date != cur_date:
+                    continue
+                off = offerings.get(s_in.offering_id)
+                sub = subjects.get(off.subject_id) if off else None
+                if not off or not sub:
+                    continue
+                ref_slot = db.get(TimetableSlot, s_in.slot_id) if s_in.slot_id else None
+                entries.append(
+                    FacultyScheduleEntry(
+                        slot_id=s_in.slot_id or s_in.id,
+                        offering_id=off.id,
+                        subject_code=sub.code,
+                        subject_name=sub.name,
+                        section=off.section,
+                        scheduled_date=cur_date,
+                        day_of_week=dow,
+                        start_time=ref_slot.start_time if ref_slot else "09:00",
+                        end_time=ref_slot.end_time if ref_slot else "09:50",
+                        room_code=ref_slot.room_code if ref_slot else "LH-101",
+                        schedule_status="SUBSTITUTE_DUTY",
+                        notes=s_in.reason,
+                    )
+                )
+
+        entries.sort(key=lambda e: (e.scheduled_date, e.start_time))
+        return entries

@@ -108,7 +108,13 @@ def test_academic_offering_class_pack_endpoint(auth_client, db_session, seed_dat
     assert pack["schema_version"] == "1.0.0"
     assert pack["consent_version"] == "DPDP_ACT_2023_V1"
     assert "expires_at" in pack
+    assert "model_artifact_hash" in pack
+    assert len(pack["model_artifact_hash"]) == 64
+    assert pack["size_bytes"] > 0
     assert len(pack["integrity_hmac_sha256"]) == 64
+    for stu in pack["students"]:
+        assert "biometric_consent_active" in stu
+        assert "profile_version" in stu
 
     # Negative test 1: Student role strictly denied (Section 4.4)
     from app.domain.models.academic import User

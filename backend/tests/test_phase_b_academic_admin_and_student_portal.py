@@ -410,6 +410,8 @@ def test_export_offering_attendance_xlsx(db_session: Session, phase_b_env: dict)
     assert res.status_code == 200
     assert "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" in res.headers["content-type"]
     assert f'filename="attendance_{offering_id[:8]}.xlsx"' in res.headers["content-disposition"]
+    assert len(res.headers.get("x-export-sha256", "")) == 64
+    assert "x-export-generated-at" in res.headers
 
     # Validate workbook contents using openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(res.content))

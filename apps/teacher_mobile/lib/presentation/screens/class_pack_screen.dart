@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/ai/model_pack_manager.dart';
 import '../../core/storage/class_pack.dart';
 import '../../core/storage/class_pack_manager.dart';
 import '../../core/theme/app_theme.dart';
+import '../../logic/auth_provider.dart';
 import '../../logic/session_provider.dart';
 
 class ClassPackScreen extends ConsumerStatefulWidget {
@@ -49,9 +51,14 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
 
     try {
       final api = ref.read(apiProvider);
+      final authState = ref.read(authProvider);
+      final activeModelArtifactId =
+          ModelPackManager().activePack.recognizerFileName.replaceFirst('.onnx', '');
       await _manager.downloadClassPack(
         pack.id,
         apiService: api,
+        expectedFacultyId: authState.userId,
+        expectedModelArtifactId: activeModelArtifactId,
         onProgress: (p) {
           if (mounted) setState(() => _downloadProgress = p);
         },

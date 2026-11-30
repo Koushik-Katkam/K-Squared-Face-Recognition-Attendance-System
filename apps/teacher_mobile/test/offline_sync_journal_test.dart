@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frs_teacher_app/core/network/offline_sync_journal.dart';
 
@@ -275,8 +277,67 @@ void main() {
 
         final storage3 = EncryptedFileJournalStorage(encFile, secretKey: 'test_secret_key_123');
         final journal3 = OfflineSyncJournal(storage: storage3);
-        // Tampered payload fails HMAC verification and refuses to load corrupt data
+        // Tampered payload fails AES-GCM verification, preserves .corrupt.bak, sets storageError, and refuses overwrite
         expect(journal3.queueLength, 0);
+        expect(journal3.isStorageAvailable, isFalse);
+        expect(journal3.storageError, isNotNull);
+        expect(File('${encFile.path}.corrupt.bak').existsSync(), isTrue);
+      } finally {
+        if (tempDir.existsSync()) {
+          tempDir.deleteSync(recursive: true);
+        }
+      }
+    });
+
+    test('EncryptedFileJournalStorage migrates authentic legacy HMAC journal to AES-256-GCM and propagates write failures (NEW-52, NEW-53)', () {
+      final tempDir = Directory.systemTemp.createTempSync('k2_legacy_journal_test_');
+      try {
+        final legacyFile = File('${tempDir.path}/legacy_journal.dat');
+        const secretKey = 'test_legacy_migration_secret_key_32b';
+        final legacyJson = jsonEncode([
+          {
+            'id': 'mut-legacy-01',
+            'mutation_type': 'MANUAL_ATTENDANCE',
+            'account_id': 'FAC-LEG-01',
+            'session_id': 'SES-LEG-01',
+            'idempotency_key': 'idemp-leg-01',
+            'payload': {'student_id': 'STU-LEG', 'status': 'PRESENT_CONFIRMED'},
+            'created_at': DateTime.now().toIso8601String(),
+            'attempt_count': 0,
+            'status': 'pending',
+          }
+        ]);
+        final b64Payload = base64Encode(utf8.encode(legacyJson));
+        final mac = Hmac(sha256, utf8.encode(secretKey)).convert(utf8.encode(b64Payload)).toString();
+        legacyFile.writeAsStringSync('$mac:$b64Payload', flush: true);
+
+        final migratedStorage = EncryptedFileJournalStorage(legacyFile, secretKey: secretKey);
+        final migratedJournal = OfflineSyncJournal(storage: migratedStorage);
+
+        expect(migratedJournal.isStorageAvailable, isTrue);
+        expect(migratedJournal.queueLength, 1);
+        expect(migratedJournal.getPendingMutationsForAccount('FAC-LEG-01').first.id, 'mut-legacy-01');
+        expect(File('${legacyFile.path}.legacy.bak').existsSync(), isTrue);
+
+        // Disk file should now be encrypted with K2G2 magic header
+        final upgradedRaw = base64Decode(legacyFile.readAsStringSync().trim());
+        expect(utf8.decode(upgradedRaw.sublist(0, 4)), 'K2G2');
+
+        // NEW-53: Propagate write failure cleanly without returning true
+        final failingJournal = OfflineSyncJournal(storage: _FailingWriteJournalStorage());
+        final ok = failingJournal.enqueueMutation(QueuedMutation(
+          id: 'mut-fail-write',
+          mutationType: 'MANUAL_ATTENDANCE',
+          accountId: 'FAC-ERR',
+          sessionId: 'SES-ERR',
+          idempotencyKey: 'idemp-err',
+          payload: {},
+          createdAt: DateTime.now(),
+        ));
+        expect(ok, isFalse);
+        expect(failingJournal.isStorageAvailable, isFalse);
+        expect(failingJournal.storageError, contains('STORAGE_WRITE_FAILED'));
+        expect(failingJournal.queueLength, 0);
       } finally {
         if (tempDir.existsSync()) {
           tempDir.deleteSync(recursive: true);
@@ -355,4 +416,17 @@ class _MockJournalKeyProvider implements JournalKeyProvider {
   Future<void> deleteKey() async {
     storedKey = null;
   }
+}
+
+class _FailingWriteJournalStorage implements JournalStorage {
+  @override
+  String? readJournalSync() => null;
+
+  @override
+  void writeJournalSync(String data) {
+    throw const FileSystemException('Simulated disk full failure');
+  }
+
+  @override
+  void clearJournalSync() {}
 }

@@ -95,3 +95,78 @@ def test_pg_dump_and_pg_restore_aes256_gcm_workflow(tmp_path: Path):
         )
         assert restore_res["status"] == "POSTGRES_RESTORED"
         assert restore_res["integrity_verified"] is True
+
+
+def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
+    """
+    Executes a real pg_dump -> AES-256-GCM encrypt -> decrypt -> pg_restore into a separate
+    disposable PostgreSQL database when TEST_POSTGRES_URL and pg_dump/pg_restore are available (NEW-59).
+    """
+    import os
+    import shutil
+    from urllib.parse import urlparse
+    import psycopg2
+
+    pg_url = os.getenv("TEST_POSTGRES_URL")
+    if not pg_url:
+        pytest.skip("TEST_POSTGRES_URL not set; skipping live PostgreSQL backup/restore drill")
+    if not shutil.which("pg_dump") or not shutil.which("pg_restore"):
+        pytest.skip("pg_dump / pg_restore binaries unavailable on host PATH")
+
+    clean_url = pg_url.replace("postgresql+psycopg2://", "postgresql://")
+    parsed = urlparse(clean_url)
+    restore_db_name = f"k2_restore_drill_{tmp_path.name[:8].lower().replace('-', '_')}"
+    admin_url = parsed._replace(path="/postgres").geturl()
+    target_url = parsed._replace(path=f"/{restore_db_name}").geturl()
+
+    # Ensure disposable target database exists cleanly
+    conn_admin = psycopg2.connect(admin_url)
+    conn_admin.autocommit = True
+    try:
+        with conn_admin.cursor() as cur:
+            cur.execute(f'DROP DATABASE IF EXISTS "{restore_db_name}"')
+            cur.execute(f'CREATE DATABASE "{restore_db_name}"')
+    finally:
+        conn_admin.close()
+
+    try:
+        mgr = DatabaseBackupManager(encryption_key="ci-live-postgres-backup-aes256gcm-key")
+        archive_path = tmp_path / "live_pg_backup.k2bak"
+
+        pkg = mgr.create_pg_dump_backup(clean_url, archive_path)
+        assert pkg["format"] == "K2_PG_DUMP_AES256GCM_V2"
+        assert archive_path.stat().st_size > 0
+
+        restore_res = mgr.restore_pg_dump_backup(
+            archive_path,
+            target_database_url=target_url,
+        )
+        assert restore_res["status"] == "POSTGRES_RESTORED"
+        assert restore_res["integrity_verified"] is True
+
+        # Verify restored database actually contains Alembic revision & core institutional tables
+        conn_restored = psycopg2.connect(target_url)
+        try:
+            with conn_restored.cursor() as cur:
+                cur.execute("SELECT version_num FROM alembic_version")
+                versions = [r[0] for r in cur.fetchall()]
+                assert len(versions) >= 1
+                cur.execute(
+                    "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"
+                )
+                table_count = cur.fetchone()[0]
+                assert table_count >= 15
+        finally:
+            conn_restored.close()
+    finally:
+        conn_cleanup = psycopg2.connect(admin_url)
+        conn_cleanup.autocommit = True
+        try:
+            with conn_cleanup.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (restore_db_name,),
+                )
+                cur.execute(f'DROP DATABASE IF EXISTS "{restore_db_name}"')
+        finally:
+            conn_cleanup.close()

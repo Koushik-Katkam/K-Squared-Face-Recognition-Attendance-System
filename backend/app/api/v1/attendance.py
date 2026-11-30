@@ -247,12 +247,18 @@ def export_offering_attendance_csv(
             status_label,
         ])
 
+    import hashlib
+    from datetime import datetime, timezone
     csv_data = output.getvalue()
+    export_sha256 = hashlib.sha256(csv_data.encode("utf-8")).hexdigest()
+    generated_at = datetime.now(timezone.utc).isoformat()
     return Response(
         content=csv_data,
         media_type="text/csv",
         headers={
-            "Content-Disposition": f'attachment; filename="attendance_{offering_id[:8]}.csv"'
+            "Content-Disposition": f'attachment; filename="attendance_{offering_id[:8]}.csv"',
+            "X-Export-SHA256": export_sha256,
+            "X-Export-Generated-At": generated_at,
         },
     )
 
@@ -389,15 +395,90 @@ def export_offering_attendance_xlsx(
             col_letter = openpyxl.utils.get_column_letter(col[0].column)
             ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
 
+    import hashlib
+    from datetime import datetime, timezone
     buf = io.BytesIO()
     wb.save(buf)
     xlsx_bytes = buf.getvalue()
+    export_sha256 = hashlib.sha256(xlsx_bytes).hexdigest()
+    generated_at = datetime.now(timezone.utc).isoformat()
 
     return Response(
         content=xlsx_bytes,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="attendance_{offering_id[:8]}.xlsx"'
+            "Content-Disposition": f'attachment; filename="attendance_{offering_id[:8]}.xlsx"',
+            "X-Export-SHA256": export_sha256,
+            "X-Export-Generated-At": generated_at,
+        },
+    )
+
+
+@router.get("/offerings/{offering_id}/corrections/export/csv")
+def export_offering_correction_history_csv(
+    offering_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    Exports audited post-commit attendance overrides and appeals for an offering as CSV
+    with CWE-1236 formula neutralization and X-Export-SHA256 digest header.
+    """
+    import csv
+    import hashlib
+    import io
+    from datetime import datetime, timezone
+    from app.domain.enums import AuditAction
+    from app.domain.models.audit import AuditEvent
+    from app.domain.models.session import AttendanceSession
+
+    _verify_offering_access(db=db, current_user=current_user, offering_id=offering_id)
+
+    sess_ids = list(
+        db.execute(select(AttendanceSession.id).where(AttendanceSession.offering_id == offering_id)).scalars().all()
+    )
+    events = (
+        list(
+            db.execute(
+                select(AuditEvent)
+                .where(
+                    AuditEvent.session_id.in_(sess_ids),
+                    AuditEvent.action.in_([AuditAction.POST_COMMIT_OVERRIDE, AuditAction.APPEAL_PROCESSED]),
+                )
+                .order_by(AuditEvent.timestamp.desc())
+            )
+            .scalars()
+            .all()
+        )
+        if sess_ids
+        else []
+    )
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Event ID", "Session ID", "Action", "Actor User ID", "Reason", "Before State", "After State", "Timestamp"])
+    for ev in events:
+        act = ev.action.value if hasattr(ev.action, "value") else str(ev.action)
+        writer.writerow([
+            _sanitize_cell(ev.id),
+            _sanitize_cell(ev.session_id or ""),
+            _sanitize_cell(act),
+            _sanitize_cell(ev.actor_id),
+            _sanitize_cell(ev.reason),
+            _sanitize_cell(str(ev.before_state or "")),
+            _sanitize_cell(str(ev.after_state or "")),
+            ev.timestamp.isoformat() if ev.timestamp else "",
+        ])
+
+    csv_data = output.getvalue()
+    export_sha256 = hashlib.sha256(csv_data.encode("utf-8")).hexdigest()
+    return Response(
+        content=csv_data,
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="corrections_{offering_id[:8]}.csv"',
+            "X-Export-SHA256": export_sha256,
+            "X-Export-Generated-At": datetime.now(timezone.utc).isoformat(),
         },
     )
 

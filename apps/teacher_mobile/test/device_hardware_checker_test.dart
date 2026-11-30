@@ -22,6 +22,9 @@ class MockHardwareDelegate implements DeviceHardwareDelegate {
 
   @override
   Future<String> getThermalStatus() async => mockThermal;
+
+  @override
+  Future<double?> getTiltDegrees() async => 1.5;
 }
 
 void main() {

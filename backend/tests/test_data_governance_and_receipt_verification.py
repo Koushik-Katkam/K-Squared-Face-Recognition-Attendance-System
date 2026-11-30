@@ -166,12 +166,28 @@ def test_ephemeral_raw_frame_retention_and_purging(db_session: Session, seed_dat
     db_session.add(batch)
     db_session.flush()
 
-    # Create temporary dummy image file on disk
-    temp_dir = tempfile.gettempdir()
-    dummy_frame_path = os.path.join(temp_dir, f"test_purge_frame_{session.id}.jpg")
+    # Create temporary dummy image file strictly inside configured settings.STORAGE_DIR (NEW-55)
+    from app.core.config import settings
+    os.makedirs(settings.STORAGE_DIR, exist_ok=True)
+    dummy_frame_path = os.path.join(settings.STORAGE_DIR, f"test_purge_frame_{session.id}.jpg")
     with open(dummy_frame_path, "wb") as f:
         f.write(b"RAW_CLASSROOM_PIXEL_DATA_TO_BE_PURGED_2026")
     assert os.path.exists(dummy_frame_path)
+
+    # Also test that a frame stored outside STORAGE_DIR (in system temp dir) is safely blocked
+    outside_path = os.path.join(tempfile.gettempdir(), f"outside_frame_{session.id}.jpg")
+    with open(outside_path, "wb") as f:
+        f.write(b"OUTSIDE_ROOT_MUST_NOT_UNLINK")
+    outside_frame = Frame(
+        batch_id=batch.id,
+        frame_index=2,
+        content_sha256="sha256_outside_root_frame_02",
+        width=1920,
+        height=1080,
+        storage_path=outside_path,
+        status="PROCESSED",
+    )
+    db_session.add(outside_frame)
 
     frame = Frame(
         batch_id=batch.id,
@@ -205,10 +221,14 @@ def test_ephemeral_raw_frame_retention_and_purging(db_session: Session, seed_dat
     assert purge_resp.purged_frames_count >= 1
     assert purge_resp.freed_bytes > 0
     assert not os.path.exists(dummy_frame_path)  # File removed from disk
+    assert os.path.exists(outside_path)  # Outside STORAGE_DIR must NOT be unlinked
+    os.unlink(outside_path)
 
     db_session.refresh(frame)
+    db_session.refresh(outside_frame)
     assert frame.status == "PURGED"
     assert frame.storage_path.startswith("[PURGED_AT_")
+    assert outside_frame.status == "DELETION_FAILED"
 
     # 3. Verify append-only AuditEvent logged
     audit = db_session.get(AuditEvent, purge_resp.audit_event_id)

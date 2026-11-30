@@ -21,6 +21,7 @@ import {
   FileText,
   Camera,
   Database,
+  CalendarClock,
 } from "lucide-react";
 import { logoutApi, getStoredUser, StoredAuthUser } from "@/lib/api";
 
@@ -39,6 +40,7 @@ const allNavigationItems: NavItem[] = [
   { name: "Attendance Appeals", href: "/admin/appeals", icon: FileText, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
   { name: "Academic Structure", href: "/academic/structure", icon: Building2, allowedRoles: ["DEVELOPER", "SUPER_ADMIN"] },
   { name: "Course Offerings", href: "/academic/offerings", icon: BookOpen, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
+  { name: "Timetable & Substitutions", href: "/academic/timetable", icon: CalendarClock, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
   { name: "Joint-Class Groups", href: "/academic/joint-groups", icon: GitMerge, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
   { name: "Live Roster Preview", href: "/roster-preview", icon: Eye, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
   { name: "Attendance Analytics", href: "/reports/attendance", icon: BarChart3, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },

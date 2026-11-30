@@ -503,7 +503,98 @@ class LocalDatabaseService {
     });
   }
 
-  /// Retrieves enrolled students from local encrypted storage.
+  /// Builds the expiry- and account-enforced query for cached student rosters (NEW-50).
+  static Map<String, dynamic> buildEnrolledStudentsQuerySpec({
+    String? activeAccountId,
+    String? departmentCode,
+    String? academicYear,
+    String? packId,
+  }) {
+    final conditions = <String>[
+      's.is_active = 1',
+      'cp.is_downloaded = 1',
+      'cp.expires_at IS NOT NULL',
+    ];
+    final args = <dynamic>[];
+
+    if (activeAccountId != null && activeAccountId.isNotEmpty) {
+      conditions.add('cp.owner_account_id = ?');
+      conditions.add('s.owner_account_id = ?');
+      args.add(activeAccountId);
+      args.add(activeAccountId);
+    }
+
+    if (packId != null && packId.isNotEmpty) {
+      conditions.add('s.pack_id = ?');
+      args.add(packId);
+    } else if (academicYear != null && academicYear.isNotEmpty && academicYear != 'ALL') {
+      conditions.add('s.academic_year = ?');
+      args.add(academicYear);
+    }
+
+    if (departmentCode != null && departmentCode.isNotEmpty && departmentCode != 'ALL') {
+      conditions.add('s.department = ?');
+      args.add(departmentCode);
+    }
+
+    final sql = '''
+      SELECT s.student_id, s.roll_number, s.full_name, s.department, s.academic_year, s.portrait_base64, cp.expires_at
+      FROM enrolled_students s
+      JOIN class_packs cp ON s.pack_id = cp.id
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY s.roll_number ASC
+    ''';
+    return {'sql': sql, 'args': args};
+  }
+
+  /// Builds the expiry- and account-enforced query for on-device face matching (NEW-50).
+  static Map<String, dynamic> buildVectorMatchQuerySpec({
+    required String namespace,
+    required String academicYear,
+    String? activeAccountId,
+    String? packId,
+  }) {
+    final conditions = <String>[
+      'e.namespace = ?',
+      's.academic_year = ?',
+      's.is_active = 1',
+      'cp.is_downloaded = 1',
+      'cp.expires_at IS NOT NULL',
+    ];
+    final args = <dynamic>[namespace, academicYear];
+
+    if (activeAccountId != null && activeAccountId.isNotEmpty) {
+      conditions.add('cp.owner_account_id = ?');
+      conditions.add('s.owner_account_id = ?');
+      args.add(activeAccountId);
+      args.add(activeAccountId);
+    }
+
+    if (packId != null && packId.isNotEmpty) {
+      conditions.add('s.pack_id = ?');
+      args.add(packId);
+    }
+
+    final sql = '''
+      SELECT e.student_id, e.vector_json, s.roll_number, s.full_name, s.portrait_base64, cp.expires_at
+      FROM student_embeddings e
+      JOIN enrolled_students s ON e.student_id = s.student_id
+      JOIN class_packs cp ON s.pack_id = cp.id
+      WHERE ${conditions.join(' AND ')}
+    ''';
+    return {'sql': sql, 'args': args};
+  }
+
+  static bool _isRowFromUnexpiredPack(Map<String, dynamic> row, {DateTime? nowUtc}) {
+    final rawExp = row['expires_at'] as String?;
+    if (rawExp == null || rawExp.trim().isEmpty) return false;
+    final exp = DateTime.tryParse(rawExp.trim());
+    if (exp == null) return false;
+    final now = nowUtc ?? DateTime.now().toUtc();
+    return exp.toUtc().isAfter(now);
+  }
+
+  /// Retrieves enrolled students from local encrypted storage, enforcing pack expiry and account isolation.
   Future<List<Map<String, dynamic>>> getLocalEnrolledStudents({
     String? departmentCode,
     String? academicYear,
@@ -511,63 +602,48 @@ class LocalDatabaseService {
     String? modelNamespace,
   }) async {
     final database = db;
-    String query = '''
-      SELECT s.student_id, s.roll_number, s.full_name, s.department, s.academic_year, s.portrait_base64
-      FROM enrolled_students s
-      WHERE s.is_active = 1
-    ''';
-    List<dynamic> args = [];
+    final spec = buildEnrolledStudentsQuerySpec(
+      activeAccountId: _activeAccountId,
+      departmentCode: departmentCode,
+      academicYear: academicYear,
+      packId: packId,
+    );
+    final rows = await database.rawQuery(spec['sql'] as String, spec['args'] as List<dynamic>);
+    final now = DateTime.now().toUtc();
 
-    if (_activeAccountId != null && _activeAccountId!.isNotEmpty) {
-      query += ' AND (s.owner_account_id IS NULL OR s.owner_account_id = ?)';
-      args.add(_activeAccountId);
-    }
-
-    if (packId != null && packId.isNotEmpty) {
-      query += ' AND s.pack_id = ?';
-      args.add(packId);
-    } else if (academicYear != null && academicYear.isNotEmpty) {
-      if (academicYear != 'ALL') {
-        query += ' AND s.academic_year = ?';
-        args.add(academicYear);
-      }
-    }
-
-    if (departmentCode != null && departmentCode.isNotEmpty && departmentCode != 'ALL') {
-      query += ' AND s.department = ?';
-      args.add(departmentCode);
-    }
-
-    query += ' ORDER BY s.roll_number ASC';
-    final rows = await database.rawQuery(query, args);
-
-    return rows.map((r) => {
-      'student_id': r['student_id'],
-      'roll_number': r['roll_number'],
-      'full_name': r['full_name'],
-      'department': r['department'],
-      'academic_year': r['academic_year'],
-      'portrait_base64': r['portrait_base64'],
-      'portrait_url': null,
-    }).toList();
+    return rows
+        .where((r) => _isRowFromUnexpiredPack(r, nowUtc: now))
+        .map((r) => {
+              'student_id': r['student_id'],
+              'roll_number': r['roll_number'],
+              'full_name': r['full_name'],
+              'department': r['department'],
+              'academic_year': r['academic_year'],
+              'portrait_base64': r['portrait_base64'],
+              'portrait_url': null,
+            })
+        .toList();
   }
 
-  /// Performs vector search across local templates in memory using Cosine Similarity.
+  /// Performs vector search across local templates from active, unexpired, account-owned packs.
   Future<Map<String, dynamic>?> matchVector({
     required List<double> queryVector,
     required String namespace,
     String academicYear = 'First Year',
+    String? packId,
     double matchThreshold = 0.380,
     double marginThreshold = 0.080,
   }) async {
     final database = db;
-
-    final rows = await database.rawQuery('''
-      SELECT e.student_id, e.vector_json, s.roll_number, s.full_name, s.portrait_base64
-      FROM student_embeddings e
-      JOIN enrolled_students s ON e.student_id = s.student_id
-      WHERE e.namespace = ? AND s.academic_year = ? AND s.is_active = 1
-    ''', [namespace, academicYear]);
+    final spec = buildVectorMatchQuerySpec(
+      namespace: namespace,
+      academicYear: academicYear,
+      activeAccountId: _activeAccountId,
+      packId: packId,
+    );
+    final rawRows = await database.rawQuery(spec['sql'] as String, spec['args'] as List<dynamic>);
+    final now = DateTime.now().toUtc();
+    final rows = rawRows.where((r) => _isRowFromUnexpiredPack(r, nowUtc: now)).toList();
 
     if (rows.isEmpty) return null;
 

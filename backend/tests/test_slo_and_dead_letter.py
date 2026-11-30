@@ -167,7 +167,7 @@ def test_worker_fencing_and_dead_letter_retry_endpoint(db_session, seed_data):
     from app.core.security import create_access_token
     from app.domain.enums import JobType
 
-    # 1. Worker fencing: stale/wrong worker cannot complete an active job
+    # 1. Worker fencing: stale/wrong worker OR wrong lease_token OR expired lease cannot complete/fail an active job
     leased_job = VisionJob(
         id="job-fence-001",
         session_id="sess-fence",
@@ -177,6 +177,7 @@ def test_worker_fencing_and_dead_letter_retry_endpoint(db_session, seed_data):
         correlation_id="corr-fence-001",
         status=JobState.RUNNING,
         worker_id="worker-active",
+        lease_token="token-generation-2",
         attempt_count=1,
         max_attempts=3,
         lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
@@ -186,6 +187,48 @@ def test_worker_fencing_and_dead_letter_retry_endpoint(db_session, seed_data):
 
     with pytest.raises(ValueError, match="stale or fenced"):
         QueueService.complete_job(db_session, "job-fence-001", worker_id="worker-stale", success=True)
+
+    # Even same worker_id with stale lease_token from prior attempt is rejected (NEW-57)
+    with pytest.raises(ValueError, match="stale or fenced"):
+        QueueService.complete_job(
+            db_session,
+            "job-fence-001",
+            worker_id="worker-active",
+            success=True,
+            lease_token="token-generation-1-stale",
+        )
+    assert QueueService.heartbeat(
+        db_session,
+        "job-fence-001",
+        worker_id="worker-active",
+        lease_token="token-generation-1-stale",
+    ) is False
+    with pytest.raises(ValueError, match="not actively leased"):
+        QueueService.record_job_failure(
+            db_session,
+            "job-fence-001",
+            error_message="stale worker error",
+            worker_id="worker-active",
+            lease_token="token-generation-1-stale",
+        )
+
+    # Expired lease on same worker is also rejected on heartbeat & complete_job
+    leased_job.lease_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    db_session.commit()
+    assert QueueService.heartbeat(
+        db_session,
+        "job-fence-001",
+        worker_id="worker-active",
+        lease_token="token-generation-2",
+    ) is False
+    with pytest.raises(ValueError, match="stale or fenced"):
+        QueueService.complete_job(
+            db_session,
+            "job-fence-001",
+            worker_id="worker-active",
+            success=True,
+            lease_token="token-generation-2",
+        )
 
     # 2. Reap expired exhausted leases to dead-letter queue
     exhausted_job = VisionJob(

@@ -413,6 +413,8 @@ class EnrollmentService:
             db=db,
         )
         db.commit()
+        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
+        RecognizerAdapter.invalidate_gallery_cache()
         db.refresh(sub)
 
         return sub
@@ -434,6 +436,8 @@ class EnrollmentService:
             db=db,
         )
         db.commit()
+        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
+        RecognizerAdapter.invalidate_gallery_cache()
         db.refresh(sub)
 
         return sub
@@ -455,6 +459,8 @@ class EnrollmentService:
             db=db,
         )
         db.commit()
+        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
+        RecognizerAdapter.invalidate_gallery_cache()
         db.refresh(sub)
 
         return sub
@@ -726,6 +732,8 @@ class EnrollmentService:
 
         # 8. Commit and broadcast
         db.commit()
+        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
+        RecognizerAdapter.invalidate_gallery_cache()
         db.refresh(student)
         db.refresh(sub)
 

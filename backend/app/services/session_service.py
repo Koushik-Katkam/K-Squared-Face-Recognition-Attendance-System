@@ -32,7 +32,7 @@ class SessionService:
         """
         session_date = data.session_date or date.today()
 
-        # 1. Server-side faculty assignment check
+        # 1. Server-side faculty assignment check & cancellation guard
         AcademicService.verify_faculty_assignment(
             db=db,
             faculty_id=faculty_id,
@@ -40,6 +40,23 @@ class SessionService:
             class_group_id=data.class_group_id,
             check_date=session_date,
         )
+        from app.domain.models.academic import TimetableException
+        cancelled = db.execute(
+            select(TimetableException).where(
+                and_(
+                    TimetableException.offering_id == data.offering_id,
+                    TimetableException.exception_date == session_date,
+                    TimetableException.exception_type == "CANCELLED",
+                )
+            )
+        ).scalar_one_or_none()
+        if cancelled:
+            raise StateTransitionError(
+                message=f"Class session for offering {data.offering_id} on {session_date.isoformat()} is marked CANCELLED ({cancelled.reason}).",
+                current_state="CANCELLED",
+                attempted_state="ROSTER_FROZEN",
+                reason_code="CLASS_CANCELLED_ON_DATE",
+            )
 
         # 2. Create session entity
         session = AttendanceSession(

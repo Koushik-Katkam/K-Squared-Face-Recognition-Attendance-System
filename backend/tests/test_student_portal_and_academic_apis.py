@@ -44,7 +44,10 @@ def db():
             seed_kucet_institutional_data(session)
         yield session
     finally:
+        session.rollback()
         session.close()
+        if session.bind and session.bind.dialect.name == "sqlite":
+            Base.metadata.drop_all(bind=engine)
 
 
 def test_student_portal_and_academic_workflows(client, db):

@@ -1,8 +1,9 @@
 name: K² FRS CD Deployment Pipeline
 
 on:
-  push:
-    branches: [main]
+  workflow_run:
+    workflows: ["K² FRS CI Pipeline"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -18,19 +19,37 @@ jobs:
   # ============================================================================
   build-and-push-images:
     name: Build & Push Container Images (GHCR)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: read
       packages: write
     steps:
+      - name: Verify Same-Commit CI & Security Audit Gate
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "Verifying all checks on commit $TARGET_SHA before building/publishing..."
+          SEC_STATE=$(gh api "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '.check_runs[] | select(.name | test("Audit|CodeQL|Bandit|Supply Chain"; "i")) | .conclusion' | grep -vE '^(success|neutral|skipped)$' || true)
+          if [ -n "$SEC_STATE" ]; then
+            echo "::error::Commit $TARGET_SHA has non-passing security audit checks: $SEC_STATE"
+            exit 1
+          fi
+
       - name: Checkout Source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.10.0
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v3.10.0
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
@@ -55,7 +74,7 @@ jobs:
 
       # Build & Push Backend API
       - name: Build & Push Backend API Image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.15.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v6.15.0
         with:
           context: ./backend
           file: ./backend/Dockerfile
@@ -66,7 +85,7 @@ jobs:
 
       # Build & Push Vision Worker
       - name: Build & Push Vision Worker Image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.15.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v6.15.0
         with:
           context: ./backend
           file: ./backend/Dockerfile.worker
@@ -77,7 +96,7 @@ jobs:
 
       # Build & Push Admin Console
       - name: Build & Push Admin Console Web Image
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.15.0
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v6.15.0
         with:
           context: ./apps/admin_console
           file: ./apps/admin_console/Dockerfile
@@ -91,6 +110,9 @@ jobs:
   # ============================================================================
   build-android:
     name: Build Android APK Release
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -99,13 +121,28 @@ jobs:
       run:
         working-directory: apps/teacher_mobile
     steps:
+      - name: Verify Same-Commit CI & Security Audit Gate
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "Verifying all checks on commit $TARGET_SHA before building/publishing..."
+          SEC_STATE=$(gh api "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '.check_runs[] | select(.name | test("Audit|CodeQL|Bandit|Supply Chain"; "i")) | .conclusion' | grep -vE '^(success|neutral|skipped)$' || true)
+          if [ -n "$SEC_STATE" ]; then
+            echo "::error::Commit $TARGET_SHA has non-passing security audit checks: $SEC_STATE"
+            exit 1
+          fi
+
       - name: Checkout Source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           persist-credentials: false
 
       - name: Setup Java
-        uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: "17"
@@ -153,7 +190,22 @@ jobs:
       - name: Build Release APK
         env:
           PROD_API_URL: ${{ secrets.PROD_API_URL || 'https://api.frs.kucet.ac.in/api/v1' }}
-        run: flutter build apk --release --android-skip-build-dependency-validation --dart-define="API_URL=$PROD_API_URL"
+          CLASS_PACK_PUBLIC_KEY_B64: ${{ secrets.CLASS_PACK_PUBLIC_KEY_B64 }}
+          STRICT_RELEASE_SIGNING: ${{ secrets.STRICT_RELEASE_SIGNING }}
+          REF_NAME: ${{ github.ref }}
+        run: |
+          if [ -z "$CLASS_PACK_PUBLIC_KEY_B64" ]; then
+            if [ "$STRICT_RELEASE_SIGNING" = "true" ] || [[ "$REF_NAME" == refs/tags/v* ]]; then
+              echo "::error::CLASS_PACK_PUBLIC_KEY_B64 secret is required for strict production APK builds (NEW-47)."
+              exit 1
+            fi
+            echo "::warning::CLASS_PACK_PUBLIC_KEY_B64 secret not set; release APK will fail closed until provisioned in CI secrets."
+          fi
+          DART_DEFINES=(--dart-define="API_URL=$PROD_API_URL")
+          if [ -n "$CLASS_PACK_PUBLIC_KEY_B64" ]; then
+            DART_DEFINES+=(--dart-define="CLASS_PACK_PUBLIC_KEY_B64=$CLASS_PACK_PUBLIC_KEY_B64")
+          fi
+          flutter build apk --release --android-skip-build-dependency-validation "${DART_DEFINES[@]}"
 
       - name: Verify Signed Release APK & Certificate
         env:
@@ -237,8 +289,22 @@ jobs:
     timeout-minutes: 15
     if: github.ref == 'refs/heads/main'
     steps:
+      - name: Verify Same-Commit CI & Security Audit Gate
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          echo "Verifying all checks on commit $TARGET_SHA before building/publishing..."
+          SEC_STATE=$(gh api "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '.check_runs[] | select(.name | test("Audit|CodeQL|Bandit|Supply Chain"; "i")) | .conclusion' | grep -vE '^(success|neutral|skipped)$' || true)
+          if [ -n "$SEC_STATE" ]; then
+            echo "::error::Commit $TARGET_SHA has non-passing security audit checks: $SEC_STATE"
+            exit 1
+          fi
+
       - name: Checkout Source
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 

@@ -148,8 +148,20 @@ def _verify_models_cached() -> Dict[str, Any]:
         return result
 
 
+def _get_storage_disk_free_mb() -> Optional[int]:
+    """Returns real available disk space in megabytes for STORAGE_DIR without synthetic defaults."""
+    import shutil
+    try:
+        storage_path = Path(settings.STORAGE_DIR)
+        storage_path.mkdir(parents=True, exist_ok=True)
+        usage = shutil.disk_usage(storage_path)
+        return int(usage.free // (1024 * 1024))
+    except OSError:
+        return None
+
+
 def _check_storage_ready() -> Tuple[bool, str]:
-    """Verifies configured Cloudinary credentials or writable local shared frame storage."""
+    """Verifies configured Cloudinary credentials or writable local shared frame storage with capacity check."""
     if (
         (settings.CLOUDINARY_CLOUD_NAME or os.getenv("CLOUDINARY_CLOUD_NAME"))
         and (settings.CLOUDINARY_API_KEY or os.getenv("CLOUDINARY_API_KEY"))
@@ -161,6 +173,9 @@ def _check_storage_ready() -> Tuple[bool, str]:
         return False, "CLOUDINARY_UNCONFIGURED"
 
     try:
+        free_mb = _get_storage_disk_free_mb()
+        if free_mb is not None and free_mb < 100:
+            return False, "STORAGE_DISK_CRITICAL"
         storage_path = Path(settings.STORAGE_DIR)
         storage_path.mkdir(parents=True, exist_ok=True)
         probe_file = storage_path / ".readiness_probe"
@@ -268,6 +283,7 @@ def readiness_probe(db: Session = Depends(get_db)):
     models_verified = _verify_models_cached()
     worker_state = _query_worker_status(db)
     storage_ok, storage_mode = _check_storage_ready()
+    storage_free_mb = _get_storage_disk_free_mb()
 
     strict_prod = settings.ENVIRONMENT in ("production", "staging")
     is_system_ready = bool(
@@ -288,6 +304,7 @@ def readiness_probe(db: Session = Depends(get_db)):
         "worker_queue": worker_state["status"],
         "worker_heartbeat": worker_state,
         "storage": storage_mode,
+        "storage_free_mb": storage_free_mb,
         "model_registry": {
             "detector_approved": detector_approved,
             "recognizer_approved": recognizer_approved,
@@ -358,6 +375,7 @@ def prometheus_metrics(db: Session = Depends(get_db)):
 
     storage_ok, _ = _check_storage_ready()
     storage_status = 1 if storage_ok else 0
+    storage_free_mb = _get_storage_disk_free_mb()
 
     lines = [
         "# HELP frs_uptime_seconds Total seconds elapsed since control plane process start.",
@@ -371,6 +389,10 @@ def prometheus_metrics(db: Session = Depends(get_db)):
         f'frs_service_status{{component="worker_queue"}} {worker_status}',
         f'frs_service_status{{component="model_registry"}} {registry_status}',
         f'frs_service_status{{component="storage"}} {storage_status}',
+        "",
+        "# HELP frs_storage_free_megabytes Measured free disk space on STORAGE_DIR in megabytes (-1 if unavailable).",
+        "# TYPE frs_storage_free_megabytes gauge",
+        f"frs_storage_free_megabytes {storage_free_mb if storage_free_mb is not None else -1}",
         "",
         "# HELP frs_vision_queue_pending_jobs Current count of pending/active jobs in vision_jobs.",
         "# TYPE frs_vision_queue_pending_jobs gauge",

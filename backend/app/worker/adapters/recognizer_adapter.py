@@ -263,8 +263,13 @@ class RecognizerAdapter:
             return 0.0
         return float(np.dot(a, b) / (norm_a * norm_b))
 
-    _GALLERY_CACHE: Dict[Tuple[Tuple[str, ...], int, int], Tuple[List[str], np.ndarray, np.ndarray]] = {}
+    _GALLERY_CACHE: Dict[Tuple[Tuple[str, ...], int, str], Tuple[List[str], np.ndarray, np.ndarray]] = {}
     _GALLERY_CACHE_MAX_ENTRIES: int = 32
+
+    @classmethod
+    def invalidate_gallery_cache(cls) -> None:
+        """Clears cached normalized gallery matrices after enrollment or consent mutations."""
+        cls._GALLERY_CACHE.clear()
 
     @classmethod
     def _get_cached_normalized_gallery(
@@ -279,18 +284,21 @@ class RecognizerAdapter:
             empty = np.empty((0, 0), dtype=np.float32)
             return [], empty, np.empty((0,), dtype=bool)
 
-        first_vec = enrolled_profiles[student_ids[0]]
-        last_vec = enrolled_profiles[student_ids[-1]]
+        gallery_mat = np.asarray([enrolled_profiles[s_id] for s_id in student_ids], dtype=np.float32)
+        digest = hashlib.sha256()
+        for s_id in student_ids:
+            digest.update(s_id.encode("utf-8"))
+            digest.update(b"\x00")
+        digest.update(gallery_mat.tobytes())
         sig = (
             tuple(student_ids),
-            len(first_vec),
-            hash((tuple(first_vec[:4]), tuple(last_vec[:4]))),
+            int(gallery_mat.shape[1]) if gallery_mat.ndim == 2 else cls.EMBEDDING_DIM,
+            digest.hexdigest(),
         )
         cached = cls._GALLERY_CACHE.get(sig)
         if cached is not None:
             return cached
 
-        gallery_mat = np.asarray([enrolled_profiles[s_id] for s_id in student_ids], dtype=np.float32)
         norms = np.linalg.norm(gallery_mat, axis=1, keepdims=True)
         valid_mask = norms.ravel() > 0.0
         safe_norms = np.where(norms > 0.0, norms, 1.0)

@@ -173,7 +173,12 @@ void main() {
 
       await manager.fetchAssignedPacks(badApi);
       expect(
-        () => manager.downloadClassPack('offering-test-001', apiService: badApi),
+        () => manager.downloadClassPack(
+          'offering-test-001',
+          apiService: badApi,
+          expectedFacultyId: 'fac-001',
+          expectedModelArtifactId: 'face_recognition_sface_2021dec',
+        ),
         throwsA(isA<FormatException>()),
       );
     });
@@ -194,7 +199,12 @@ void main() {
       );
       await manager.fetchAssignedPacks(expiredApi);
       expect(
-        () => manager.downloadClassPack('offering-test-001', apiService: expiredApi),
+        () => manager.downloadClassPack(
+          'offering-test-001',
+          apiService: expiredApi,
+          expectedFacultyId: 'fac-001',
+          expectedModelArtifactId: 'face_recognition_sface_2021dec',
+        ),
         throwsA(isA<StateError>()),
       );
 
@@ -205,7 +215,12 @@ void main() {
       malformedApi.mockPackPayload = fixture.signPack(rawMalformed);
       await manager.fetchAssignedPacks(malformedApi);
       expect(
-        () => manager.downloadClassPack('offering-test-001', apiService: malformedApi),
+        () => manager.downloadClassPack(
+          'offering-test-001',
+          apiService: malformedApi,
+          expectedFacultyId: 'fac-001',
+          expectedModelArtifactId: 'face_recognition_sface_2021dec',
+        ),
         throwsA(isA<FormatException>()),
       );
 
@@ -215,25 +230,131 @@ void main() {
       missingExpApi.mockPackPayload = fixture.signPack(rawMissing);
       await manager.fetchAssignedPacks(missingExpApi);
       expect(
-        () => manager.downloadClassPack('offering-test-001', apiService: missingExpApi),
+        () => manager.downloadClassPack(
+          'offering-test-001',
+          apiService: missingExpApi,
+          expectedFacultyId: 'fac-001',
+          expectedModelArtifactId: 'face_recognition_sface_2021dec',
+        ),
         throwsA(isA<FormatException>()),
       );
     });
 
-    test('rejects pack bound to a different faculty account', () {
+    test('rejects pack with missing/mismatched faculty or model bindings (NEW-48)', () async {
       final manager = ClassPackManager();
       manager.configureSignatureVerifier(
         ClassPackSignatureVerifier(trustedPublicKeyB64: fixture.publicKeyB64),
       );
       final mockApi = MockClassPackApiService(fixture);
+      await manager.fetchAssignedPacks(mockApi);
+
+      // Missing expectedFacultyId during network download -> must throw StateError
+      await expectLater(
+        manager.downloadClassPack(
+          'offering-test-001',
+          apiService: mockApi,
+          expectedModelArtifactId: 'face_recognition_sface_2021dec',
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      // Missing expectedModelArtifactId during network download -> must throw StateError
+      await expectLater(
+        manager.downloadClassPack(
+          'offering-test-001',
+          apiService: mockApi,
+          expectedFacultyId: 'fac-001',
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      // Mismatched faculty_id
       expect(
         () => manager.validatePackPayload(
           'offering-test-001',
           mockApi.mockPackPayload,
-          expectedFacultyId: 'fac-999',
+          expectedFacultyId: 'fac-other-user',
+          expectedModelArtifactId: 'face_recognition_sface_2021dec',
+          requireAccountAndModelBinding: true,
         ),
         throwsA(isA<StateError>()),
       );
+
+      // Mismatched model_artifact_id
+      expect(
+        () => manager.validatePackPayload(
+          'offering-test-001',
+          mockApi.mockPackPayload,
+          expectedFacultyId: 'fac-001',
+          expectedModelArtifactId: 'other_model_v9',
+          requireAccountAndModelBinding: true,
+        ),
+        throwsA(isA<StateError>()),
+      );
+    });
+
+    test('verifies real Python-signed ECDSA P-256 canonical class pack with Unicode & floats (NEW-62)', () {
+      const pythonPubKeyB64 =
+          'BEjT9T753ZV/1j4Yd87efTPzkUm8kpYgcia/D1t7HzcudOe4t0hyvaBMEx3dRnoxJ6hzrMySt8jvquTBJcLtxwY=';
+      final pythonSignedPack = <String, dynamic>{
+        'schema_version': '1.0.0',
+        'pack_id': 'offering-cross-lang-01',
+        'offering_id': 'offering-cross-lang-01',
+        'faculty_id': 'fac-cross-01',
+        'title': 'B.Tech CSE — Sri Krishna CS301',
+        'department': 'CSE',
+        'academic_year': '2026-2027',
+        'section': 'Section A',
+        'subject_code': 'CS301',
+        'subject_name': 'Systems — Lab',
+        'enrolled_student_count': 1,
+        'embeddings_count': 1,
+        'size_bytes': 512,
+        'model_artifact_id': 'face_recognition_sface_2021dec',
+        'model_artifact_hash': '0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79',
+        'embedding_namespace': 'sface_128d_v1',
+        'consent_version': 'DPDP_ACT_2023_V1',
+        'issued_at': '2026-11-30T00:00:00+00:00',
+        'expires_at': '2099-11-30T00:00:00+00:00',
+        'students': [
+          {
+            'student_id': 's-unicode',
+            'roll_number': '23CSE99',
+            'full_name': 'Śrī Kṛṣṇa Rāo',
+            'department': 'CSE',
+            'academic_year': '2026-2027',
+            'section': 'A',
+            'biometric_consent_active': true,
+            'profile_version': 2,
+            'portrait_base64': '',
+            'embeddings': {
+              'sface_128d_v1': [1.0, 0.5, 0.123456, 0.0005],
+            },
+          },
+        ],
+        'signature_algorithm': 'ECDSA-P256-SHA256',
+        'signature': 'nDVFNqLn/+qfzxBqi3WX8SnxzF2lZoimTdd24mOJqmJf3OIiKHLKIFxgSkBBOT6rRayTTSNOf6mT2lVKr+3GeA==',
+      };
+
+      final verifier = ClassPackSignatureVerifier(trustedPublicKeyB64: pythonPubKeyB64);
+      expect(verifier.verify(pythonSignedPack), isTrue);
+
+      final manager = ClassPackManager()..configureSignatureVerifier(verifier);
+      manager.validatePackPayload(
+        'offering-cross-lang-01',
+        pythonSignedPack,
+        expectedFacultyId: 'fac-cross-01',
+        expectedModelArtifactId: 'face_recognition_sface_2021dec',
+        requireAccountAndModelBinding: true,
+      );
+
+      // Mutating a Unicode name invalidates signature
+      final tampered = Map<String, dynamic>.from(pythonSignedPack);
+      tampered['students'] = [
+        Map<String, dynamic>.from((pythonSignedPack['students'] as List).first as Map)
+          ..['full_name'] = 'Sri Krishna Rao',
+      ];
+      expect(verifier.verify(tampered), isFalse);
     });
   });
 }

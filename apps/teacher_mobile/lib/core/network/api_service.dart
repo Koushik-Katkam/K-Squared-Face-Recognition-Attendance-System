@@ -470,6 +470,57 @@ class FrsApiService {
     throw Exception('Receipt query failed on $baseUrl (HTTP ${res.statusCode}): ${res.body}');
   }
 
+  /// POST /sessions/{id}/receipt/verify
+  Future<Map<String, dynamic>?> verifySessionReceipt(String sessionId) async {
+    final res = await _client.post(
+      Uri.parse('$baseUrl/sessions/$sessionId/receipt/verify'),
+      headers: _headers(),
+    ).timeout(const Duration(seconds: 6));
+    _checkAuthError(res);
+
+    if (res.statusCode == 200) {
+      final payload = _unwrap(res);
+      if (payload is Map<String, dynamic>) {
+        return payload;
+      }
+    }
+    return null;
+  }
+
+  /// GET /sessions?limit=...
+  Future<List<Map<String, dynamic>>> getRecentSessions({int limit = 20}) async {
+    final res = await _client.get(
+      Uri.parse('$baseUrl/sessions?limit=$limit'),
+      headers: _headers(),
+    ).timeout(const Duration(seconds: 6));
+    _checkAuthError(res);
+
+    if (res.statusCode == 200) {
+      final payload = _unwrap(res);
+      if (payload is List) {
+        return payload.cast<Map<String, dynamic>>();
+      }
+    }
+    return [];
+  }
+
+  /// GET /academic/faculty/me/schedule?days=...
+  Future<List<Map<String, dynamic>>> getFacultySchedule({int days = 7}) async {
+    final res = await _client.get(
+      Uri.parse('$baseUrl/academic/faculty/me/schedule?days=$days'),
+      headers: _headers(),
+    ).timeout(const Duration(seconds: 6));
+    _checkAuthError(res);
+
+    if (res.statusCode == 200) {
+      final payload = _unwrap(res);
+      if (payload is List) {
+        return payload.cast<Map<String, dynamic>>();
+      }
+    }
+    return [];
+  }
+
   /// POST /demo/analyze
   /// Universal demo photo analysis with visual bounding boxes, resolution-adaptive thresholding, and optional department/year/model scoping.
   Future<DemoAnalysisResponse> analyzeDemoImage({

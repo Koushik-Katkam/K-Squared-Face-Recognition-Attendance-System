@@ -37,6 +37,7 @@ class VisionJob(Base):
     status: Mapped[JobState] = mapped_column(String(30), default=JobState.PENDING, nullable=False)
 
     worker_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    lease_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)

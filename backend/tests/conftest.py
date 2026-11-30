@@ -45,11 +45,13 @@ from app.domain.models.student import Student, Enrollment
 @pytest.fixture(scope="function")
 def db_session():
     """Provides an isolated database session per test."""
+    Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
     session = TestSessionLocal()
     try:
         yield session
     finally:
+        session.rollback()
         session.close()
         Base.metadata.drop_all(engine)
 

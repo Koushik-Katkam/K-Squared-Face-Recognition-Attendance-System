@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 
 from app.domain.enums import SessionState, EvidenceState, AttendanceStatus, UserRole
-from app.domain.models.academic import Department, Cohort, Subject, SubjectOffering, Faculty, User, AcademicYear, Term
+from app.domain.models.academic import Department, Cohort, Subject, SubjectOffering, Faculty, FacultyAssignment, User, AcademicYear, Term
 from app.domain.models.student import Student, EnrollmentProfile
 from app.domain.models.session import AttendanceSession, RosterSnapshot, SnapshotStudentItem
 from app.domain.models.capture import CaptureBatch, Frame, FaceEvidence
@@ -42,6 +42,18 @@ def review_setup(db_session):
     ep4 = EnrollmentProfile(id=str(uuid.uuid4()), student_id=stu4.id, model_artifact_id="sface_128d", embedding_namespace="sface", embedding_dimension=128, vector_data=[0.4]*128, is_active=True)
 
     db_session.add_all([dept, cohort, subject, ay, term, offering, faculty_user, faculty, stu1, stu2, stu3, stu4, ep1, ep2, ep3, ep4])
+    db_session.flush()
+
+    db_session.add(
+        FacultyAssignment(
+            id=str(uuid.uuid4()),
+            faculty_id=faculty.id,
+            offering_id=offering.id,
+            start_date=date(2026, 7, 1),
+            end_date=date(2026, 12, 31),
+            is_active=True,
+        )
+    )
     db_session.flush()
 
     # 3. Session & Frozen Snapshot

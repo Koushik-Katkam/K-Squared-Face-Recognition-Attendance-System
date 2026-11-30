@@ -26,6 +26,7 @@ abstract class DeviceHardwareDelegate {
   Future<int> getBatteryPercent();
   Future<int> getFreeStorageMb();
   Future<String> getThermalStatus() async => 'NOMINAL';
+  Future<double?> getTiltDegrees() async => null;
 }
 
 /// Production platform-channel delegate invoking native Android BatteryManager / StatFs / PowerManager APIs.
@@ -64,6 +65,18 @@ class PlatformDeviceHardwareDelegate implements DeviceHardwareDelegate {
     final val = await _channel.invokeMethod<String>('getThermalStatus');
     return val ?? 'UNKNOWN';
   }
+
+  @override
+  Future<double?> getTiltDegrees() async {
+    try {
+      final val = await _channel.invokeMethod<num>('getDeviceTiltDegrees');
+      return val?.toDouble();
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 }
 
 /// Injectable delegate for deterministic widget/unit tests only; delegates to platform channel if no mock callback is given.
@@ -71,12 +84,14 @@ class DefaultDeviceHardwareDelegate implements DeviceHardwareDelegate {
   final int Function()? batteryLevelProvider;
   final int Function()? storageMbProvider;
   final String Function()? thermalStatusProvider;
+  final double? Function()? tiltDegreesProvider;
   final PlatformDeviceHardwareDelegate _platform = const PlatformDeviceHardwareDelegate();
 
   const DefaultDeviceHardwareDelegate({
     this.batteryLevelProvider,
     this.storageMbProvider,
     this.thermalStatusProvider,
+    this.tiltDegreesProvider,
   });
 
   @override
@@ -96,6 +111,12 @@ class DefaultDeviceHardwareDelegate implements DeviceHardwareDelegate {
     if (thermalStatusProvider != null) return thermalStatusProvider!();
     return _platform.getThermalStatus();
   }
+
+  @override
+  Future<double?> getTiltDegrees() async {
+    if (tiltDegreesProvider != null) return tiltDegreesProvider!();
+    return _platform.getTiltDegrees();
+  }
 }
 
 class DeviceHardwareChecker {
@@ -106,6 +127,8 @@ class DeviceHardwareChecker {
   const DeviceHardwareChecker({
     this.delegate = const PlatformDeviceHardwareDelegate(),
   });
+
+  Future<double?> getTiltDegrees() => delegate.getTiltDegrees();
 
   Future<HardwareReadinessResult> checkReadiness() async {
     try {

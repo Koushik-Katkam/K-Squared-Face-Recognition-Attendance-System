@@ -88,16 +88,25 @@ class VisionWorker:
                 self.process_job(db, job)
                 processed_count += 1
             except Exception as e:
-                QueueService.record_job_failure(
-                    db, job.id, error_message=str(e), retryable=True
-                )
+                try:
+                    QueueService.record_job_failure(
+                        db,
+                        job.id,
+                        error_message=str(e),
+                        retryable=True,
+                        worker_id=self.worker_id,
+                        lease_token=job.lease_token,
+                    )
+                except ValueError as fence_exc:
+                    logger.warning("Skipping failure record for fenced job %s: %s", job.id, fence_exc)
 
         return processed_count
 
     def process_job(self, db: Session, job: VisionJob):
-        """Processes a single vision job through the state machine pipeline."""
+        """Processes a single vision job through the fenced state machine pipeline."""
+        QueueService.assert_active_lease(db, job.id, self.worker_id, lease_token=job.lease_token)
         self.execute_job(db, job)
-        QueueService.complete_job(db, job.id, self.worker_id, success=True)
+        QueueService.complete_job(db, job.id, self.worker_id, success=True, lease_token=job.lease_token)
 
     def execute_job(self, db: Session, job: VisionJob):
         """Executes full pipeline for one classroom frame."""
@@ -375,7 +384,11 @@ class VisionWorker:
                     }
                 )
 
-        # 10. Update frame and session status
+        # 10. Re-verify active worker lease fence before persisting evidence or updating frame/session state (NEW-57)
+        if job.status in (JobState.LEASED, JobState.RUNNING, "LEASED", "RUNNING") or job.lease_token is not None:
+            QueueService.assert_active_lease(db, job.id, self.worker_id, lease_token=job.lease_token)
+
+        # 11. Update frame and session status
         frame.status = "PROCESSED"
 
         # R14: Verify batch completion: check if other sweep frames remain pending for this session
@@ -528,8 +541,19 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                         elapsed_ms = (time.monotonic() - t_job_start) * 1000.0
                         slo_registry.record_event("sweep_latency_p95", is_bad=True)
                         logger.error(f"Job {job.id} FAILED: {exc}")
-                        QueueService.record_job_failure(db, job.id, str(exc), retryable=True)
-                        db.commit()
+                        try:
+                            QueueService.record_job_failure(
+                                db,
+                                job.id,
+                                str(exc),
+                                retryable=True,
+                                worker_id=worker_id,
+                                lease_token=job.lease_token,
+                            )
+                            db.commit()
+                        except ValueError as fence_exc:
+                            db.rollback()
+                            logger.warning("Skipping failure update for fenced job %s: %s", job.id, fence_exc)
                 flush_langfuse()
             else:
                 time.sleep(poll_interval_seconds)

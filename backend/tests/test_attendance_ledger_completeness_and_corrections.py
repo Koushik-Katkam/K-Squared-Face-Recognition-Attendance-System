@@ -207,10 +207,23 @@ def test_post_commit_overrides_and_student_appeals(db_session: Session, seed_dat
     assert override_resp.new_status == AttendanceStatus.PRESENT_CONFIRMED
     assert override_resp.action == AuditAction.POST_COMMIT_OVERRIDE.value
 
-    # Verify receipt counts updated
-    updated_receipt = db_session.get(CommitReceipt, receipt.id)
-    assert updated_receipt.total_present_records == 2
-    assert updated_receipt.total_absent_records == 1
+    # Verify original v1 receipt remained immutable and signed v2 correction receipt was issued (NEW-58)
+    original_receipt = db_session.get(CommitReceipt, receipt.id)
+    assert original_receipt.total_present_records == 1
+    assert original_receipt.total_absent_records == 2
+    assert original_receipt.receipt_version == 1
+
+    latest_receipt = CommitService.get_session_receipt(db=db_session, session_id=session.id, user=fac_user)
+    assert latest_receipt.id != original_receipt.id
+    assert latest_receipt.parent_receipt_id == original_receipt.id
+    assert latest_receipt.receipt_version == 2
+    assert latest_receipt.total_present_records == 2
+    assert latest_receipt.total_absent_records == 1
+
+    verify_after_override = CommitService.verify_session_receipt(db=db_session, session_id=session.id, user=fac_user)
+    assert verify_after_override.is_valid is True
+    assert verify_after_override.signature_verified is True
+    assert verify_after_override.ledger_records_matched is True
 
     # Verify AuditEvent recorded
     audit_override = db_session.execute(

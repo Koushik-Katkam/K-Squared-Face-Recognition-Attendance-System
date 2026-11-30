@@ -1,0 +1,218 @@
+"""
+K² FRS — Timetable, Faculty Substitutions, Exceptions, Assignment Window & Export Parity Tests.
+"""
+
+from datetime import date, timedelta
+from fastapi.testclient import TestClient
+import pytest
+from sqlalchemy.orm import Session
+
+from app.core.errors import PermissionDeniedError, StateTransitionError
+from app.core.security import create_access_token, hash_password
+from app.core.database import get_db
+from app.domain.enums import AttendanceStatus, SessionState, UnitStatus, UserRole
+from app.domain.models.academic import Faculty, FacultyAssignment, User
+from app.domain.models.session import AttendanceSession, AttendanceUnit, RosterSnapshot, SnapshotStudentItem
+from app.main import create_application
+from app.schemas.academic import (
+    FacultySubstitutionCreate,
+    TimetableExceptionCreate,
+    TimetableSlotCreate,
+)
+from app.schemas.attendance import AttendanceCommitRequest, StudentUnitDecision
+from app.schemas.session import SessionCreateRequest
+from app.services.academic_service import AcademicService
+from app.services.commit_service import CommitService
+from app.services.session_service import SessionService
+
+
+def test_timetable_substitutions_and_cancelled_session_enforcement(db_session: Session, seed_data):
+    admin_user = seed_data["admin_user"]
+    faculty = seed_data["faculty"]
+    offering = seed_data["offering"]
+    dept = seed_data["department"]
+    today = date.today()
+
+    # Create a substitute faculty in same department
+    sub_user = User(
+        email="sub.faculty@kucet.ac.in",
+        hashed_password=hash_password("pass123"),
+        role=UserRole.FACULTY,
+        department_id=dept.id,
+    )
+    db_session.add(sub_user)
+    db_session.flush()
+    sub_fac = Faculty(
+        user_id=sub_user.id,
+        employee_id="FAC-CSE-002",
+        full_name="Dr. Ananya Rao",
+        department_id=dept.id,
+    )
+    db_session.add(sub_fac)
+    db_session.commit()
+
+    # 1. Create timetable slot for original faculty today
+    slot = AcademicService.create_timetable_slot(
+        db=db_session,
+        data=TimetableSlotCreate(
+            offering_id=offering.id,
+            faculty_id=faculty.id,
+            day_of_week=today.weekday(),
+            start_time="10:00",
+            end_time="10:50",
+            room_code="LH-202",
+        ),
+        user=admin_user,
+    )
+    assert slot.room_code == "LH-202"
+
+    # 2. Create substitution for tomorrow & verify substitute faculty gains session creation authority on that date
+    tomorrow = today + timedelta(days=1)
+    sub = AcademicService.create_faculty_substitution(
+        db=db_session,
+        data=FacultySubstitutionCreate(
+            offering_id=offering.id,
+            slot_id=slot.id,
+            original_faculty_id=faculty.id,
+            substitute_faculty_id=sub_fac.id,
+            substitution_date=tomorrow,
+            reason="Faculty conference travel",
+        ),
+        user=admin_user,
+    )
+    assert sub.status == "APPROVED"
+
+    sub_sched = AcademicService.get_faculty_schedule(db=db_session, faculty_id=sub_fac.id, start_date=today, days=3)
+    assert any(e.schedule_status == "SUBSTITUTE_DUTY" and e.scheduled_date == tomorrow for e in sub_sched)
+
+    orig_sched = AcademicService.get_faculty_schedule(db=db_session, faculty_id=faculty.id, start_date=today, days=3)
+    assert any(e.schedule_status == "SCHEDULED" and e.scheduled_date == today for e in orig_sched)
+
+    # Substitute CAN create a session on tomorrow, but NOT today
+    with pytest.raises(PermissionDeniedError):
+        SessionService.create_session(
+            db_session,
+            sub_fac.id,
+            SessionCreateRequest(offering_id=offering.id, planned_units=1, session_date=today),
+        )
+    sub_session = SessionService.create_session(
+        db_session,
+        sub_fac.id,
+        SessionCreateRequest(offering_id=offering.id, planned_units=1, session_date=tomorrow),
+    )
+    assert sub_session.faculty_id == sub_fac.id
+
+    # 3. Cancelled class exception blocks session creation on cancelled date
+    AcademicService.create_timetable_exception(
+        db=db_session,
+        data=TimetableExceptionCreate(
+            offering_id=offering.id,
+            slot_id=slot.id,
+            exception_date=today,
+            exception_type="CANCELLED",
+            reason="University foundation day",
+        ),
+        user=admin_user,
+    )
+    with pytest.raises(StateTransitionError) as exc_cancel:
+        SessionService.create_session(
+            db_session,
+            faculty.id,
+            SessionCreateRequest(offering_id=offering.id, planned_units=1, session_date=today),
+        )
+    assert exc_cancel.value.reason_code == "CLASS_CANCELLED_ON_DATE"
+
+
+def test_assignment_date_window_enforced_on_commit_and_review(db_session: Session, seed_data):
+    faculty = seed_data["faculty"]
+    fac_user = seed_data["faculty_user"]
+    students = seed_data["students"]
+    offering = seed_data["offering"]
+
+    # Expire faculty assignment in the past
+    asg = db_session.query(FacultyAssignment).filter_by(offering_id=offering.id, faculty_id=faculty.id).first()
+    asg.end_date = date.today() - timedelta(days=5)
+    db_session.commit()
+
+    session = AttendanceSession(
+        offering_id=offering.id,
+        faculty_id=faculty.id,
+        session_date=date.today(),
+        state=SessionState.IN_REVIEW,
+        planned_units=1,
+    )
+    db_session.add(session)
+    db_session.flush()
+    db_session.add(AttendanceUnit(session_id=session.id, unit_index=1, is_conducted=True, status=UnitStatus.PENDING))
+    snap = RosterSnapshot(session_id=session.id, snapshot_version=1, total_eligible_students=len(students))
+    db_session.add(snap)
+    db_session.flush()
+    for s in students:
+        db_session.add(
+            SnapshotStudentItem(
+                snapshot_id=snap.id,
+                student_id=s.id,
+                roll_number=s.roll_number,
+                full_name=s.full_name,
+                cohort_id=s.cohort_id,
+            )
+        )
+    db_session.commit()
+
+    with pytest.raises(PermissionDeniedError) as exc_commit:
+        CommitService.commit_session_attendance(
+            db=db_session,
+            session_id=session.id,
+            user_id=fac_user.id,
+            faculty_id=faculty.id,
+            request=AttendanceCommitRequest(
+                idempotency_key="expired-asg-commit-01",
+                conducted_unit_indices=[1],
+                decisions=[
+                    StudentUnitDecision(student_id=s.id, unit_index=1, status=AttendanceStatus.PRESENT_CONFIRMED)
+                    for s in students
+                ],
+            ),
+            correlation_id="corr-expired-asg",
+        )
+    assert exc_commit.value.reason_code == "FACULTY_NOT_ASSIGNED"
+
+
+def test_student_export_consent_corrections_export_and_health_disk(db_session: Session, seed_data):
+    app = create_application()
+    app.dependency_overrides[get_db] = lambda: db_session
+    client = TestClient(app)
+
+    admin_user = seed_data["admin_user"]
+    offering = seed_data["offering"]
+    student = seed_data["students"][0]
+    student.institutional_email = "23cse01@kucet.ac.in"
+    s_user = User(
+        email="23cse01@kucet.ac.in",
+        hashed_password=hash_password("pass123"),
+        role=UserRole.STUDENT,
+        department_id=seed_data["department"].id,
+        student_id=student.id,
+    )
+    db_session.add(s_user)
+    db_session.commit()
+
+    s_headers = {"Authorization": f"Bearer {create_access_token(subject=s_user.id, role='STUDENT')}"}
+    a_headers = {"Authorization": f"Bearer {create_access_token(subject=admin_user.id, role='ADMIN')}"}
+
+    res_csv = client.get("/api/v1/student/me/attendance/export", headers=s_headers)
+    assert res_csv.status_code == 200
+    assert len(res_csv.headers.get("x-export-sha256", "")) == 64
+    assert "Roll Number,Student Name" in res_csv.text
+
+    res_consent = client.get("/api/v1/student/me/consent", headers=s_headers)
+    assert res_consent.status_code == 200
+    assert res_consent.json()["data"]["student_id"] == student.id
+
+    res_corr = client.get(f"/api/v1/offerings/{offering.id}/corrections/export/csv", headers=a_headers)
+    assert res_corr.status_code == 200
+    assert len(res_corr.headers.get("x-export-sha256", "")) == 64
+
+    res_metrics = client.get("/api/v1/health/metrics")
+    assert res_metrics.status_code == 200
+    assert "frs_storage_free_megabytes" in res_metrics.text

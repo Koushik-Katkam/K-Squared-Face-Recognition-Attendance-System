@@ -260,3 +260,67 @@ export function getOfferingAttendanceExportUrl(offeringId: string): string {
 export function getOfferingAttendanceXlsxExportUrl(offeringId: string): string {
   return `${getApiBase()}/offerings/${offeringId}/export/xlsx`;
 }
+
+export function getOfferingCorrectionsExportUrl(offeringId: string): string {
+  return `${getApiBase()}/offerings/${offeringId}/corrections/export/csv`;
+}
+
+export async function getFacultyDirectory(): Promise<any[] | null> {
+  return fetchFromApi<any[]>("/academic/faculty");
+}
+
+export async function listTimetableSlots(offeringId?: string): Promise<any[] | null> {
+  const qs = offeringId ? `?offering_id=${encodeURIComponent(offeringId)}` : "";
+  return fetchFromApi<any[]>(`/academic/timetable${qs}`);
+}
+
+export async function createTimetableSlot(payload: {
+  offering_id: string;
+  faculty_id: string;
+  day_of_week: number;
+  start_time: string;
+  end_time: string;
+  room_code: string;
+}): Promise<any> {
+  return fetchFromApi("/academic/timetable", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listFacultySubstitutions(): Promise<any[] | null> {
+  return fetchFromApi<any[]>("/academic/substitutions");
+}
+
+export async function createFacultySubstitution(payload: {
+  offering_id: string;
+  original_faculty_id: string;
+  substitute_faculty_id: string;
+  substitution_date: string;
+  reason: string;
+}): Promise<any> {
+  return fetchFromApi("/academic/substitutions", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function listTimetableExceptions(): Promise<any[] | null> {
+  return fetchFromApi<any[]>("/academic/timetable-exceptions");
+}
+
+export async function createTimetableException(payload: {
+  offering_id: string;
+  exception_date: string;
+  exception_type: "CANCELLED" | "RESCHEDULED";
+  rescheduled_date?: string;
+  rescheduled_start_time?: string;
+  rescheduled_end_time?: string;
+  rescheduled_room_code?: string;
+  reason: string;
+}): Promise<any> {
+  return fetchFromApi("/academic/timetable-exceptions", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}

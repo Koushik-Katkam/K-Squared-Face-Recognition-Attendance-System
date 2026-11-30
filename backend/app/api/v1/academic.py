@@ -36,6 +36,14 @@ from app.schemas.academic import (
     FacultyAssignmentCreate,
     FacultyAssignmentUpdate,
     FacultyAssignmentResponse,
+    TimetableSlotCreate,
+    TimetableSlotUpdate,
+    TimetableSlotResponse,
+    FacultySubstitutionCreate,
+    FacultySubstitutionResponse,
+    TimetableExceptionCreate,
+    TimetableExceptionResponse,
+    FacultyScheduleEntry,
     StudentCreate,
     StudentUpdate,
     StudentResponse,
@@ -670,6 +678,135 @@ def delete_student_record(
         correlation_id=correlation_id,
     )
     return ResponseEnvelope(data=res, correlation_id=correlation_id)
+
+
+@router.get("/faculty", response_model=ResponseEnvelope[List[dict]])
+def list_faculty_directory(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Lists faculty profiles scoped to admin department for timetable and substitution scheduling."""
+    from app.domain.models.academic import Faculty
+    stmt = select(Faculty).order_by(Faculty.full_name)
+    if current_user.role == UserRole.ADMIN and current_user.department_id:
+        stmt = stmt.where(Faculty.department_id == current_user.department_id)
+    rows = list(db.execute(stmt).scalars().all())
+    return ResponseEnvelope(
+        data=[
+            {
+                "id": f.id,
+                "employee_id": f.employee_id,
+                "full_name": f.full_name,
+                "department_id": f.department_id,
+            }
+            for f in rows
+        ],
+        correlation_id=correlation_id,
+    )
+
+
+@router.post("/timetable", response_model=ResponseEnvelope[TimetableSlotResponse], status_code=status.HTTP_201_CREATED)
+def create_timetable_slot(
+    data: TimetableSlotCreate,
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    slot = AcademicService.create_timetable_slot(db=db, data=data, user=admin_user)
+    return ResponseEnvelope(data=TimetableSlotResponse.model_validate(slot), correlation_id=correlation_id)
+
+
+@router.get("/timetable", response_model=ResponseEnvelope[List[TimetableSlotResponse]])
+def list_timetable_slots(
+    offering_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.FACULTY, UserRole.SUB_ADMIN, UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    slots = AcademicService.list_timetable_slots(db=db, user=current_user, offering_id=offering_id)
+    return ResponseEnvelope(
+        data=[TimetableSlotResponse.model_validate(s) for s in slots],
+        correlation_id=correlation_id,
+    )
+
+
+@router.patch("/timetable/{slot_id}", response_model=ResponseEnvelope[TimetableSlotResponse])
+def update_timetable_slot(
+    slot_id: str,
+    data: TimetableSlotUpdate,
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    slot = AcademicService.update_timetable_slot(db=db, slot_id=slot_id, data=data, user=admin_user)
+    return ResponseEnvelope(data=TimetableSlotResponse.model_validate(slot), correlation_id=correlation_id)
+
+
+@router.post("/substitutions", response_model=ResponseEnvelope[FacultySubstitutionResponse], status_code=status.HTTP_201_CREATED)
+def create_faculty_substitution(
+    data: FacultySubstitutionCreate,
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    sub = AcademicService.create_faculty_substitution(db=db, data=data, user=admin_user)
+    return ResponseEnvelope(data=FacultySubstitutionResponse.model_validate(sub), correlation_id=correlation_id)
+
+
+@router.get("/substitutions", response_model=ResponseEnvelope[List[FacultySubstitutionResponse]])
+def list_faculty_substitutions(
+    offering_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.FACULTY, UserRole.SUB_ADMIN, UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    subs = AcademicService.list_faculty_substitutions(db=db, user=current_user, offering_id=offering_id)
+    return ResponseEnvelope(
+        data=[FacultySubstitutionResponse.model_validate(s) for s in subs],
+        correlation_id=correlation_id,
+    )
+
+
+@router.post("/timetable-exceptions", response_model=ResponseEnvelope[TimetableExceptionResponse], status_code=status.HTTP_201_CREATED)
+def create_timetable_exception(
+    data: TimetableExceptionCreate,
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    exc = AcademicService.create_timetable_exception(db=db, data=data, user=admin_user)
+    return ResponseEnvelope(data=TimetableExceptionResponse.model_validate(exc), correlation_id=correlation_id)
+
+
+@router.get("/timetable-exceptions", response_model=ResponseEnvelope[List[TimetableExceptionResponse]])
+def list_timetable_exceptions(
+    offering_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.FACULTY, UserRole.SUB_ADMIN, UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    excs = AcademicService.list_timetable_exceptions(db=db, user=current_user, offering_id=offering_id)
+    return ResponseEnvelope(
+        data=[TimetableExceptionResponse.model_validate(e) for e in excs],
+        correlation_id=correlation_id,
+    )
+
+
+@router.get("/faculty/me/schedule", response_model=ResponseEnvelope[List[FacultyScheduleEntry]])
+def get_my_faculty_schedule(
+    days: int = 7,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.FACULTY, UserRole.SUB_ADMIN, UserRole.ADMIN, UserRole.SUPER_ADMIN])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Returns upcoming timetable schedule, active substitutions, and exceptions for the current faculty user."""
+    from app.domain.models.academic import Faculty
+    faculty = db.execute(select(Faculty).where(Faculty.user_id == current_user.id)).scalar_one_or_none()
+    if not faculty:
+        return ResponseEnvelope(data=[], correlation_id=correlation_id)
+    entries = AcademicService.get_faculty_schedule(db=db, faculty_id=faculty.id, days=max(1, min(30, days)))
+    return ResponseEnvelope(data=entries, correlation_id=correlation_id)
 
 
 

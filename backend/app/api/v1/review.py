@@ -47,6 +47,14 @@ def get_session_proposal(
             message="You are not authorized to access proposals for this session.",
             reason_code="FACULTY_MISMATCH",
         )
+    from app.services.academic_service import AcademicService
+    AcademicService.verify_faculty_assignment(
+        db=db,
+        faculty_id=faculty.id,
+        offering_id=session.offering_id,
+        class_group_id=session.class_group_id,
+        check_date=session.session_date,
+    )
 
     proposal = ReviewService.generate_session_proposal(db, session_id)
     return ResponseEnvelope(data=proposal, correlation_id=correlation_id)
@@ -70,6 +78,14 @@ def adjudicate_session_proposal(
             message="You are not authorized to adjudicate proposals for this session.",
             reason_code="FACULTY_MISMATCH",
         )
+    from app.services.academic_service import AcademicService
+    AcademicService.verify_faculty_assignment(
+        db=db,
+        faculty_id=faculty.id,
+        offering_id=session.offering_id,
+        class_group_id=session.class_group_id,
+        check_date=session.session_date,
+    )
 
     audit_ev = AuditEvent(
         session_id=session.id,

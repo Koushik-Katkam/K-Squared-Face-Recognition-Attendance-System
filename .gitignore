@@ -15,6 +15,7 @@ desktop.ini
 !.vscode/tasks.json
 !.vscode/launch.json
 !.vscode/extensions.json
+roadmap.md
 
 # Environment Variables & Secrets (Keep .env.example)
 .env

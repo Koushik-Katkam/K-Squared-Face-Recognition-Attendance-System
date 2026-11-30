@@ -16,6 +16,14 @@ class SecureStorageUnavailableException implements Exception {
   String toString() => 'SecureStorageUnavailableException: $message';
 }
 
+/// Thrown when the encrypted offline journal cannot be decrypted, verified, or safely written.
+class JournalStorageException implements Exception {
+  final String message;
+  const JournalStorageException(this.message);
+  @override
+  String toString() => 'JournalStorageException: $message';
+}
+
 /// Lifecycle state of a queued offline mutation.
 enum MutationSyncStatus {
   pending,
@@ -171,6 +179,12 @@ class SecureStorageJournalKeyProvider implements JournalKeyProvider {
     try {
       var key = await s.read(key: _storageKey);
       if (key == null || key.length < 32) {
+        final existingJournal = OfflineSyncJournal.defaultJournalFile();
+        if (existingJournal.existsSync() && existingJournal.lengthSync() > 0) {
+          throw const SecureStorageUnavailableException(
+            'Encrypted offline journal exists on disk without a matching Android Keystore / iOS Keychain key.',
+          );
+        }
         key = EncryptedFileJournalStorage.generateEphemeralSecureKey();
         await s.write(key: _storageKey, value: key);
       }
@@ -340,26 +354,68 @@ class EncryptedFileJournalStorage implements JournalStorage {
     return Uint8List.fromList(sha256.convert(keyBytes).bytes);
   }
 
+  void _preserveBackupFile(String suffix, Uint8List rawBytes) {
+    try {
+      final backupFile = File('${file.path}.$suffix');
+      if (!backupFile.existsSync()) {
+        backupFile.writeAsBytesSync(rawBytes, flush: true);
+      }
+    } catch (e) {
+      debugPrint('EncryptedFileJournalStorage: failed to write backup ${file.path}.$suffix: $e');
+    }
+  }
+
+  String? _tryMigrateLegacyEnvelope(String raw, Uint8List rawBytes) {
+    // Legacy format 1: "<64-hex HMAC-SHA256>:<base64 plaintext JSON>"
+    final sepIdx = raw.indexOf(':');
+    if (sepIdx == 64 && sepIdx + 1 < raw.length) {
+      final hexMac = raw.substring(0, 64).toLowerCase();
+      final payloadB64 = raw.substring(sepIdx + 1);
+      final isHex = RegExp(r'^[0-9a-f]{64}$').hasMatch(hexMac);
+      if (isHex) {
+        final hmacAlgo = Hmac(sha256, utf8.encode(secretKey));
+        final expectedMac = hmacAlgo.convert(utf8.encode(payloadB64)).toString().toLowerCase();
+        if (hexMac != expectedMac) {
+          _preserveBackupFile('corrupt.bak', rawBytes);
+          throw const JournalStorageException(
+            'Legacy offline journal HMAC verification failed; quarantined backup written.',
+          );
+        }
+        final decodedPlaintext = utf8.decode(base64Decode(payloadB64));
+        _preserveBackupFile('legacy.bak', rawBytes);
+        writeJournalSync(decodedPlaintext);
+        return decodedPlaintext;
+      }
+    }
+    return null;
+  }
+
   @override
   String? readJournalSync() {
-    try {
-      if (!file.existsSync()) return null;
-      final bytes = file.readAsBytesSync();
-      if (bytes.isEmpty) return null;
-      final raw = utf8.decode(bytes, allowMalformed: true).trim();
-      if (raw.isEmpty) return null;
+    if (!file.existsSync()) return null;
+    final bytes = file.readAsBytesSync();
+    if (bytes.isEmpty) return null;
+    final raw = utf8.decode(bytes, allowMalformed: true).trim();
+    if (raw.isEmpty) return null;
 
+    // 1. Check and migrate legacy authenticated journal format before failing (NEW-52)
+    final migrated = _tryMigrateLegacyEnvelope(raw, bytes);
+    if (migrated != null) {
+      return migrated;
+    }
+
+    try {
       final packed = base64Decode(raw);
       // Format: magic (4) + nonce (12) + ciphertext + gcm_tag (16) => minimum 32 bytes
       if (packed.length < 32) {
-        debugPrint('EncryptedFileJournalStorage: payload too short');
-        return null;
+        _preserveBackupFile('corrupt.bak', bytes);
+        throw const JournalStorageException('Encrypted journal payload too short (< 32 bytes).');
       }
 
       for (int i = 0; i < 4; i++) {
         if (packed[i] != _gcmMagic[i]) {
-          debugPrint('EncryptedFileJournalStorage: invalid AES-256-GCM envelope header');
-          return null;
+          _preserveBackupFile('corrupt.bak', bytes);
+          throw const JournalStorageException('Invalid AES-256-GCM journal header magic.');
         }
       }
 
@@ -373,48 +429,47 @@ class EncryptedFileJournalStorage implements JournalStorage {
 
       final plaintext = cipher.process(ciphertextAndTag);
       return utf8.decode(plaintext);
+    } on JournalStorageException {
+      rethrow;
     } catch (e) {
-      debugPrint('EncryptedFileJournalStorage AES-256-GCM read/auth error: $e');
-      return null;
+      _preserveBackupFile('corrupt.bak', bytes);
+      throw JournalStorageException('AES-256-GCM read/authentication error: $e');
     }
   }
 
   @override
   void writeJournalSync(String data) {
-    try {
-      final parentDir = file.parent;
-      if (!parentDir.existsSync()) {
-        parentDir.createSync(recursive: true);
-      }
-
-      final plaintext = Uint8List.fromList(utf8.encode(data));
-      final random = Random.secure();
-      final nonce = Uint8List(12);
-      for (int i = 0; i < 12; i++) {
-        nonce[i] = random.nextInt(256);
-      }
-
-      final aesKey = _deriveAes256Key();
-      final cipher = pc.GCMBlockCipher(pc.AESEngine());
-      final params = pc.AEADParameters(pc.KeyParameter(aesKey), 128, nonce, _gcmAad);
-      cipher.init(true, params);
-
-      final ciphertextAndTag = cipher.process(plaintext);
-      final packed = Uint8List(_gcmMagic.length + nonce.length + ciphertextAndTag.length);
-      packed.setRange(0, _gcmMagic.length, _gcmMagic);
-      packed.setRange(_gcmMagic.length, _gcmMagic.length + nonce.length, nonce);
-      packed.setRange(_gcmMagic.length + nonce.length, packed.length, ciphertextAndTag);
-
-      final encoded = base64Encode(packed);
-
-      final tmpFile = File('${file.path}.tmp');
-      tmpFile.writeAsStringSync(encoded, flush: true);
-      if (tmpFile.existsSync()) {
-        tmpFile.renameSync(file.path);
-      }
-    } catch (e) {
-      debugPrint('EncryptedFileJournalStorage atomic write error: $e');
+    final parentDir = file.parent;
+    if (!parentDir.existsSync()) {
+      parentDir.createSync(recursive: true);
     }
+
+    final plaintext = Uint8List.fromList(utf8.encode(data));
+    final random = Random.secure();
+    final nonce = Uint8List(12);
+    for (int i = 0; i < 12; i++) {
+      nonce[i] = random.nextInt(256);
+    }
+
+    final aesKey = _deriveAes256Key();
+    final cipher = pc.GCMBlockCipher(pc.AESEngine());
+    final params = pc.AEADParameters(pc.KeyParameter(aesKey), 128, nonce, _gcmAad);
+    cipher.init(true, params);
+
+    final ciphertextAndTag = cipher.process(plaintext);
+    final packed = Uint8List(_gcmMagic.length + nonce.length + ciphertextAndTag.length);
+    packed.setRange(0, _gcmMagic.length, _gcmMagic);
+    packed.setRange(_gcmMagic.length, _gcmMagic.length + nonce.length, nonce);
+    packed.setRange(_gcmMagic.length + nonce.length, packed.length, ciphertextAndTag);
+
+    final encoded = base64Encode(packed);
+
+    final tmpFile = File('${file.path}.tmp');
+    tmpFile.writeAsStringSync(encoded, flush: true);
+    if (!tmpFile.existsSync()) {
+      throw const JournalStorageException('Temporary journal file missing after write.');
+    }
+    tmpFile.renameSync(file.path);
   }
 
   @override
@@ -496,29 +551,41 @@ class OfflineSyncJournal extends ChangeNotifier {
     }
   }
 
-  void _persist() {
+  bool _persist() {
     if (storage != null) {
       if (_storageError != null) {
         debugPrint('[OfflineSyncJournal] Refusing to overwrite journal in error state: $_storageError');
-        return;
+        return false;
       }
       try {
         final data = serialize();
         storage!.writeJournalSync(data);
+        return true;
       } catch (e) {
+        _storageError = 'STORAGE_WRITE_FAILED: $e';
         debugPrint('Failed to persist offline journal: $e');
+        return false;
       }
     }
+    return true;
   }
 
   /// Enqueue an offline mutation bound to the active teacher account (20-N002, 20-N006).
   bool enqueueMutation(QueuedMutation mutation) {
+    if (_storageError != null) {
+      return false;
+    }
     if (_queue.length >= maxQueueCapacity) {
       // Reject when queue capacity is reached to prevent unbounded memory growth
       return false;
     }
     _queue[mutation.id] = mutation;
-    _persist();
+    final persisted = _persist();
+    if (!persisted) {
+      _queue.remove(mutation.id);
+      notifyListeners();
+      return false;
+    }
     notifyListeners();
     return true;
   }

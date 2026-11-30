@@ -82,3 +82,76 @@ def test_distill_fails_closed_without_teacher_and_smoke_ckpt_isolated(tmp_path: 
     )
     assert ckpt_path.name == "k2_ufin_stage_b_SMOKE_TEST_SYNTHETIC.pt"
     assert not (tmp_path / "k2_ufin_stage_b_final.pt").exists()
+
+
+def test_k2_ufin_stage_a_detector_shapes():
+    """Verifies K²-UFIN-A multi-scale classification, box, and 5-landmark output heads (ML-R17..R20)."""
+    from k2_ufin_stage_a import K2UFINStageA
+
+    x = torch.randn(1, 3, 640, 640)
+    for variant in ("nano", "small", "base"):
+        model = K2UFINStageA(variant=variant)
+        model.eval()
+        with torch.no_grad():
+            cls_logits, bbox_deltas, kps_deltas = model(x)
+        # Strides 8 (80x80=6400), 16 (40x40=1600), 32 (20x20=400) -> 8400 * 2 anchors = 16800
+        assert cls_logits.shape == (1, 16800, 1)
+        assert bbox_deltas.shape == (1, 16800, 4)
+        assert kps_deltas.shape == (1, 16800, 10)
+
+
+def test_dataset_manifest_sha256_and_near_duplicate_detection(tmp_path: Path):
+    """Verifies authoritative dataset SHA-256 manifest and perceptual duplicate detection (ML-R05, ML-R06)."""
+    from dataset_manifest import build_dataset_manifest
+
+    id_a = tmp_path / "student_a"
+    id_b = tmp_path / "student_b"
+    id_a.mkdir()
+    id_b.mkdir()
+
+    grad_a = Image.new("RGB", (64, 64))
+    for x in range(64):
+        for y in range(64):
+            grad_a.putpixel((x, y), (x * 3, y * 3, 128))
+    grad_a.save(id_a / "photo_1.png")
+    grad_a.save(id_b / "photo_dup.png")
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest = build_dataset_manifest(tmp_path, output_manifest_path=manifest_path)
+
+    assert manifest_path.is_file()
+    assert manifest["identity_count"] == 2
+    assert manifest["image_count"] == 2
+    assert manifest["exact_duplicate_count"] == 1
+    assert manifest["near_duplicate_count"] >= 1
+
+
+def test_stage_b_pytorch_to_onnx_numerical_equivalence(tmp_path: Path):
+    """Verifies PyTorch K2UFINStageB matches exported ONNX Runtime output within tolerance (ML-R26)."""
+    onnxruntime = pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnx")
+    from k2_ufin_stage_b import K2UFINStageB
+
+    model = K2UFINStageB(embedding_dim=128).eval()
+    sample = torch.randn(1, 3, 112, 112)
+    with torch.no_grad():
+        pt_emb, pt_qual, pt_pad = model(sample)
+
+    onnx_path = tmp_path / "k2_ufin_stage_b_equiv.onnx"
+    torch.onnx.export(
+        model,
+        sample,
+        str(onnx_path),
+        input_names=["input"],
+        output_names=["embedding", "quality", "pad_logits"],
+        opset_version=17,
+        dynamo=False,
+    )
+
+    sess = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    ort_emb, ort_qual, ort_pad = sess.run(None, {"input": sample.numpy()})
+
+    import numpy as np
+    assert np.max(np.abs(pt_emb.numpy() - ort_emb)) < 1e-4
+    assert np.max(np.abs(pt_qual.numpy() - ort_qual)) < 1e-4
+    assert np.max(np.abs(pt_pad.numpy() - ort_pad)) < 1e-4

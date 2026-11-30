@@ -4,10 +4,10 @@ Guarantees strict tenant isolation: students can only query their own attendance
 and submit appeals against their own records.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, ConfigDict, Field
-from fastapi import APIRouter, Depends, status, HTTPException
+from fastapi import APIRouter, Depends, status, HTTPException, Response
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user, get_correlation_id, require_roles
@@ -109,6 +109,80 @@ def get_my_attendance_summary(
     summary = StudentService.get_attendance_summary(db, student)
     items = [StudentAttendanceSummaryItem(**s) for s in summary]
     return ResponseEnvelope(data=items, correlation_id=correlation_id)
+
+
+@router.get("/me/attendance/export")
+def export_my_attendance_csv(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.STUDENT])),
+):
+    """Student-owned CSV attendance report export with CWE-1236 sanitization and SHA-256 manifest."""
+    import csv
+    import hashlib
+    import io
+    from app.api.v1.attendance import _sanitize_cell
+
+    student = StudentService.get_student_for_user(db, current_user)
+    summary = StudentService.get_attendance_summary(db, student)
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Roll Number", "Student Name", "Subject Code", "Subject Name", "Section", "Total Sessions", "Conducted Units", "Attended Units", "Attendance %", "Eligibility"])
+    for item in summary:
+        pct = f"{item['attendance_percent']:.2f}%" if item.get("attendance_percent") is not None else "N/A"
+        writer.writerow([
+            _sanitize_cell(student.roll_number),
+            _sanitize_cell(student.full_name),
+            _sanitize_cell(item["subject_code"]),
+            _sanitize_cell(item["subject_name"]),
+            _sanitize_cell(item["section"]),
+            item["total_sessions"],
+            item["eligible_conducted_units"],
+            item["attended_conducted_units"],
+            pct,
+            _sanitize_cell(item["eligibility_status"]),
+        ])
+
+    csv_data = output.getvalue()
+    digest = hashlib.sha256(csv_data.encode("utf-8")).hexdigest()
+    return Response(
+        content=csv_data,
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="student_{student.roll_number}_attendance.csv"',
+            "X-Export-SHA256": digest,
+            "X-Export-Generated-At": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+@router.get("/me/consent", response_model=ResponseEnvelope[Dict[str, Any]])
+def get_my_consent_status(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.STUDENT])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Returns student biometric consent status and enrollment profile version."""
+    from sqlalchemy import select
+    from app.domain.models.student import EnrollmentProfile
+
+    student = StudentService.get_student_for_user(db, current_user)
+    profiles = list(
+        db.execute(select(EnrollmentProfile).where(EnrollmentProfile.student_id == student.id)).scalars().all()
+    )
+    active = [p for p in profiles if p.is_active and p.vector_data]
+    latest = profiles[0] if profiles else None
+    return ResponseEnvelope(
+        data={
+            "student_id": student.id,
+            "roll_number": student.roll_number,
+            "biometric_consent_active": len(active) > 0,
+            "profile_version": latest.profile_version if latest else None,
+            "embedding_namespace": latest.embedding_namespace if latest else None,
+            "alternative_roll_call_required": len(active) == 0,
+        },
+        correlation_id=correlation_id,
+    )
 
 
 @router.get("/me/attendance/offerings/{offering_id}", response_model=ResponseEnvelope[Dict[str, Any]])

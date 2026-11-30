@@ -5,6 +5,7 @@ Implements atomic lease claiming, heartbeat renewal, and safe recovery from work
 
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
+import uuid
 from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import Session
 from app.core.config import settings
@@ -61,6 +62,7 @@ class QueueService:
         for job in jobs:
             job.status = JobState.LEASED
             job.worker_id = worker_id
+            job.lease_token = str(uuid.uuid4())
             job.lease_expires_at = lease_window
             job.attempt_count += 1
             claimed_jobs.append(job)
@@ -71,16 +73,58 @@ class QueueService:
         return claimed_jobs
 
     @staticmethod
-    def heartbeat(db: Session, job_id: str, worker_id: str) -> bool:
-        """Renews active lease on long-running vision inference."""
+    def assert_active_lease(
+        db: Session,
+        job_id: str,
+        worker_id: str,
+        lease_token: Optional[str] = None,
+    ) -> VisionJob:
+        """
+        Verifies that the caller holds a currently active, non-expired lease for the job.
+        Rejects stale or preempted workers before persisting inference evidence (NEW-57).
+        """
         now = utc_now()
-        stmt = select(VisionJob).where(
-            and_(
-                VisionJob.id == job_id,
-                VisionJob.worker_id == worker_id,
-                VisionJob.status.in_([JobState.LEASED, JobState.RUNNING]),
+        conditions = [
+            VisionJob.id == job_id,
+            VisionJob.worker_id == worker_id,
+            VisionJob.status.in_([JobState.LEASED, JobState.RUNNING]),
+            or_(
+                VisionJob.lease_expires_at.is_(None),
+                VisionJob.lease_expires_at >= now,
+            ),
+        ]
+        if lease_token is not None:
+            conditions.append(VisionJob.lease_token == lease_token)
+
+        job = db.execute(select(VisionJob).where(and_(*conditions))).scalar_one_or_none()
+        if not job:
+            raise ValueError(
+                f"Job {job_id} is not actively leased by worker {worker_id} (stale or fenced result rejected)"
             )
-        )
+        return job
+
+    @staticmethod
+    def heartbeat(
+        db: Session,
+        job_id: str,
+        worker_id: str,
+        lease_token: Optional[str] = None,
+    ) -> bool:
+        """Renews active, non-expired lease on long-running vision inference."""
+        now = utc_now()
+        conditions = [
+            VisionJob.id == job_id,
+            VisionJob.worker_id == worker_id,
+            VisionJob.status.in_([JobState.LEASED, JobState.RUNNING]),
+            or_(
+                VisionJob.lease_expires_at.is_(None),
+                VisionJob.lease_expires_at >= now,
+            ),
+        ]
+        if lease_token is not None:
+            conditions.append(VisionJob.lease_token == lease_token)
+
+        stmt = select(VisionJob).where(and_(*conditions))
         job = db.execute(stmt).scalar_one_or_none()
         if not job:
             return False
@@ -117,18 +161,10 @@ class QueueService:
         worker_id: str,
         success: bool,
         error_message: Optional[str] = None,
+        lease_token: Optional[str] = None,
     ) -> VisionJob:
-        """Marks a job terminal success or failure with strict worker fencing (stale-result rejection)."""
-        stmt = select(VisionJob).where(
-            and_(
-                VisionJob.id == job_id,
-                VisionJob.worker_id == worker_id,
-                VisionJob.status.in_([JobState.LEASED, JobState.RUNNING]),
-            )
-        )
-        job = db.execute(stmt).scalar_one_or_none()
-        if not job:
-            raise ValueError(f"Job {job_id} is not actively leased by worker {worker_id} (stale or fenced result rejected)")
+        """Marks a job terminal success or failure with strict worker + lease_token fencing."""
+        job = QueueService.assert_active_lease(db, job_id, worker_id, lease_token=lease_token)
 
         if success:
             job.status = JobState.SUCCEEDED
@@ -154,15 +190,33 @@ class QueueService:
         job_id: str,
         error_message: str,
         retryable: bool = True,
+        worker_id: Optional[str] = None,
+        lease_token: Optional[str] = None,
     ) -> VisionJob:
         """
-        Records a job processing failure with bounded retry counting.
+        Records a job processing failure with bounded retry counting and optional worker fencing.
         Transitions to TERMINAL_FAILURE if attempt_count >= max_attempts or retryable is False.
         """
-        stmt = select(VisionJob).where(VisionJob.id == job_id)
+        now = utc_now()
+        conditions = [
+            VisionJob.id == job_id,
+            VisionJob.status.in_([JobState.LEASED, JobState.RUNNING]),
+        ]
+        if worker_id is not None:
+            conditions.append(VisionJob.worker_id == worker_id)
+            conditions.append(
+                or_(
+                    VisionJob.lease_expires_at.is_(None),
+                    VisionJob.lease_expires_at >= now,
+                )
+            )
+        if lease_token is not None:
+            conditions.append(VisionJob.lease_token == lease_token)
+
+        stmt = select(VisionJob).where(and_(*conditions))
         job = db.execute(stmt).scalar_one_or_none()
         if not job:
-            raise ValueError(f"Job {job_id} not found")
+            raise ValueError(f"Job {job_id} not actively leased or already finalized")
 
         if not retryable or job.attempt_count >= job.max_attempts:
             job.status = JobState.TERMINAL_FAILURE
@@ -170,7 +224,7 @@ class QueueService:
         else:
             job.status = JobState.RETRYABLE_FAILURE
             backoff_seconds = min(60, 2 ** max(1, job.attempt_count))
-            job.lease_expires_at = utc_now() + timedelta(seconds=backoff_seconds)
+            job.lease_expires_at = now + timedelta(seconds=backoff_seconds)
 
         job.error_message = error_message
         db.flush()

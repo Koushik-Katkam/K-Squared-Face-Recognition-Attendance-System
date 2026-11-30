@@ -40,6 +40,37 @@ def utc_now() -> datetime:
 class CommitService:
 
     @staticmethod
+    def compute_receipt_payload(
+        session_id: str,
+        idempotency_key: str,
+        user_id: str,
+        total_conducted: int,
+        total_present: int,
+        total_absent: int,
+        committed_at: datetime,
+        receipt_version: int = 1,
+        parent_receipt_id: str | None = None,
+    ) -> dict:
+        normalized_ts = (
+            committed_at.astimezone(timezone.utc)
+            if committed_at.tzinfo is not None
+            else committed_at.replace(tzinfo=timezone.utc)
+        )
+        payload = {
+            "session_id": session_id,
+            "idempotency_key": idempotency_key,
+            "user_id": user_id,
+            "total_conducted": total_conducted,
+            "total_present": total_present,
+            "total_absent": total_absent,
+            "timestamp": normalized_ts.isoformat(),
+        }
+        if receipt_version > 1 or parent_receipt_id is not None:
+            payload["receipt_version"] = receipt_version
+            payload["parent_receipt_id"] = parent_receipt_id
+        return payload
+
+    @staticmethod
     def compute_receipt_signature(payload: dict) -> str:
         """Computes authoritative server HMAC-SHA256 signature for commit receipts."""
         canonical_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
@@ -104,6 +135,15 @@ class CommitService:
                 message="Only the conducting faculty member may commit attendance for this session.",
                 reason_code="FACULTY_MISMATCH",
             )
+
+        from app.services.academic_service import AcademicService
+        AcademicService.verify_faculty_assignment(
+            db=db,
+            faculty_id=faculty_id,
+            offering_id=session.offering_id,
+            class_group_id=session.class_group_id,
+            check_date=session.session_date,
+        )
 
         # 3. State Machine Guardrail
         current_state_str = session.state.value if hasattr(session.state, "value") else str(session.state)
@@ -212,15 +252,17 @@ class CommitService:
         session.finalized_at = utc_now()
 
         # 5. Build Receipt Signature
-        receipt_payload = {
-            "session_id": session_id,
-            "idempotency_key": request.idempotency_key,
-            "user_id": user_id,
-            "total_conducted": len(request.conducted_unit_indices),
-            "total_present": total_present,
-            "total_absent": total_absent,
-            "timestamp": session.finalized_at.isoformat(),
-        }
+        receipt_payload = CommitService.compute_receipt_payload(
+            session_id=session_id,
+            idempotency_key=request.idempotency_key,
+            user_id=user_id,
+            total_conducted=len(request.conducted_unit_indices),
+            total_present=total_present,
+            total_absent=total_absent,
+            committed_at=session.finalized_at,
+            receipt_version=1,
+            parent_receipt_id=None,
+        )
         receipt_hash = CommitService.compute_receipt_signature(receipt_payload)
 
         receipt = CommitReceipt(
@@ -231,6 +273,8 @@ class CommitService:
             total_present_records=total_present,
             total_absent_records=total_absent,
             receipt_hash=receipt_hash,
+            receipt_version=1,
+            parent_receipt_id=None,
             model_version=getattr(session, "model_version", "yunet_2023mar_sface_2021dec") or "yunet_2023mar_sface_2021dec",
             calibration_threshold=getattr(session, "calibration_threshold", 0.363) or 0.363,
             committed_at=session.finalized_at,
@@ -292,10 +336,15 @@ class CommitService:
         user: User,
     ) -> CommitReceipt:
         """
-        Retrieves the durable commit receipt for a finalized session.
+        Retrieves the latest durable commit receipt for a finalized session.
         Enforces that only the conducting faculty owner or an administrator can access it.
         """
-        receipt_stmt = select(CommitReceipt).where(CommitReceipt.session_id == session_id)
+        receipt_stmt = (
+            select(CommitReceipt)
+            .where(CommitReceipt.session_id == session_id)
+            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
+            .limit(1)
+        )
         receipt = db.execute(receipt_stmt).scalar_one_or_none()
         if not receipt:
             raise ResourceNotFoundError(resource="CommitReceipt", identifier=session_id)
@@ -342,7 +391,7 @@ class CommitService:
             raise ResourceNotFoundError(resource="AttendanceSession", identifier=session_id)
 
         # 1. Authorization Guard
-        if user.role != UserRole.ADMIN:
+        if user.role not in (UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER):
             faculty = db.execute(
                 select(Faculty).where(Faculty.user_id == user.id)
             ).scalar_one_or_none()
@@ -351,6 +400,14 @@ class CommitService:
                     message="Only the conducting faculty member or an administrator may apply attendance corrections.",
                     reason_code="FACULTY_MISMATCH",
                 )
+            from app.services.academic_service import AcademicService
+            AcademicService.verify_faculty_assignment(
+                db=db,
+                faculty_id=faculty.id,
+                offering_id=session.offering_id,
+                class_group_id=session.class_group_id,
+                check_date=session.session_date,
+            )
 
         # 2. State Guard
         curr_state_val = session.state.value if hasattr(session.state, "value") else str(session.state)
@@ -400,21 +457,7 @@ class CommitService:
         record.finalized_by_user_id = user.id
         record.reason_code = f"AUDIT_{action_type}"
 
-        # 6. Reconcile CommitReceipt counts if receipt exists
-        receipt_stmt = select(CommitReceipt).where(CommitReceipt.session_id == session_id)
-        receipt = db.execute(receipt_stmt).scalar_one_or_none()
-        if receipt:
-            if previous_status == AttendanceStatus.PRESENT_CONFIRMED:
-                receipt.total_present_records = max(0, receipt.total_present_records - 1)
-            elif previous_status == AttendanceStatus.ABSENT_CONFIRMED:
-                receipt.total_absent_records = max(0, receipt.total_absent_records - 1)
-
-            if request.new_status == AttendanceStatus.PRESENT_CONFIRMED:
-                receipt.total_present_records += 1
-            elif request.new_status == AttendanceStatus.ABSENT_CONFIRMED:
-                receipt.total_absent_records += 1
-
-        # 7. Append immutable AuditEvent
+        # 6. Append immutable AuditEvent
         now = utc_now()
         prev_val = previous_status.value if hasattr(previous_status, "value") else str(previous_status)
         new_val = request.new_status.value if hasattr(request.new_status, "value") else str(request.new_status)
@@ -432,6 +475,57 @@ class CommitService:
         )
         db.add(audit_event)
         db.flush()
+
+        # 7. Preserve existing CommitReceipt immutably and issue signed versioned correction receipt (NEW-58)
+        latest_receipt_stmt = (
+            select(CommitReceipt)
+            .where(CommitReceipt.session_id == session_id)
+            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
+            .limit(1)
+        )
+        latest_receipt = db.execute(latest_receipt_stmt).scalar_one_or_none()
+        if latest_receipt:
+            new_present = latest_receipt.total_present_records
+            new_absent = latest_receipt.total_absent_records
+            if previous_status == AttendanceStatus.PRESENT_CONFIRMED:
+                new_present = max(0, new_present - 1)
+            elif previous_status == AttendanceStatus.ABSENT_CONFIRMED:
+                new_absent = max(0, new_absent - 1)
+
+            if request.new_status == AttendanceStatus.PRESENT_CONFIRMED:
+                new_present += 1
+            elif request.new_status == AttendanceStatus.ABSENT_CONFIRMED:
+                new_absent += 1
+
+            next_version = (latest_receipt.receipt_version or 1) + 1
+            correction_key = f"{latest_receipt.idempotency_key.split('#v')[0]}#v{next_version}"
+            correction_payload = CommitService.compute_receipt_payload(
+                session_id=session_id,
+                idempotency_key=correction_key,
+                user_id=user.id,
+                total_conducted=latest_receipt.total_conducted_units,
+                total_present=new_present,
+                total_absent=new_absent,
+                committed_at=now,
+                receipt_version=next_version,
+                parent_receipt_id=latest_receipt.id,
+            )
+            correction_receipt = CommitReceipt(
+                session_id=session_id,
+                idempotency_key=correction_key,
+                committed_by_user_id=user.id,
+                total_conducted_units=latest_receipt.total_conducted_units,
+                total_present_records=new_present,
+                total_absent_records=new_absent,
+                receipt_hash=CommitService.compute_receipt_signature(correction_payload),
+                receipt_version=next_version,
+                parent_receipt_id=latest_receipt.id,
+                model_version=latest_receipt.model_version,
+                calibration_threshold=latest_receipt.calibration_threshold,
+                committed_at=now,
+            )
+            db.add(correction_receipt)
+            db.flush()
 
         broadcaster.publish_sync(
             EventMessage(
@@ -470,7 +564,12 @@ class CommitService:
         Cryptographically verifies the authenticity and ledger consistency of a commit receipt.
         Recomputes HMAC signature and cross-checks actual database attendance records.
         """
-        receipt_stmt = select(CommitReceipt).where(CommitReceipt.session_id == session_id)
+        receipt_stmt = (
+            select(CommitReceipt)
+            .where(CommitReceipt.session_id == session_id)
+            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
+            .limit(1)
+        )
         receipt = db.execute(receipt_stmt).scalar_one_or_none()
         if not receipt:
             raise ResourceNotFoundError(resource="CommitReceipt", identifier=session_id)
@@ -488,20 +587,20 @@ class CommitService:
                     reason_code="FACULTY_MISMATCH",
                 )
 
-        # 1. Recompute expected HMAC and fallback legacy SHA256
-        payload = {
-            "session_id": session_id,
-            "idempotency_key": receipt.idempotency_key,
-            "user_id": receipt.committed_by_user_id,
-            "total_conducted": receipt.total_conducted_units,
-            "total_present": receipt.total_present_records,
-            "total_absent": receipt.total_absent_records,
-            "timestamp": receipt.committed_at.isoformat(),
-        }
+        # 1. Recompute expected keyed HMAC-SHA256 signature (no unkeyed legacy SHA-256 acceptance)
+        payload = CommitService.compute_receipt_payload(
+            session_id=session_id,
+            idempotency_key=receipt.idempotency_key,
+            user_id=receipt.committed_by_user_id,
+            total_conducted=receipt.total_conducted_units,
+            total_present=receipt.total_present_records,
+            total_absent=receipt.total_absent_records,
+            committed_at=receipt.committed_at,
+            receipt_version=receipt.receipt_version or 1,
+            parent_receipt_id=receipt.parent_receipt_id,
+        )
         expected_hmac = CommitService.compute_receipt_signature(payload)
-        expected_sha256 = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
-
-        signature_verified = (receipt.receipt_hash in [expected_hmac, expected_sha256])
+        signature_verified = hmac.compare_digest(receipt.receipt_hash or "", expected_hmac)
 
         # 2. Check ledger consistency against actual database rows
         present_count = db.execute(

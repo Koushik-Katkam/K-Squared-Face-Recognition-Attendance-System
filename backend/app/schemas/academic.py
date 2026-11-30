@@ -169,6 +169,102 @@ class FacultyAssignmentResponse(FacultyAssignmentCreate):
     is_active: bool
 
 
+class TimetableSlotCreate(BaseModel):
+    offering_id: str
+    class_group_id: Optional[str] = None
+    faculty_id: str
+    day_of_week: int = Field(..., ge=0, le=6)
+    start_time: str = Field(..., min_length=4, max_length=10, examples=["09:00"])
+    end_time: str = Field(..., min_length=4, max_length=10, examples=["09:50"])
+    room_code: str = Field("LH-101", min_length=1, max_length=50)
+
+
+class TimetableSlotUpdate(BaseModel):
+    day_of_week: Optional[int] = Field(None, ge=0, le=6)
+    start_time: Optional[str] = Field(None, min_length=4, max_length=10)
+    end_time: Optional[str] = Field(None, min_length=4, max_length=10)
+    room_code: Optional[str] = Field(None, min_length=1, max_length=50)
+    is_active: Optional[bool] = None
+
+
+class TimetableSlotResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    offering_id: str
+    class_group_id: Optional[str] = None
+    faculty_id: str
+    day_of_week: int
+    start_time: str
+    end_time: str
+    room_code: str
+    is_active: bool
+
+
+class FacultySubstitutionCreate(BaseModel):
+    offering_id: str
+    slot_id: Optional[str] = None
+    original_faculty_id: str
+    substitute_faculty_id: str
+    substitution_date: date
+    reason: str = Field(..., min_length=3, max_length=255)
+
+
+class FacultySubstitutionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    offering_id: str
+    slot_id: Optional[str] = None
+    original_faculty_id: str
+    substitute_faculty_id: str
+    substitution_date: date
+    reason: str
+    status: str
+
+
+class TimetableExceptionCreate(BaseModel):
+    offering_id: str
+    slot_id: Optional[str] = None
+    exception_date: date
+    exception_type: str = Field(..., pattern="^(CANCELLED|RESCHEDULED)$")
+    rescheduled_date: Optional[date] = None
+    rescheduled_start_time: Optional[str] = None
+    rescheduled_end_time: Optional[str] = None
+    rescheduled_room_code: Optional[str] = None
+    reason: str = Field(..., min_length=3, max_length=255)
+
+
+class TimetableExceptionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    offering_id: str
+    slot_id: Optional[str] = None
+    exception_date: date
+    exception_type: str
+    rescheduled_date: Optional[date] = None
+    rescheduled_start_time: Optional[str] = None
+    rescheduled_end_time: Optional[str] = None
+    rescheduled_room_code: Optional[str] = None
+    reason: str
+
+
+class FacultyScheduleEntry(BaseModel):
+    slot_id: str
+    offering_id: str
+    subject_code: str
+    subject_name: str
+    section: str
+    scheduled_date: date
+    day_of_week: int
+    start_time: str
+    end_time: str
+    room_code: str
+    schedule_status: str  # SCHEDULED, SUBSTITUTE_DUTY, SUBSTITUTED_OUT, RESCHEDULED, CANCELLED
+    notes: Optional[str] = None
+
+
 class StudentCreate(BaseModel):
     roll_number: str = Field(..., max_length=50)
     institutional_email: Optional[str] = None

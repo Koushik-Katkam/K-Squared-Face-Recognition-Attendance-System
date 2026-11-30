@@ -24,11 +24,17 @@ import {
   getStudentOfferingLedger,
   getStudentAppeals,
   submitStudentAppeal,
+  listMyDataCorrections,
+  requestStudentDataCorrection,
+  getMyConsentStatus,
+  toggleBiometricConsent,
+  getStudentAttendanceExportUrl,
   setAuthToken,
   setStoredUser,
   StudentProfile,
   StudentAttendanceItem,
   AttendanceAppealItem,
+  StudentDataCorrectionItem,
 } from "@/lib/api";
 
 export default function StudentDashboardPage() {
@@ -55,7 +61,20 @@ export default function StudentDashboardPage() {
   const [submittingAppeal, setSubmittingAppeal] = useState(false);
   const [appealSuccessMsg, setAppealSuccessMsg] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<"courses" | "appeals">("courses");
+  const [corrections, setCorrections] = useState<StudentDataCorrectionItem[]>([]);
+  const [corrFieldName, setCorrFieldName] = useState("full_name");
+  const [corrRequestedValue, setCorrRequestedValue] = useState("");
+  const [corrReason, setCorrReason] = useState("");
+  const [submittingCorr, setSubmittingCorr] = useState(false);
+  const [corrMsg, setCorrMsg] = useState<string | null>(null);
+  const [consentInfo, setConsentInfo] = useState<{
+    biometric_consent_active: boolean;
+    profile_version?: number | null;
+    alternative_roll_call_required: boolean;
+  } | null>(null);
+  const [updatingConsent, setUpdatingConsent] = useState(false);
+
+  const [activeTab, setActiveTab] = useState<"courses" | "appeals" | "corrections">("courses");
 
   useEffect(() => {
     void loadDashboardData();
@@ -65,10 +84,12 @@ export default function StudentDashboardPage() {
     setLoading(true);
     setError(null);
     try {
-      const [profData, attData, appData] = await Promise.all([
+      const [profData, attData, appData, corrData, consentData] = await Promise.all([
         getStudentProfile(),
         getStudentAttendanceSummary(),
         getStudentAppeals(),
+        listMyDataCorrections(),
+        getMyConsentStatus(),
       ]);
 
       if (!profData) {
@@ -79,6 +100,8 @@ export default function StudentDashboardPage() {
       setProfile(profData);
       setAttendance(attData || []);
       setAppeals(appData || []);
+      setCorrections(corrData || []);
+      setConsentInfo(consentData);
     } catch (err: any) {
       setError(err?.message || "Failed to load student attendance dashboard.");
     } finally {
@@ -168,6 +191,43 @@ export default function StudentDashboardPage() {
               <span className="text-xs font-semibold text-slate-800 block">{profile?.full_name}</span>
               <span className="text-xs font-mono text-slate-500">{profile?.roll_number}</span>
             </div>
+            <a
+              href={getStudentAttendanceExportUrl()}
+              download
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-institutional-navy hover:bg-slate-100 transition-colors border border-slate-200"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Export My CSV</span>
+            </a>
+            {profile?.id && consentInfo && (
+              <button
+                type="button"
+                disabled={updatingConsent || !consentInfo.biometric_consent_active}
+                onClick={async () => {
+                  setUpdatingConsent(true);
+                  try {
+                    await toggleBiometricConsent(
+                      profile.id,
+                      false,
+                      "Student revoked biometric consent via Student Portal"
+                    );
+                    const updated = await getMyConsentStatus();
+                    setConsentInfo(updated);
+                    setCorrMsg("Biometric consent revoked; manual non-biometric roll-call active.");
+                  } catch (err: any) {
+                    setError(err?.message || "Failed to update biometric consent.");
+                  } finally {
+                    setUpdatingConsent(false);
+                  }
+                }}
+                className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 transition-colors border border-slate-200 disabled:opacity-60"
+              >
+                <Shield className="w-3.5 h-3.5" />
+                <span>
+                  {consentInfo.biometric_consent_active ? "Revoke Biometric Consent" : "Manual Roll-Call Active"}
+                </span>
+              </button>
+            )}
             <button
               onClick={handleSignOut}
               className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors border border-slate-200"
@@ -259,6 +319,17 @@ export default function StudentDashboardPage() {
           >
             <FileText className="w-4 h-4" />
             <span>My Attendance Appeals ({appeals.length})</span>
+          </button>
+          <button
+            onClick={() => setActiveTab("corrections")}
+            className={`pb-3 flex items-center space-x-2 border-b-2 transition-colors ${
+              activeTab === "corrections"
+                ? "border-institutional-navy text-institutional-navy"
+                : "border-transparent text-slate-500 hover:text-slate-800"
+            }`}
+          >
+            <Shield className="w-4 h-4" />
+            <span>Data Corrections ({corrections.length})</span>
           </button>
         </div>
 
@@ -418,6 +489,149 @@ export default function StudentDashboardPage() {
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        )}
+
+        {/* Data Corrections Tab */}
+        {activeTab === "corrections" && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-4">
+              <h2 className="font-semibold text-base text-institutional-navy">
+                Request Profile Correction
+              </h2>
+              <p className="text-xs text-slate-500">
+                Submit a formal DPDP Act data correction request for review by your department administrator.
+              </p>
+              {corrMsg && (
+                <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                  {corrMsg}
+                </div>
+              )}
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!corrRequestedValue.trim() || !corrReason.trim()) return;
+                  setSubmittingCorr(true);
+                  setCorrMsg(null);
+                  try {
+                    await requestStudentDataCorrection(
+                      corrFieldName,
+                      corrRequestedValue.trim(),
+                      corrReason.trim()
+                    );
+                    setCorrRequestedValue("");
+                    setCorrReason("");
+                    const updated = await listMyDataCorrections();
+                    setCorrections(updated || []);
+                    setCorrMsg("Data correction request submitted for administrative review.");
+                  } catch (err: any) {
+                    setError(err?.message || "Failed to submit correction request.");
+                  } finally {
+                    setSubmittingCorr(false);
+                  }
+                }}
+                className="space-y-3"
+              >
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1" htmlFor="corr-field">
+                    Profile Field
+                  </label>
+                  <select
+                    id="corr-field"
+                    value={corrFieldName}
+                    onChange={(e) => setCorrFieldName(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="full_name">Full Name</option>
+                    <option value="institutional_email">Institutional Email</option>
+                    <option value="roll_number">Roll Number</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1" htmlFor="corr-val">
+                    Requested Value
+                  </label>
+                  <input
+                    id="corr-val"
+                    type="text"
+                    value={corrRequestedValue}
+                    onChange={(e) => setCorrRequestedValue(e.target.value)}
+                    placeholder="Enter verified value"
+                    required
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1" htmlFor="corr-reason">
+                    Supporting Justification
+                  </label>
+                  <textarea
+                    id="corr-reason"
+                    rows={3}
+                    value={corrReason}
+                    onChange={(e) => setCorrReason(e.target.value)}
+                    placeholder="Reason and supporting ID reference..."
+                    required
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={submittingCorr}
+                  className="w-full py-2 px-4 rounded-lg text-xs font-semibold bg-institutional-navy text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {submittingCorr ? "Submitting..." : "Submit Correction Request"}
+                </button>
+              </form>
+            </div>
+
+            <div className="lg:col-span-2 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+                <h2 className="font-semibold text-base text-institutional-navy">Submitted Correction Requests</h2>
+                <span className="text-xs text-slate-500">DPDP Act Data Accuracy Log</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-slate-50 text-xs font-semibold text-slate-500 uppercase tracking-wider border-b border-slate-200">
+                      <th className="px-5 py-3">Field</th>
+                      <th className="px-5 py-3">Requested Value</th>
+                      <th className="px-5 py-3">Status</th>
+                      <th className="px-5 py-3">Submitted</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 text-sm">
+                    {corrections.length > 0 ? (
+                      corrections.map((c) => (
+                        <tr key={c.id} className="hover:bg-slate-50/50">
+                          <td className="px-5 py-3 text-xs font-mono text-slate-800">{c.field_name}</td>
+                          <td className="px-5 py-3 text-xs text-slate-700">{c.requested_value}</td>
+                          <td className="px-5 py-3 text-xs">
+                            <span className="inline-flex px-2 py-0.5 rounded font-semibold bg-slate-100 text-slate-700">
+                              {c.status}
+                            </span>
+                            {c.review_notes && (
+                              <span className="block text-[11px] text-slate-500 italic mt-1">
+                                &ldquo;{c.review_notes}&rdquo;
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-5 py-3 text-xs text-slate-500 font-mono">
+                            {new Date(c.created_at).toLocaleDateString()}
+                          </td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr>
+                        <td colSpan={4} className="px-5 py-10 text-center text-slate-500 text-xs">
+                          No profile data correction requests submitted yet.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}

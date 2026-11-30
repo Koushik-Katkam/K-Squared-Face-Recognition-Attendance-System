@@ -8,7 +8,14 @@ import '../../logic/session_provider.dart';
 /// Dedicated recovery workflow when hardware Android Keystore / iOS Keychain keys
 /// protecting the local SQLCipher database or encrypted offline sync journal are invalidated.
 class SecureStorageRecoveryScreen extends ConsumerStatefulWidget {
-  const SecureStorageRecoveryScreen({super.key});
+  final String? initialReason;
+  final VoidCallback? onRecovered;
+
+  const SecureStorageRecoveryScreen({
+    super.key,
+    this.initialReason,
+    this.onRecovered,
+  });
 
   @override
   ConsumerState<SecureStorageRecoveryScreen> createState() => _SecureStorageRecoveryScreenState();
@@ -20,6 +27,30 @@ class _SecureStorageRecoveryScreenState extends ConsumerState<SecureStorageRecov
   bool _isError = false;
 
   Future<void> _executeCleanWipeAndReinit() async {
+    final journal = ref.read(offlineSyncJournalProvider);
+    final pendingCount = journal.pendingCount;
+    if (pendingCount > 0) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Unsynced Attendance Warning'),
+          content: Text(
+            'There are $pendingCount pending offline mutation(s) queued on this device. '
+            'Resetting secure storage will permanently clear unreadable local caches.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.errorRed, foregroundColor: Colors.white),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Proceed With Reset'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+
     setState(() {
       _isResetting = true;
       _statusMessage = null;
@@ -28,7 +59,7 @@ class _SecureStorageRecoveryScreenState extends ConsumerState<SecureStorageRecov
 
     try {
       await LocalDatabaseService().wipeUnrecoverableDatabase();
-      ref.read(offlineSyncJournalProvider).purgeOnLogout();
+      journal.purgeOnLogout();
       await LocalDatabaseService().init();
 
       if (!mounted) return;
@@ -37,6 +68,7 @@ class _SecureStorageRecoveryScreenState extends ConsumerState<SecureStorageRecov
         _statusMessage = 'Encrypted offline database & keystore key cleanly reset. Please re-authenticate and download authorized class packs.';
         _isError = false;
       });
+      widget.onRecovered?.call();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -85,7 +117,9 @@ class _SecureStorageRecoveryScreenState extends ConsumerState<SecureStorageRecov
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            'The Android Keystore key required to decrypt cached SQLCipher student embeddings or the offline sync journal is unavailable. Plaintext fallback is prohibited.',
+                            widget.initialReason != null && widget.initialReason!.trim().isNotEmpty
+                                ? 'The Android Keystore key required to decrypt local caches or the offline sync journal is unavailable (${widget.initialReason}). Plaintext fallback is prohibited.'
+                                : 'The Android Keystore key required to decrypt cached SQLCipher student embeddings or the offline sync journal is unavailable. Plaintext fallback is prohibited.',
                             style: TextStyle(color: Colors.red.shade800, fontSize: 12.5),
                           ),
                         ],

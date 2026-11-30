@@ -193,3 +193,66 @@ class FacultyAssignment(Base):
     __table_args__ = (
         Index("idx_faculty_assignment_effective", "faculty_id", "offering_id", "is_active"),
     )
+
+
+class TimetableSlot(Base):
+    """Weekly recurring class timetable schedule bound to an offering and faculty."""
+    __tablename__ = "timetable_slots"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    offering_id: Mapped[str] = mapped_column(String(36), ForeignKey("subject_offerings.id"), nullable=False)
+    class_group_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("authorized_class_groups.id"), nullable=True)
+    faculty_id: Mapped[str] = mapped_column(String(36), ForeignKey("faculty.id"), nullable=False)
+    day_of_week: Mapped[int] = mapped_column(Integer, nullable=False)  # 0=Mon .. 6=Sun
+    start_time: Mapped[str] = mapped_column(String(10), nullable=False)  # "09:00"
+    end_time: Mapped[str] = mapped_column(String(10), nullable=False)    # "09:50"
+    room_code: Mapped[str] = mapped_column(String(50), default="LH-101", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        Index("idx_timetable_offering_day", "offering_id", "day_of_week", "is_active"),
+        Index("idx_timetable_faculty_day", "faculty_id", "day_of_week", "is_active"),
+    )
+
+
+class FacultySubstitution(Base):
+    """Temporary delegated teaching authorization granting another faculty member access on substitution_date."""
+    __tablename__ = "faculty_substitutions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    offering_id: Mapped[str] = mapped_column(String(36), ForeignKey("subject_offerings.id"), nullable=False)
+    slot_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("timetable_slots.id"), nullable=True)
+    original_faculty_id: Mapped[str] = mapped_column(String(36), ForeignKey("faculty.id"), nullable=False)
+    substitute_faculty_id: Mapped[str] = mapped_column(String(36), ForeignKey("faculty.id"), nullable=False)
+    substitution_date: Mapped[date] = mapped_column(Date, nullable=False)
+    reason: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="APPROVED", nullable=False)  # APPROVED / CANCELLED
+    approved_by_user_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        Index("idx_substitution_lookup", "substitute_faculty_id", "offering_id", "substitution_date", "status"),
+    )
+
+
+class TimetableException(Base):
+    """Per-date class cancellation or rescheduling exception bound to an offering."""
+    __tablename__ = "timetable_exceptions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    offering_id: Mapped[str] = mapped_column(String(36), ForeignKey("subject_offerings.id"), nullable=False)
+    slot_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("timetable_slots.id"), nullable=True)
+    exception_date: Mapped[date] = mapped_column(Date, nullable=False)
+    exception_type: Mapped[str] = mapped_column(String(20), nullable=False)  # CANCELLED / RESCHEDULED
+    rescheduled_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    rescheduled_start_time: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    rescheduled_end_time: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    rescheduled_room_code: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    reason: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_by_user_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        Index("idx_exception_offering_date", "offering_id", "exception_date"),
+    )

@@ -135,36 +135,9 @@ class GovernanceService:
         for frame in target_frames:
             deleted_ok = False
             if frame.storage_path and not frame.storage_path.startswith("[CONFIRMED_PURGED"):
-                if frame.storage_path.startswith("http://") or frame.storage_path.startswith("https://"):
-                    from app.services.storage_service import CloudinaryStorageService
-                    try:
-                        deleted_ok = CloudinaryStorageService.delete_image(frame.storage_path)
-                        if not deleted_ok:
-                            logger.warning("CloudinaryStorageService returned False for frame: %s", frame.id)
-                    except Exception as exc:
-                        logger.error("Failed to delete remote Cloudinary frame during purge %s: %s", frame.id, exc)
-                        deleted_ok = False
-                elif os.path.exists(frame.storage_path):
-                    try:
-                        base_storage = os.path.abspath(settings.STORAGE_DIR)
-                        temp_storage = os.path.abspath(tempfile.gettempdir())
-                        target_file = os.path.abspath(frame.storage_path)
-                        if not (target_file.startswith(base_storage) or target_file.startswith(temp_storage)):
-                            logger.warning("Frame storage path %s outside storage directory %s", frame.storage_path, base_storage)
-                            deleted_ok = False
-                        else:
-                            file_size = os.path.getsize(target_file)
-                            os.unlink(target_file)
-                            freed_bytes += file_size
-                            deleted_ok = True
-                    except OSError as exc:
-                        deleted_ok = False
-                        logger.warning("Failed to unlink frame file during retention purge: %s", exc)
-                else:
-                    # File already absent from filesystem
-                    deleted_ok = True
-
+                deleted_ok, file_size, _err = GovernanceService._perform_physical_storage_deletion(frame.storage_path)
                 if deleted_ok:
+                    freed_bytes += file_size
                     frame.storage_path = f"[PURGED_AT_CONFIRMED_{now.isoformat()}]"
                     frame.status = "PURGED"
                     purged_count += 1
@@ -207,6 +180,49 @@ class GovernanceService:
         )
 
     @staticmethod
+    @staticmethod
+    def _safe_unlink_within_storage_root(storage_path: str) -> tuple[bool, int, Optional[str]]:
+        """
+        Safely unlinks a local storage artifact strictly contained within settings.STORAGE_DIR.
+        Rejects path traversals and external directories before touching disk (NEW-55).
+        """
+        try:
+            allowed_root = Path(settings.STORAGE_DIR).resolve()
+            target_path = Path(storage_path).resolve()
+            if not target_path.is_relative_to(allowed_root):
+                msg = f"Storage path {storage_path} is outside authorized storage root {allowed_root}"
+                logger.warning(msg)
+                return False, 0, msg
+            if target_path.exists():
+                file_size = target_path.stat().st_size
+                target_path.unlink()
+                return True, file_size, None
+            return True, 0, None
+        except OSError as exc:
+            msg = f"Exception during local storage deletion: {exc}"
+            logger.error("Failed to delete local storage asset %s: %s", storage_path, exc)
+            return False, 0, msg
+
+    @staticmethod
+    def _perform_physical_storage_deletion(storage_path: str) -> tuple[bool, int, Optional[str]]:
+        """Executes physical deletion against remote Cloudinary URLs or local STORAGE_DIR assets."""
+        if not storage_path or storage_path.startswith("[CONFIRMED_PURGED"):
+            return True, 0, None
+
+        if storage_path.startswith("http://") or storage_path.startswith("https://"):
+            from app.services.storage_service import CloudinaryStorageService
+            try:
+                deleted_ok = CloudinaryStorageService.delete_image(storage_path)
+                if not deleted_ok:
+                    return False, 0, "CloudinaryStorageService.delete_image returned False"
+                return True, 0, None
+            except Exception as exc:
+                msg = f"Exception during remote storage deletion: {exc}"
+                logger.error("Failed to delete remote storage asset %s: %s", storage_path, exc)
+                return False, 0, msg
+
+        return GovernanceService._safe_unlink_within_storage_root(storage_path)
+
     def execute_durable_biometric_deletion(
         db: Session,
         student_id: str,
@@ -218,12 +234,11 @@ class GovernanceService:
     ) -> bool:
         """
         Executes verified physical storage deletion with durable state tracking (Section 4.1).
-        Guarantees that storage references are never lost and failures are boundedly tracked for retry.
+        Uses session flush() inside caller transactions so batch/API units remain atomic (NEW-56).
         """
         if not storage_path or storage_path.startswith("[CONFIRMED_PURGED"):
             return True
 
-        from app.services.storage_service import CloudinaryStorageService
         now = utc_now()
 
         rec = db.execute(
@@ -246,42 +261,17 @@ class GovernanceService:
                 requested_by_user_id=user_id,
             )
             db.add(rec)
-            # Commit PENDING record durably BEFORE external storage mutation (NEW-36)
-            db.commit()
+            db.flush()
         elif rec.storage_path != storage_path:
             rec.storage_path = storage_path
             rec.status = BiometricDeletionStatus.PENDING.value
             rec.attempt_count = 0
             rec.confirmed_deleted_at = None
-            db.commit()
 
         rec.attempt_count += 1
-        db.commit()
-        deleted_ok = False
-        last_err = None
+        db.flush()
 
-        try:
-            if storage_path.startswith("http://") or storage_path.startswith("https://"):
-                deleted_ok = CloudinaryStorageService.delete_image(storage_path)
-                if not deleted_ok:
-                    last_err = "CloudinaryStorageService.delete_image returned False"
-            elif os.path.exists(storage_path):
-                allowed_root = Path(settings.STORAGE_DIR).resolve()
-                target_path = Path(storage_path).resolve()
-                if not target_path.is_relative_to(allowed_root):
-                    last_err = f"Storage path {storage_path} is outside authorized storage root {allowed_root}"
-                    logger.warning(last_err)
-                    deleted_ok = False
-                else:
-                    target_path.unlink()
-                    deleted_ok = True
-            else:
-                # File path already absent from disk
-                deleted_ok = True
-        except Exception as exc:
-            last_err = f"Exception during storage deletion: {exc}"
-            logger.error("Failed to delete storage asset %s: %s", storage_path, exc)
-            deleted_ok = False
+        deleted_ok, _freed_bytes, last_err = GovernanceService._perform_physical_storage_deletion(storage_path)
 
         if deleted_ok:
             rec.status = BiometricDeletionStatus.CONFIRMED.value
@@ -291,55 +281,85 @@ class GovernanceService:
             rec.status = BiometricDeletionStatus.FAILED.value
             rec.last_error = last_err
 
-        db.commit()
+        db.flush()
         return deleted_ok
 
     @staticmethod
     def process_pending_biometric_deletions(db: Session, limit: int = 50) -> dict:
         """
-        Bounded retry engine for pending or failed biometric deletions with concurrent row claiming (NEW-37).
+        Bounded retry engine for pending or failed biometric deletions with two-phase
+        claim-commit-execute isolation so PostgreSQL row locks are never dropped mid-loop (NEW-56).
         """
+        from datetime import timedelta
+        from sqlalchemy import or_
+
+        now = utc_now()
+        stale_claim_cutoff = now - timedelta(minutes=5)
+
         stmt = (
             select(BiometricDeletionRecord)
             .where(
                 and_(
-                    BiometricDeletionRecord.status.in_([
-                        BiometricDeletionStatus.PENDING.value,
-                        BiometricDeletionStatus.FAILED.value,
-                    ]),
                     BiometricDeletionRecord.attempt_count < BiometricDeletionRecord.max_attempts,
+                    or_(
+                        BiometricDeletionRecord.status.in_([
+                            BiometricDeletionStatus.PENDING.value,
+                            BiometricDeletionStatus.FAILED.value,
+                        ]),
+                        and_(
+                            BiometricDeletionRecord.status == "CLAIMED",
+                            BiometricDeletionRecord.updated_at <= stale_claim_cutoff,
+                        ),
+                    ),
                 )
             )
             .limit(limit)
         )
         if db.bind and db.bind.dialect.name == "postgresql":
             stmt = stmt.with_for_update(skip_locked=True)
+
         records = list(db.execute(stmt).scalars().all())
+        if not records:
+            return {"processed": 0, "confirmed": 0, "failed": 0}
+
+        # Phase 1: Atomically claim all locked rows and commit once before external storage I/O
+        claimed_items = []
+        for r in records:
+            r.status = "CLAIMED"
+            r.attempt_count += 1
+            r.last_error = "Claimed by retry worker"
+            r.updated_at = now
+            claimed_items.append((r.id, r.target_type, r.target_id, r.storage_path))
+        db.commit()
+
+        # Phase 2: Execute external I/O unlocked and persist outcome per record
         confirmed_count = 0
         failed_count = 0
+        for rec_id, target_type, target_id, storage_path in claimed_items:
+            deleted_ok, _freed_bytes, last_err = GovernanceService._perform_physical_storage_deletion(storage_path)
+            rec = db.get(BiometricDeletionRecord, rec_id)
+            if not rec:
+                continue
 
-        for r in records:
-            success = GovernanceService.execute_durable_biometric_deletion(
-                db=db,
-                student_id=r.student_id,
-                roll_number=r.roll_number,
-                target_type=r.target_type,
-                target_id=r.target_id,
-                storage_path=r.storage_path,
-                user_id=r.requested_by_user_id,
-            )
-            if success:
+            outcome_time = utc_now()
+            if deleted_ok:
+                rec.status = BiometricDeletionStatus.CONFIRMED.value
+                rec.confirmed_deleted_at = outcome_time
+                rec.last_error = None
                 confirmed_count += 1
-                if r.target_type == "ENROLLMENT_PORTRAIT":
-                    sub = db.get(EnrollmentSubmission, r.target_id)
+                if target_type == "ENROLLMENT_PORTRAIT":
+                    sub = db.get(EnrollmentSubmission, target_id)
                     if sub:
-                        sub.photo_storage_path = f"[CONFIRMED_PURGED_{utc_now().isoformat()}]"
+                        sub.photo_storage_path = f"[CONFIRMED_PURGED_{outcome_time.isoformat()}]"
             else:
+                rec.status = BiometricDeletionStatus.FAILED.value
+                rec.last_error = last_err
                 failed_count += 1
 
-        db.flush()
+            db.commit()
+
         return {
-            "processed": len(records),
+            "processed": len(claimed_items),
             "confirmed": confirmed_count,
             "failed": failed_count,
         }
@@ -445,6 +465,8 @@ class GovernanceService:
         )
         db.add(audit)
         db.flush()
+        from app.worker.adapters.recognizer_adapter import RecognizerAdapter
+        RecognizerAdapter.invalidate_gallery_cache()
 
         latest_profile = profiles[0] if profiles else None
 

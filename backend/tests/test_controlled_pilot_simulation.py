@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.domain.enums import SessionState, AttendanceStatus, UnitStatus, AuditAction, UserRole
-from app.domain.models.academic import User, Faculty, SubjectOffering
+from app.domain.models.academic import User, Faculty, FacultyAssignment, SubjectOffering, Subject
 from app.domain.models.session import AttendanceSession, AttendanceUnit, RosterSnapshot, SnapshotStudentItem
 from app.domain.models.student import Student, EnrollmentProfile
 from app.domain.models.attendance import AttendanceRecord
@@ -49,9 +49,9 @@ def test_14_day_controlled_pilot_simulation_and_dual_ledger_invariants(db_sessio
     assert stats["profiles_active"] == 7
     assert stats["profiles_withheld"] == 1
 
-    # Retrieve seeded faculty and offering
+    # Retrieve seeded CS401 offering and its actively assigned faculty (KUCET-FAC-IT-001)
     faculty = db_session.execute(
-        select(Faculty).where(Faculty.employee_id == "KUCET-FAC-CSE-001")
+        select(Faculty).where(Faculty.employee_id == "KUCET-FAC-IT-001")
     ).scalar_one()
     fac_user = db_session.get(User, faculty.user_id)
     admin_user = db_session.execute(select(User).where(User.role == UserRole.ADMIN)).scalars().first()
@@ -65,8 +65,19 @@ def test_14_day_controlled_pilot_simulation_and_dual_ledger_invariants(db_sessio
         db_session.flush()
 
     offering = db_session.execute(
-        select(SubjectOffering).where(SubjectOffering.is_active == True)
+        select(SubjectOffering)
+        .join(Subject, Subject.id == SubjectOffering.subject_id)
+        .join(FacultyAssignment, FacultyAssignment.offering_id == SubjectOffering.id)
+        .where(
+            Subject.code == "CS401",
+            SubjectOffering.is_active == True,
+            FacultyAssignment.faculty_id == faculty.id,
+            FacultyAssignment.is_active == True,
+            FacultyAssignment.start_date <= date(2026, 9, 1),
+            FacultyAssignment.end_date >= date(2026, 9, 14),
+        )
     ).scalars().first()
+    assert offering is not None
 
     students = db_session.execute(select(Student).order_by(Student.roll_number)).scalars().all()
     assert len(students) == 8
@@ -78,8 +89,9 @@ def test_14_day_controlled_pilot_simulation_and_dual_ledger_invariants(db_sessio
     pilot_session_ids = []
     pilot_receipts = []
 
-    # Temporary directory for ephemeral sweep frames
-    temp_dir = tempfile.mkdtemp(prefix="kucet_pilot_frames_")
+    # Temporary directory for ephemeral sweep frames inside authorized STORAGE_DIR (NEW-55)
+    os.makedirs(settings.STORAGE_DIR, exist_ok=True)
+    temp_dir = tempfile.mkdtemp(prefix="kucet_pilot_frames_", dir=settings.STORAGE_DIR)
 
     try:
         # Simulate 14 Instructional Days
@@ -252,6 +264,16 @@ def test_14_day_controlled_pilot_simulation_and_dual_ledger_invariants(db_sessio
             correlation_id="corr-appeal-02",
         )
         assert correction_resp_u2.new_status == AttendanceStatus.PRESENT_CONFIRMED
+
+        # Day 3 post-correction receipt must remain cryptographically verifiable (NEW-58)
+        day_3_verify = CommitService.verify_session_receipt(
+            db=db_session,
+            session_id=day_3_session_id,
+            user=admin_user,
+        )
+        assert day_3_verify.is_valid is True
+        assert day_3_verify.signature_verified is True
+        assert day_3_verify.ledger_records_matched is True
 
         # Phase P7 Ephemeral Frame Retention Purge Check (7-day window)
         # Frames older than 7 days should be unlinked

@@ -1,12 +1,13 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { Download, Filter, HelpCircle, AlertCircle, Database, FileSpreadsheet, RefreshCw } from "lucide-react";
+import { Download, Filter, HelpCircle, AlertCircle, Database, FileSpreadsheet, RefreshCw, Printer, FileCheck2 } from "lucide-react";
 import {
   getOfferingAnalytics,
   getOfferings,
   getOfferingAttendanceExportUrl,
   getOfferingAttendanceXlsxExportUrl,
+  getOfferingCorrectionsExportUrl,
   SubjectOfferingItem,
   OfferingAttendanceAnalytics,
 } from "@/lib/api";
@@ -116,6 +117,22 @@ export default function AttendanceReportsPage() {
             <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
             <span>Export Excel (.xlsx)</span>
           </a>
+          <a
+            href={getOfferingCorrectionsExportUrl(selectedOfferingId)}
+            download
+            className="inline-flex items-center space-x-2 px-3.5 py-2 border border-slate-300 rounded-lg text-sm font-medium bg-white text-slate-700 hover:bg-slate-50 transition-colors shadow-xs"
+          >
+            <FileCheck2 className="w-4 h-4 text-indigo-600" />
+            <span>Corrections CSV</span>
+          </a>
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center space-x-2 px-3.5 py-2 border border-slate-300 rounded-lg text-sm font-medium bg-white text-slate-700 hover:bg-slate-50 transition-colors shadow-xs"
+          >
+            <Printer className="w-4 h-4 text-slate-600" />
+            <span>Print Report</span>
+          </button>
         </div>
       </div>
 

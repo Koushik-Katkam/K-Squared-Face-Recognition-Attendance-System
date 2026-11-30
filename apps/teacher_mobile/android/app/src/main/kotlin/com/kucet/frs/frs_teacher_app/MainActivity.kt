@@ -1,20 +1,76 @@
 package com.kucet.frs.frs_teacher_app
 
 import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.StatFs
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.sqrt
 
 class MainActivity : FlutterActivity() {
     private val hardwareChannelName = "com.kucet.frs/hardware"
+    private val connectivityChannelName = "com.kucet.frs/connectivity"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, connectivityChannelName)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                private var callback: ConnectivityManager.NetworkCallback? = null
+
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+                    val mainHandler = Handler(Looper.getMainLooper())
+                    val activeNet = cm.activeNetwork
+                    val caps = cm.getNetworkCapabilities(activeNet)
+                    val initialOnline = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true ||
+                        caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                    mainHandler.post { events?.success(initialOnline) }
+
+                    callback = object : ConnectivityManager.NetworkCallback() {
+                        override fun onAvailable(network: Network) {
+                            mainHandler.post { events?.success(true) }
+                        }
+
+                        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                            val online = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            mainHandler.post { events?.success(online) }
+                        }
+
+                        override fun onLost(network: Network) {
+                            mainHandler.post { events?.success(false) }
+                        }
+                    }
+                    cm.registerDefaultNetworkCallback(callback!!)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    callback?.let {
+                        try {
+                            cm?.unregisterNetworkCallback(it)
+                        } catch (_: Exception) {}
+                    }
+                    callback = null
+                }
+            })
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, hardwareChannelName)
             .setMethodCallHandler { call, result ->
@@ -54,6 +110,42 @@ class MainActivity : FlutterActivity() {
                         } else {
                             result.success("UNSUPPORTED_API")
                         }
+                    }
+                    "getDeviceTiltDegrees" -> {
+                        val sm = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+                        val accel = sm?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+                        if (sm == null || accel == null) {
+                            result.success(null)
+                            return@setMethodCallHandler
+                        }
+                        val delivered = AtomicBoolean(false)
+                        val handler = Handler(Looper.getMainLooper())
+                        var listener: SensorEventListener? = null
+                        val timeoutRunnable = Runnable {
+                            if (delivered.compareAndSet(false, true)) {
+                                listener?.let { sm.unregisterListener(it) }
+                                result.success(null)
+                            }
+                        }
+                        listener = object : SensorEventListener {
+                            override fun onSensorChanged(event: SensorEvent?) {
+                                if (event == null || event.values.size < 3) return
+                                if (delivered.compareAndSet(false, true)) {
+                                    handler.removeCallbacks(timeoutRunnable)
+                                    sm.unregisterListener(this)
+                                    val x = event.values[0].toDouble()
+                                    val y = event.values[1].toDouble()
+                                    val z = event.values[2].toDouble()
+                                    // Vertical roll deviation from landscape axis in degrees
+                                    val rollRad = atan2(abs(y), sqrt(x * x + z * z))
+                                    val rollDeg = Math.toDegrees(rollRad)
+                                    result.success(rollDeg)
+                                }
+                            }
+                            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+                        }
+                        sm.registerListener(listener, accel, SensorManager.SENSOR_DELAY_UI)
+                        handler.postDelayed(timeoutRunnable, 300L)
                     }
                     else -> result.notImplemented()
                 }

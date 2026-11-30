@@ -9,13 +9,25 @@ import 'class_pack.dart';
 /// Verifies canonical ECDSA P-256 (SHA-256) signatures on class-pack payloads (NEW-32).
 /// Never embeds server signing secrets in the APK; uses only an asymmetric public key.
 class ClassPackSignatureVerifier {
-  /// Default development ECDSA P-256 uncompressed SEC1 public key matching backend dev/test SECRET_KEY.
-  /// Production release builds inject the institutional public key via --dart-define=CLASS_PACK_PUBLIC_KEY_B64.
-  static const String defaultPublicKeyB64 = String.fromEnvironment(
+  static const String _envPublicKeyB64 = String.fromEnvironment(
     'CLASS_PACK_PUBLIC_KEY_B64',
-    defaultValue:
-        'BEjT9T753ZV/1j4Yd87efTPzkUm8kpYgcia/D1t7HzcudOe4t0hyvaBMEx3dRnoxJ6hzrMySt8jvquTBJcLtxwY=',
+    defaultValue: '',
   );
+
+  /// Development ECDSA P-256 uncompressed SEC1 public key matching backend dev/test SECRET_KEY.
+  /// Strictly disabled in release builds (kReleaseMode) unless CLASS_PACK_PUBLIC_KEY_B64 is injected (NEW-47).
+  static const String _devPublicKeyB64 =
+      'BEjT9T753ZV/1j4Yd87efTPzkUm8kpYgcia/D1t7HzcudOe4t0hyvaBMEx3dRnoxJ6hzrMySt8jvquTBJcLtxwY=';
+
+  static String get defaultPublicKeyB64 {
+    if (_envPublicKeyB64.trim().isNotEmpty) {
+      return _envPublicKeyB64.trim();
+    }
+    if (kReleaseMode) {
+      return '';
+    }
+    return _devPublicKeyB64;
+  }
 
   static const Set<String> _excludedKeys = {
     'signature',
@@ -25,9 +37,9 @@ class ClassPackSignatureVerifier {
 
   final String trustedPublicKeyB64;
 
-  const ClassPackSignatureVerifier({
-    this.trustedPublicKeyB64 = defaultPublicKeyB64,
-  });
+  ClassPackSignatureVerifier({
+    String? trustedPublicKeyB64,
+  }) : trustedPublicKeyB64 = trustedPublicKeyB64 ?? defaultPublicKeyB64;
 
   static dynamic _canonicalize(dynamic value) {
     if (value is Map) {
@@ -112,7 +124,7 @@ class ClassPackManager extends ChangeNotifier {
   bool _isLoading = false;
   String? _error;
   final LocalDatabaseService _localDb = LocalDatabaseService();
-  ClassPackSignatureVerifier _signatureVerifier = const ClassPackSignatureVerifier();
+  ClassPackSignatureVerifier _signatureVerifier = ClassPackSignatureVerifier();
 
   @visibleForTesting
   void configureSignatureVerifier(ClassPackSignatureVerifier verifier) {
@@ -129,13 +141,20 @@ class ClassPackManager extends ChangeNotifier {
     return !expiresAt.toUtc().isAfter((now ?? DateTime.now()).toUtc());
   }
 
-  /// Validates mandatory metadata, lease expiry, faculty/model binding, and asymmetric signature (NEW-32, NEW-33).
+  /// Validates mandatory metadata, lease expiry, faculty/model binding, and asymmetric signature (NEW-32, NEW-33, NEW-48).
   void validatePackPayload(
     String expectedPackId,
     Map<String, dynamic> packData, {
     String? expectedFacultyId,
     String? expectedModelArtifactId,
+    bool requireAccountAndModelBinding = false,
   }) {
+    if (_signatureVerifier.trustedPublicKeyB64.trim().isEmpty) {
+      throw StateError(
+        'Security violation: CLASS_PACK_PUBLIC_KEY_B64 is not configured for this build.',
+      );
+    }
+
     const requiredTextFields = [
       'pack_id',
       'offering_id',
@@ -157,10 +176,16 @@ class ClassPackManager extends ChangeNotifier {
       throw FormatException('Security violation: Class pack identifier mismatch for "$expectedPackId".');
     }
 
+    if (requireAccountAndModelBinding && (expectedFacultyId == null || expectedFacultyId.trim().isEmpty)) {
+      throw StateError('Security violation: Authenticated faculty binding is required to install class pack "$expectedPackId".');
+    }
     if (expectedFacultyId != null && packData['faculty_id'] != expectedFacultyId) {
       throw StateError('Security violation: Class pack faculty binding mismatch.');
     }
 
+    if (requireAccountAndModelBinding && (expectedModelArtifactId == null || expectedModelArtifactId.trim().isEmpty)) {
+      throw StateError('Security violation: Active model artifact binding is required to install class pack "$expectedPackId".');
+    }
     if (expectedModelArtifactId != null && packData['model_artifact_id'] != expectedModelArtifactId) {
       throw StateError('Security violation: Class pack model artifact revision mismatch.');
     }
@@ -299,13 +324,14 @@ class ClassPackManager extends ChangeNotifier {
         );
       }
 
-      // Enforce mandatory metadata, lease expiry, binding, and asymmetric ECDSA verification
+      // Enforce mandatory metadata, lease expiry, account/model binding, and asymmetric ECDSA verification
       if (pack.assetPath == null) {
         validatePackPayload(
           packId,
           packData,
           expectedFacultyId: expectedFacultyId,
           expectedModelArtifactId: expectedModelArtifactId,
+          requireAccountAndModelBinding: true,
         );
       }
 
