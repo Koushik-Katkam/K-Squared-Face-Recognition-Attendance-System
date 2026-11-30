@@ -281,6 +281,17 @@ def test_post_commit_overrides_and_student_appeals(db_session: Session, seed_dat
     assert latest.total_present_records == prior.total_present_records - 1
     assert CommitService.verify_session_receipt(db_session, session.id, admin_user).is_valid
 
+    # Removing an excused decision preserves present/absent totals.
+    excused = db_session.scalar(select(AttendanceRecord).where(
+        AttendanceRecord.session_id == session.id,
+        AttendanceRecord.student_id == students[0].id,
+    ))
+    db_session.delete(excused)
+    db_session.flush()
+    verification = CommitService.verify_session_receipt(db_session, session.id, admin_user)
+    assert verification.signature_verified
+    assert not verification.ledger_records_matched
+
 
 def test_correction_authorization_and_invariants(db_session: Session, seed_data):
     """Verifies security & validation guards on attendance corrections."""

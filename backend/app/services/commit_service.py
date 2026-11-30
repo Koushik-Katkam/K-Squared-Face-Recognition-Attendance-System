@@ -20,7 +20,7 @@ from app.core.errors import (
 )
 from app.domain.enums import SessionState, UnitStatus, AuditAction, AttendanceStatus, UserRole
 from app.domain.models.academic import User, Faculty
-from app.domain.models.session import AttendanceSession, AttendanceUnit, RosterSnapshot
+from app.domain.models.session import AttendanceSession, AttendanceUnit, RosterSnapshot, SnapshotStudentItem
 from app.domain.models.attendance import AttendanceRecord
 from app.domain.models.audit import CommitReceipt, AuditEvent
 from app.schemas.attendance import (
@@ -643,23 +643,32 @@ class CommitService:
         expected_hmac = CommitService.compute_receipt_signature(payload)
         signature_verified = hmac.compare_digest(receipt.receipt_hash or "", expected_hmac)
 
-        # 2. Check ledger consistency against actual database rows
-        present_count = db.execute(
-            select(func.count(AttendanceRecord.id)).where(
-                AttendanceRecord.session_id == session_id,
-                AttendanceRecord.status == AttendanceStatus.PRESENT_CONFIRMED,
+        # A complete ledger has exactly one allowed status for each roster
+        # member in each conducted unit, including excused decisions.
+        students = set(db.scalars(
+            select(SnapshotStudentItem.student_id)
+            .join(RosterSnapshot, SnapshotStudentItem.snapshot_id == RosterSnapshot.id)
+            .where(RosterSnapshot.session_id == session_id)
+        ))
+        units = set(db.scalars(
+            select(AttendanceUnit.id).where(
+                AttendanceUnit.session_id == session_id, AttendanceUnit.is_conducted.is_(True),
             )
-        ).scalar() or 0
-
-        absent_count = db.execute(
-            select(func.count(AttendanceRecord.id)).where(
-                AttendanceRecord.session_id == session_id,
-                AttendanceRecord.status == AttendanceStatus.ABSENT_CONFIRMED,
-            )
-        ).scalar() or 0
-
+        ))
+        ledger = db.execute(select(
+            AttendanceRecord.unit_id, AttendanceRecord.student_id, AttendanceRecord.status,
+        ).where(AttendanceRecord.session_id == session_id)).all()
+        allowed_statuses = set(AttendanceStatus)
         ledger_matched = (
-            present_count == receipt.total_present_records and absent_count == receipt.total_absent_records
+            bool(students and units)
+            and len(units) == receipt.total_conducted_units
+            and len(ledger) == len(students) * len(units)
+            and all(unit in units and student in students and status in allowed_statuses
+                    for unit, student, status in ledger)
+            and sum(status == AttendanceStatus.PRESENT_CONFIRMED for _, _, status in ledger)
+                == receipt.total_present_records
+            and sum(status == AttendanceStatus.ABSENT_CONFIRMED for _, _, status in ledger)
+                == receipt.total_absent_records
         )
 
         return ReceiptVerificationResponse(
