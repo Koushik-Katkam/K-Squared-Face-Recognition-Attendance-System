@@ -65,15 +65,17 @@ def test_pg_dump_and_pg_restore_aes256_gcm_workflow(tmp_path: Path):
     mgr = DatabaseBackupManager(encryption_key="prod-pg-backup-key-strong-enough")
     archive_path = tmp_path / "test_backup.k2bak"
 
-    def fake_subprocess_run(cmd, capture_output=True, text=True, check=False):
+    def fake_subprocess_run(cmd, capture_output=True, text=True, check=False, **kwargs):
         if "pg_dump" in cmd[0]:
-            file_arg = [a for a in cmd if a.startswith("--file=")][0]
-            out_file = Path(file_arg.split("=", 1)[1])
+            file_idx = cmd.index("--file") + 1
+            out_file = Path(cmd[file_idx])
             out_file.write_bytes(b"PGDMP-MOCK-BINARY-ARCHIVE-DATA")
+            assert kwargs.get("env", {}).get("PGDATABASE") == "k2"
             return MagicMock(returncode=0, stdout="", stderr="")
         if "pg_restore" in cmd[0]:
             if "--list" in cmd:
                 return MagicMock(returncode=0, stdout="; Archive created\n1; 1234 TABLE students\n", stderr="")
+            assert kwargs.get("env", {}).get("PGDATABASE") == "k2_restore"
             return MagicMock(returncode=0, stdout="", stderr="")
         return MagicMock(returncode=1, stdout="", stderr="unexpected")
 

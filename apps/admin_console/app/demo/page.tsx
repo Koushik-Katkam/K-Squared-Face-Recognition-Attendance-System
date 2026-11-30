@@ -1375,22 +1375,15 @@ export default function DemoVisualizerPage() {
           role="dialog"
           aria-modal="true"
           aria-label="Biometric Photo Comparison"
-          tabIndex={-1}
-          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setInspectComparison(null)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              setInspectComparison(null);
-            }
-          }}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
         >
-          <div
-            role="document"
-            tabIndex={0}
-            className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150 focus:outline-hidden"
-            onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => e.stopPropagation()}
-          >
+          <button
+            type="button"
+            aria-label="Close photo comparison"
+            onClick={() => setInspectComparison(null)}
+            className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs cursor-default"
+          />
+          <div className="relative z-10 bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
             <div className="flex items-center justify-between pb-4 border-b border-slate-100">
               <div className="flex items-center space-x-3">
                 <div

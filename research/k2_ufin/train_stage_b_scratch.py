@@ -104,12 +104,47 @@ class ONNXTeacherModel:
         return F.normalize(out_tensor, p=2, dim=1)
 
 
-def _load_annotations_manifest(root_dir: str) -> Dict[str, Tuple[Optional[float], Optional[int]]]:
+import tempfile
+
+
+def _resolve_safe_dataset_root(raw_root: str) -> Path:
     """
-    Loads verified per-image quality & PAD labels from `<root_dir>/labels_manifest.csv`.
+    Validates and resolves a dataset root directory against allowed workspace/temp anchors
+    to prevent path traversal via CLI arguments (CWE-22 / SonarCloud).
+    """
+    if not raw_root or "\0" in raw_root:
+        raise ValueError("Invalid dataset directory path.")
+    candidate_raw = Path(raw_root)
+    if ".." in candidate_raw.parts:
+        raise ValueError(f"Path traversal sequence '..' forbidden in dataset path: {raw_root}")
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    allowed_anchors = [
+        repo_root.resolve(),
+        Path.cwd().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    ]
+    extra_base = os.getenv("K2_DATASET_BASE_DIR")
+    if extra_base:
+        allowed_anchors.append(Path(extra_base).resolve())
+
+    resolved = candidate_raw.resolve()
+    if not any(resolved == anchor or resolved.is_relative_to(anchor) for anchor in allowed_anchors):
+        raise ValueError(
+            f"Dataset path '{resolved}' must reside within allowed workspace or K2_DATASET_BASE_DIR root."
+        )
+    return resolved
+
+
+def _load_annotations_manifest(safe_root: Path) -> Dict[str, Tuple[Optional[float], Optional[int]]]:
+    """
+    Loads verified per-image quality & PAD labels from `<safe_root>/labels_manifest.csv`.
     Columns: rel_path,quality_score,is_spoof
     """
-    manifest_path = Path(root_dir) / "labels_manifest.csv"
+    resolved_root = safe_root.resolve()
+    manifest_path = (resolved_root / "labels_manifest.csv").resolve()
+    if not manifest_path.is_relative_to(resolved_root):
+        raise ValueError("Path traversal blocked in labels_manifest.csv resolution")
     annotations: Dict[str, Tuple[Optional[float], Optional[int]]] = {}
     if not manifest_path.is_file():
         return annotations
@@ -118,7 +153,7 @@ def _load_annotations_manifest(root_dir: str) -> Dict[str, Tuple[Optional[float]
         reader = csv.DictReader(f)
         for row in reader:
             rel = (row.get("rel_path") or "").strip().replace("\\", "/")
-            if not rel:
+            if not rel or ".." in Path(rel).parts:
                 continue
             q_raw = row.get("quality_score", "").strip()
             p_raw = row.get("is_spoof", "").strip()
@@ -134,9 +169,10 @@ class RealFacialDataset(Dataset):
     """
 
     def __init__(self, root_dir: str, is_train: bool = True):
-        if not root_dir or not os.path.isdir(root_dir):
+        safe_root = _resolve_safe_dataset_root(root_dir)
+        if not safe_root.is_dir():
             raise FileNotFoundError(
-                f"Real facial dataset directory does not exist: '{root_dir}'. Supply --data-dir or use --synthetic-smoke-test."
+                f"Real facial dataset directory does not exist: '{safe_root}'. Supply --data-dir or use --synthetic-smoke-test."
             )
 
         self.is_train = is_train
@@ -158,17 +194,19 @@ class RealFacialDataset(Dataset):
                 transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
             ])
 
-        annotations = _load_annotations_manifest(root_dir)
+        annotations = _load_annotations_manifest(safe_root)
         valid_exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-        id_dirs = sorted(d for d in os.listdir(root_dir) if os.path.isdir(os.path.join(root_dir, d)))
+        id_dirs = sorted(p.name for p in safe_root.iterdir() if p.is_dir())
         if not id_dirs:
-            raise ValueError(f"Dataset directory '{root_dir}' contains zero identity subdirectories.")
+            raise ValueError(f"Dataset directory '{safe_root}' contains zero identity subdirectories.")
 
         for idx, id_dir in enumerate(id_dirs):
             self.identity_to_idx[id_dir] = idx
-            dir_path = os.path.join(root_dir, id_dir)
+            dir_path = (safe_root / id_dir).resolve()
+            if not dir_path.is_relative_to(safe_root):
+                continue
             img_files = sorted(
-                f for f in os.listdir(dir_path) if os.path.splitext(f.lower())[1] in valid_exts
+                p.name for p in dir_path.iterdir() if p.is_file() and p.suffix.lower() in valid_exts
             )
             if not img_files:
                 continue
@@ -176,7 +214,9 @@ class RealFacialDataset(Dataset):
             # Verify image readability up front; skip corrupted files instead of grey substitution
             verified_files: List[str] = []
             for fname in img_files:
-                fpath = os.path.join(dir_path, fname)
+                fpath = (dir_path / fname).resolve()
+                if not fpath.is_relative_to(dir_path):
+                    continue
                 try:
                     with Image.open(fpath) as im:
                         im.verify()
@@ -195,7 +235,7 @@ class RealFacialDataset(Dataset):
                 selected_files = verified_files[:split_point] if is_train else verified_files[split_point:]
 
             for fname in selected_files:
-                img_path = os.path.join(dir_path, fname)
+                img_path = str((dir_path / fname).resolve())
                 rel_key = f"{id_dir}/{fname}"
                 q_val, p_val = annotations.get(rel_key, (None, None))
                 has_qual = q_val is not None

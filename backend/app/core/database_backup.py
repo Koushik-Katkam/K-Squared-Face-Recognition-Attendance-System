@@ -97,11 +97,47 @@ class DatabaseBackupManager:
     # Real PostgreSQL pg_dump / pg_restore Disaster Recovery Methods
     # ------------------------------------------------------------------
     @staticmethod
-    def _normalize_pg_url(database_url: str) -> str:
-        """Converts SQLAlchemy dialect URLs (postgresql+psycopg2://) to libpq URLs (postgresql://)."""
-        if database_url.startswith("postgresql+"):
-            return "postgresql://" + database_url.split("://", 1)[1]
-        return database_url
+    def _build_safe_pg_env(database_url: str) -> Dict[str, str]:
+        """
+        Validates PostgreSQL connection URL components strictly against allowlists and
+        populates libpq environment variables so credentials and user inputs never appear
+        in subprocess CLI argument vectors (CWE-88 Command Argument Injection prevention).
+        """
+        import re
+        from urllib.parse import unquote
+
+        if any(ch in database_url for ch in ("\0", "\r", "\n")):
+            raise ValueError("Control characters are forbidden in database URL.")
+
+        pg_url = database_url
+        if pg_url.startswith("postgresql+"):
+            pg_url = "postgresql://" + pg_url.split("://", 1)[1]
+
+        parsed = urlparse(pg_url)
+        if parsed.scheme not in ("postgresql", "postgres"):
+            raise ValueError(f"PostgreSQL URL required, got scheme '{parsed.scheme}'")
+
+        host = (parsed.hostname or "").strip()
+        if not host or host.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._:\-]+", host):
+            raise ValueError("Invalid or unsafe PostgreSQL hostname.")
+
+        dbname = unquote((parsed.path or "").lstrip("/")).strip()
+        if not dbname or dbname.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.\-]+", dbname):
+            raise ValueError("Invalid or unsafe PostgreSQL database name.")
+
+        env = os.environ.copy()
+        env["PGHOST"] = host
+        env["PGDATABASE"] = dbname
+        if parsed.port is not None:
+            env["PGPORT"] = str(int(parsed.port))
+        if parsed.username:
+            user = unquote(parsed.username)
+            if not re.fullmatch(r"[A-Za-z0-9_.\-@]+", user):
+                raise ValueError("Invalid PostgreSQL username character sequence.")
+            env["PGUSER"] = user
+        if parsed.password:
+            env["PGPASSWORD"] = unquote(parsed.password)
+        return env
 
     def create_pg_dump_backup(
         self,
@@ -117,14 +153,10 @@ class DatabaseBackupManager:
         if not pg_dump_bin:
             raise RuntimeError("pg_dump binary not found on PATH; PostgreSQL client tools are required.")
 
-        pg_url = self._normalize_pg_url(database_url)
-        parsed = urlparse(pg_url)
-        if parsed.scheme not in ("postgresql", "postgres"):
-            raise ValueError(f"pg_dump requires a PostgreSQL URL, got scheme '{parsed.scheme}'")
-
+        pg_env = self._build_safe_pg_env(database_url)
         start = time.time()
         with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
-            tmp_dump_path = Path(tmp.name)
+            tmp_dump_path = Path(tmp.name).resolve()
 
         try:
             cmd = [
@@ -132,10 +164,10 @@ class DatabaseBackupManager:
                 "--format=custom",
                 "--no-owner",
                 "--no-acl",
-                f"--file={tmp_dump_path}",
-                pg_url,
+                "--file",
+                str(tmp_dump_path),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, env=pg_env, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"pg_dump failed (exit {proc.returncode}): {proc.stderr.strip()}")
 
@@ -182,12 +214,12 @@ class DatabaseBackupManager:
             raise ValueError("Decrypted pg_dump SHA-256 checksum mismatch")
 
         with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
-            tmp_dump_path = Path(tmp.name)
+            tmp_dump_path = Path(tmp.name).resolve()
             tmp_dump_path.write_bytes(raw_dump)
 
         try:
             if verify_only:
-                cmd = [pg_restore_bin, "--list", str(tmp_dump_path)]
+                cmd = [pg_restore_bin, "--list", "--", str(tmp_dump_path)]
                 proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
                 if proc.returncode != 0:
                     raise RuntimeError(f"pg_restore --list failed: {proc.stderr.strip()}")
@@ -201,17 +233,19 @@ class DatabaseBackupManager:
             if not target_database_url:
                 raise ValueError("target_database_url is required when executing full pg_restore.")
 
-            pg_url = self._normalize_pg_url(target_database_url)
+            pg_env = self._build_safe_pg_env(target_database_url)
             cmd = [
                 pg_restore_bin,
                 "--clean",
                 "--if-exists",
                 "--no-owner",
                 "--no-acl",
-                f"--dbname={pg_url}",
+                "--dbname",
+                pg_env["PGDATABASE"],
+                "--",
                 str(tmp_dump_path),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, env=pg_env, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"pg_restore failed (exit {proc.returncode}): {proc.stderr.strip()}")
             return {

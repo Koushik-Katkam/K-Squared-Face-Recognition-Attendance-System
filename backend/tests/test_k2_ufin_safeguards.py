@@ -19,6 +19,9 @@ import train_stage_b_scratch as ufin_train
 
 
 def test_real_dataset_fails_closed_when_missing(tmp_path: Path):
+    with pytest.raises(ValueError, match="Path traversal sequence"):
+        ufin_train.RealFacialDataset(root_dir="../../etc/passwd", is_train=True)
+
     with pytest.raises(FileNotFoundError, match="does not exist"):
         ufin_train.RealFacialDataset(root_dir=str(tmp_path / "nonexistent"), is_train=True)
 
