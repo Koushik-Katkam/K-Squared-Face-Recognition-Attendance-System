@@ -70,6 +70,7 @@ def decode_access_token(token: str) -> Dict[str, Any]:
             settings.SECRET_KEY,
             algorithms=[settings.ALGORITHM],
             issuer=settings.APP_NAME,
+            options={"require": ["exp", "iat", "iss", "sub"]},
         )
         return payload
     except jwt.ExpiredSignatureError:

@@ -47,7 +47,8 @@ async function proxy(request: NextRequest, context: { params: Promise<{ segments
     if (value) headers.set(name, value);
   }
   const token = request.cookies.get(SESSION_COOKIE)?.value;
-  if (token && path !== "auth/login" && path !== "auth/firebase") {
+  const usesStreamTicket = path === "events/stream" && target.searchParams.has("ticket");
+  if (token && !usesStreamTicket && path !== "auth/login" && path !== "auth/firebase") {
     headers.set("authorization", `Bearer ${token}`);
   }
 

@@ -16,8 +16,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_correlation_id, get_current_user, get_db, security_scheme
+from app.core.database import set_rls_session_context
 from app.core.errors import AuthenticationError
 from app.core.security import create_access_token, decode_access_token
+from app.domain.enums import UserRole
 from app.domain.models.academic import User
 from app.schemas.common import ResponseEnvelope
 from app.services.event_broadcaster import broadcaster, validate_channel_subscription
@@ -69,6 +71,10 @@ def _resolve_sse_user(
     user_id = payload.get("user_id") or payload.get("sub")
     email = payload.get("email")
 
+    set_rls_session_context(
+        db, user_id=str(user_id or ""), role=str(payload.get("role") or "AUTHENTICATING"),
+        department_id=str(payload.get("department_id") or ""), bypass_rls=False,
+    )
     user = None
     if user_id:
         user = db.get(User, user_id)
@@ -82,6 +88,14 @@ def _resolve_sse_user(
     if token_ver is None or token_ver != user.token_version:
         raise AuthenticationError("Session has been revoked or expired. Please log in again.", reason_code="TOKEN_REVOKED")
 
+    if payload.get("role") != user.role:
+        raise AuthenticationError("User role permissions changed. Please re-authenticate.", reason_code="ROLE_CHANGED")
+
+    set_rls_session_context(
+        db, user_id=user.id, role=UserRole(user.role).value,
+        department_id=user.department_id or "",
+        bypass_rls=user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN),
+    )
     return user
 
 
