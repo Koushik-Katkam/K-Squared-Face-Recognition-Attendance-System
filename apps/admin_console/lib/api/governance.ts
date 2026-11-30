@@ -63,3 +63,57 @@ export async function processBiometricDeletions(limit: number = 50): Promise<{ p
   });
 }
 
+export interface SloObjectiveItem {
+  id: string;
+  name: string;
+  description: string;
+  time_window_days: number;
+  target_percentage: number;
+  error_budget_percentage: number;
+  current_performance: number | null;
+  total_events: number;
+  bad_events: number;
+  remaining_budget_percentage: number | null;
+  is_breached: boolean;
+  status: "NO_DATA" | "PASSING" | "BREACHED";
+}
+
+export interface SloOverviewResponse {
+  timestamp_utc: string;
+  scope: string;
+  total_slos: number;
+  measured_slos: number;
+  breached_slos: number;
+  overall_health: "NO_DATA" | "HEALTHY" | "ERROR_BUDGET_EXHAUSTED";
+  objectives: SloObjectiveItem[];
+}
+
+export interface DeadLetterJobItem {
+  id: string;
+  session_id: string;
+  frame_id: string;
+  attempt_count: number;
+  max_attempts: number;
+  error_message: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export async function getSloOverview(): Promise<SloOverviewResponse | null> {
+  return fetchFromApi<SloOverviewResponse>("/health/slos");
+}
+
+export async function getCircuitBreakersStatus(): Promise<Record<string, any> | null> {
+  return fetchFromApi<Record<string, any>>("/health/circuit-breakers");
+}
+
+export async function getDeadLetterJobs(limit: number = 50): Promise<DeadLetterJobItem[] | null> {
+  return fetchFromApi<DeadLetterJobItem[]>(`/health/queue/dead-letter?limit=${limit}`);
+}
+
+export async function retryDeadLetterJob(jobId: string): Promise<{ job_id: string; status: string; attempt_count: number } | null> {
+  return fetchFromApi(`/health/queue/dead-letter/${jobId}/retry`, {
+    method: "POST",
+  });
+}
+

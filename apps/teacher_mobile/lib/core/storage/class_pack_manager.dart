@@ -1,12 +1,105 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:pointycastle/export.dart' as pc;
 import '../database/local_database_service.dart';
 import '../network/api_service.dart';
 import 'class_pack.dart';
 
+/// Verifies canonical ECDSA P-256 (SHA-256) signatures on class-pack payloads (NEW-32).
+/// Never embeds server signing secrets in the APK; uses only an asymmetric public key.
+class ClassPackSignatureVerifier {
+  /// Default development ECDSA P-256 uncompressed SEC1 public key matching backend dev/test SECRET_KEY.
+  /// Production release builds inject the institutional public key via --dart-define=CLASS_PACK_PUBLIC_KEY_B64.
+  static const String defaultPublicKeyB64 = String.fromEnvironment(
+    'CLASS_PACK_PUBLIC_KEY_B64',
+    defaultValue:
+        'BEjT9T753ZV/1j4Yd87efTPzkUm8kpYgcia/D1t7HzcudOe4t0hyvaBMEx3dRnoxJ6hzrMySt8jvquTBJcLtxwY=',
+  );
+
+  static const Set<String> _excludedKeys = {
+    'signature',
+    'signature_algorithm',
+    'integrity_hmac_sha256',
+  };
+
+  final String trustedPublicKeyB64;
+
+  const ClassPackSignatureVerifier({
+    this.trustedPublicKeyB64 = defaultPublicKeyB64,
+  });
+
+  static dynamic _canonicalize(dynamic value) {
+    if (value is Map) {
+      final sortedKeys = value.keys.map((k) => k.toString()).toList()..sort();
+      final result = <String, dynamic>{};
+      for (final k in sortedKeys) {
+        result[k] = _canonicalize(value[k]);
+      }
+      return result;
+    }
+    if (value is List) {
+      return value.map(_canonicalize).toList();
+    }
+    return value;
+  }
+
+  /// Produces deterministic UTF-8 JSON bytes matching backend `canonical_pack_bytes`.
+  static Uint8List canonicalPackBytes(Map<String, dynamic> packData) {
+    final signable = <String, dynamic>{};
+    for (final entry in packData.entries) {
+      if (!_excludedKeys.contains(entry.key)) {
+        signable[entry.key] = entry.value;
+      }
+    }
+    final canonicalJson = json.encode(_canonicalize(signable));
+    return Uint8List.fromList(utf8.encode(canonicalJson));
+  }
+
+  static BigInt _bytesToBigInt(Uint8List bytes) {
+    var result = BigInt.zero;
+    for (final b in bytes) {
+      result = (result << 8) | BigInt.from(b);
+    }
+    return result;
+  }
+
+  /// Verifies the Base64-encoded 64-byte IEEE P1363 ECDSA P-256 signature over the canonical pack.
+  bool verify(Map<String, dynamic> packData) {
+    final alg = packData['signature_algorithm'] as String?;
+    final sigB64 = packData['signature'] as String?;
+    if (alg != 'ECDSA-P256-SHA256' || sigB64 == null || sigB64.trim().isEmpty) {
+      return false;
+    }
+
+    try {
+      final rawSig = base64Decode(sigB64.trim());
+      if (rawSig.length != 64) return false;
+
+      final r = _bytesToBigInt(Uint8List.sublistView(rawSig, 0, 32));
+      final s = _bytesToBigInt(Uint8List.sublistView(rawSig, 32, 64));
+      if (r <= BigInt.zero || s <= BigInt.zero) return false;
+
+      final pubBytes = base64Decode(trustedPublicKeyB64.trim());
+      final domain = pc.ECDomainParameters('secp256r1');
+      final point = domain.curve.decodePoint(pubBytes);
+      if (point == null || point.isInfinity) return false;
+
+      final pubKey = pc.ECPublicKey(point, domain);
+      final signer = pc.ECDSASigner(pc.SHA256Digest());
+      signer.init(false, pc.PublicKeyParameter<pc.ECPublicKey>(pubKey));
+
+      final msgBytes = canonicalPackBytes(packData);
+      return signer.verifySignature(msgBytes, pc.ECSignature(r, s));
+    } catch (e) {
+      debugPrint('[ClassPackSignatureVerifier] Verification error: $e');
+      return false;
+    }
+  }
+}
+
 /// Manages authorized downloadable class database packs.
-/// Caches authorized student rosters and vector templates for offline recognition.
+/// Caches authorized student rosters and vector templates in SQLCipher encrypted storage.
 class ClassPackManager extends ChangeNotifier {
   static final ClassPackManager _instance = ClassPackManager._internal();
   factory ClassPackManager() => _instance;
@@ -19,13 +112,83 @@ class ClassPackManager extends ChangeNotifier {
   bool _isLoading = false;
   String? _error;
   final LocalDatabaseService _localDb = LocalDatabaseService();
+  ClassPackSignatureVerifier _signatureVerifier = const ClassPackSignatureVerifier();
+
+  @visibleForTesting
+  void configureSignatureVerifier(ClassPackSignatureVerifier verifier) {
+    _signatureVerifier = verifier;
+  }
 
   List<ClassDataPack> get packs => List.unmodifiable(_packs);
-  int get downloadedCount => _packs.where((p) => p.isDownloaded).length;
+  int get downloadedCount => _packs.where((p) => p.isDownloaded && !isPackExpired(p.expiresAt)).length;
   bool get isLoading => _isLoading;
   String? get error => _error;
 
-  /// Loads locally installed packs from SQLCipher database into memory.
+  static bool isPackExpired(DateTime? expiresAt, {DateTime? now}) {
+    if (expiresAt == null) return true;
+    return !expiresAt.toUtc().isAfter((now ?? DateTime.now()).toUtc());
+  }
+
+  /// Validates mandatory metadata, lease expiry, faculty/model binding, and asymmetric signature (NEW-32, NEW-33).
+  void validatePackPayload(
+    String expectedPackId,
+    Map<String, dynamic> packData, {
+    String? expectedFacultyId,
+    String? expectedModelArtifactId,
+  }) {
+    const requiredTextFields = [
+      'pack_id',
+      'offering_id',
+      'faculty_id',
+      'model_artifact_id',
+      'embedding_namespace',
+      'consent_version',
+      'issued_at',
+      'expires_at',
+    ];
+    for (final field in requiredTextFields) {
+      final val = packData[field];
+      if (val is! String || val.trim().isEmpty) {
+        throw FormatException('Security violation: Class pack "$expectedPackId" is missing mandatory field "$field".');
+      }
+    }
+
+    if (packData['pack_id'] != expectedPackId || packData['offering_id'] != expectedPackId) {
+      throw FormatException('Security violation: Class pack identifier mismatch for "$expectedPackId".');
+    }
+
+    if (expectedFacultyId != null && packData['faculty_id'] != expectedFacultyId) {
+      throw StateError('Security violation: Class pack faculty binding mismatch.');
+    }
+
+    if (expectedModelArtifactId != null && packData['model_artifact_id'] != expectedModelArtifactId) {
+      throw StateError('Security violation: Class pack model artifact revision mismatch.');
+    }
+
+    // Strict expiration & issuance window parsing (reject missing or malformed dates)
+    final issuedAt = DateTime.tryParse(packData['issued_at'] as String);
+    final expiresAt = DateTime.tryParse(packData['expires_at'] as String);
+    if (issuedAt == null || expiresAt == null) {
+      throw FormatException('Security violation: Class pack "$expectedPackId" has malformed issued_at/expires_at timestamps.');
+    }
+    if (!expiresAt.toUtc().isAfter(issuedAt.toUtc())) {
+      throw StateError('Security violation: Class pack "$expectedPackId" expires_at must be strictly after issued_at.');
+    }
+    if (isPackExpired(expiresAt)) {
+      throw StateError(
+        'Security error: Class pack "$expectedPackId" has expired at ${expiresAt.toIso8601String()}. Please re-download.',
+      );
+    }
+
+    // Genuine ECDSA P-256 verification over canonical complete payload
+    if (!_signatureVerifier.verify(packData)) {
+      throw FormatException(
+        'Security violation: Class pack "$expectedPackId" failed ECDSA-P256 cryptographic signature verification.',
+      );
+    }
+  }
+
+  /// Loads locally installed packs from SQLCipher database into memory and purges expired leases.
   Future<void> _syncWithLocalDatabase() async {
     try {
       await _localDb.init();
@@ -33,6 +196,12 @@ class ClassPackManager extends ChangeNotifier {
       final localPacks = <ClassDataPack>[];
       for (final r in rows) {
         final pid = r['id'] as String;
+        final expiresAt = r['expires_at'] != null ? DateTime.tryParse(r['expires_at'] as String) : null;
+        if (isPackExpired(expiresAt)) {
+          // Purge expired offline biometric cache automatically (NEW-33)
+          await _localDb.removePack(pid);
+          continue;
+        }
         final isDown = (r['is_downloaded'] as int? ?? 0) == 1;
         final match = _packs.where((p) => p.id == pid);
         if (match.isNotEmpty) {
@@ -54,7 +223,6 @@ class ClassPackManager extends ChangeNotifier {
   }
 
   /// Fetches assigned course offerings dynamically from backend and merges with local storage.
-  /// Strictly prevents synthetic mock fallbacks in production.
   Future<void> fetchAssignedPacks(FrsApiService apiService) async {
     _isLoading = true;
     _error = null;
@@ -67,6 +235,11 @@ class ClassPackManager extends ChangeNotifier {
         final localRows = await _localDb.db.query('class_packs');
         for (final r in localRows) {
           final pid = r['id'] as String;
+          final expiresAt = r['expires_at'] != null ? DateTime.tryParse(r['expires_at'] as String) : null;
+          if (isPackExpired(expiresAt)) {
+            await _localDb.removePack(pid);
+            continue;
+          }
           localDownloadStatus[pid] = {
             'is_downloaded': (r['is_downloaded'] as int? ?? 0) == 1,
             'downloaded_at': r['downloaded_at'] != null ? DateTime.tryParse(r['downloaded_at'] as String) : null,
@@ -94,17 +267,18 @@ class ClassPackManager extends ChangeNotifier {
     } catch (e) {
       _error = e.toString();
       _isLoading = false;
-      // Retain existing local cache if offline
       await _syncWithLocalDatabase();
       notifyListeners();
     }
   }
 
-  /// Loads authorized class roster and embeddings from backend API into encrypted SQLCipher storage.
+  /// Downloads, cryptographically verifies, and caches an authorized class pack in SQLCipher storage.
   Future<void> downloadClassPack(
     String packId, {
     void Function(double progress)? onProgress,
     FrsApiService? apiService,
+    String? expectedFacultyId,
+    String? expectedModelArtifactId,
   }) async {
     final pack = _packs.firstWhere((p) => p.id == packId);
 
@@ -125,24 +299,14 @@ class ClassPackManager extends ChangeNotifier {
         );
       }
 
-      // Validate lease expiration
-      if (packData.containsKey('expires_at') && packData['expires_at'] != null) {
-        final expiresAt = DateTime.tryParse(packData['expires_at'] as String);
-        if (expiresAt != null && expiresAt.isBefore(DateTime.now())) {
-          throw StateError(
-            'Security error: Class pack "$packId" has expired at ${expiresAt.toIso8601String()}. Please re-download with an active network connection.',
-          );
-        }
-      }
-
-      // Validate cryptographic HMAC-SHA256 signature for network-fetched packs
+      // Enforce mandatory metadata, lease expiry, binding, and asymmetric ECDSA verification
       if (pack.assetPath == null) {
-        final integrityHmac = packData['integrity_hmac_sha256'] as String?;
-        if (integrityHmac == null || integrityHmac.trim().length != 64) {
-          throw FormatException(
-            'Security violation: Class pack "$packId" lacks a valid 64-character SHA-256 HMAC integrity signature from the server.',
-          );
-        }
+        validatePackPayload(
+          packId,
+          packData,
+          expectedFacultyId: expectedFacultyId,
+          expectedModelArtifactId: expectedModelArtifactId,
+        );
       }
 
       onProgress?.call(0.75);

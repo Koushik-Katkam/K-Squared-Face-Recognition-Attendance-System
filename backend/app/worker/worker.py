@@ -485,9 +485,15 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
             if now_mono - last_deletion_ts >= deletion_interval_sec:
                 try:
                     from app.services.governance_service import GovernanceService
+                    from app.core.slo import slo_registry
 
                     del_res = GovernanceService.process_pending_biometric_deletions(db=db, limit=50)
                     db.commit()
+                    if del_res.get("processed", 0) > 0:
+                        slo_registry.record_event(
+                            "biometric_retention_purge",
+                            is_bad=(del_res.get("failed", 0) > 0),
+                        )
                     if del_res.get("confirmed", 0) > 0 or del_res.get("failed", 0) > 0:
                         logger.info(
                             f"Periodic biometric deletion sweep: confirmed={del_res.get('confirmed')}, failed={del_res.get('failed')}"
@@ -497,20 +503,30 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                     logger.warning(f"Periodic biometric deletion sweep failed: {del_exc}")
                 last_deletion_ts = now_mono
 
+            reaped = QueueService.reap_expired_exhausted_jobs(db)
+            if reaped > 0:
+                db.commit()
+
             claimed_jobs = QueueService.claim_jobs(db, worker_id=worker_id, limit=5)
             if claimed_jobs:
                 db.commit()
+                from app.core.slo import slo_registry
                 for job in claimed_jobs:
                     if not running:
                         break
                     logger.info(f"Processing vision job {job.id} (type={job.job_type.value}, frame={job.frame_id})...")
+                    t_job_start = time.monotonic()
                     try:
                         worker.process_job(db, job)
                         worker.record_heartbeat(db, status="ACTIVE", processed_delta=1)
                         db.commit()
-                        logger.info(f"Job {job.id} SUCCEEDED.")
+                        elapsed_ms = (time.monotonic() - t_job_start) * 1000.0
+                        slo_registry.record_event("sweep_latency_p95", is_bad=(elapsed_ms > 2500.0))
+                        logger.info(f"Job {job.id} SUCCEEDED in {elapsed_ms:.1f}ms.")
                     except Exception as exc:
                         db.rollback()
+                        elapsed_ms = (time.monotonic() - t_job_start) * 1000.0
+                        slo_registry.record_event("sweep_latency_p95", is_bad=True)
                         logger.error(f"Job {job.id} FAILED: {exc}")
                         QueueService.record_job_failure(db, job.id, str(exc), retryable=True)
                         db.commit()

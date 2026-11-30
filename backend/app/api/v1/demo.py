@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_correlation_id, get_optional_current_user, require_roles
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.errors import PermissionDeniedError
 from app.domain.enums import UserRole
@@ -81,6 +82,13 @@ def list_demo_students(
     Sanitizes private biometric portraits and roll numbers for unauthenticated callers (SEC-02).
     """
     is_authorized = bool(current_user and current_user.role in DEMO_AUTHORIZED_ROLES)
+    if not settings.DEMO_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Demo endpoints are disabled in this environment.",
+        )
+    if settings.ENVIRONMENT in ("production", "staging") and not is_authorized:
+        raise PermissionDeniedError("Authenticated institutional faculty or administrator required in production.")
 
     if current_user and current_user.role in (UserRole.ADMIN, UserRole.SUB_ADMIN, UserRole.FACULTY):
         if current_user.department:
@@ -134,6 +142,13 @@ def analyze_demo_image(
 
     try:
         is_authorized = bool(current_user and current_user.role in DEMO_AUTHORIZED_ROLES)
+        if not settings.DEMO_ENABLED:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Demo inference is disabled in this environment.",
+            )
+        if settings.ENVIRONMENT in ("production", "staging") and not is_authorized:
+            raise PermissionDeniedError("Authenticated institutional faculty or administrator required for production recognition.")
 
         if current_user and current_user.role in (UserRole.ADMIN, UserRole.SUB_ADMIN, UserRole.FACULTY):
             if current_user.department:
@@ -161,6 +176,8 @@ def analyze_demo_image(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(ve),
         ) from ve
+    except PermissionDeniedError:
+        raise
     except HTTPException:
         raise
     except Exception as exc:

@@ -182,6 +182,17 @@ export async function assignFaculty(
   });
 }
 
+export async function updateFacultyAssignment(
+  assignmentId: string,
+  payload: { start_date?: string; end_date?: string; is_active?: boolean }
+): Promise<FacultyAssignmentItem> {
+  return requestApiOrThrow<FacultyAssignmentItem>(`/academic/faculty-assignments/${assignmentId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+    fallbackError: "Failed to update faculty assignment window",
+  });
+}
+
 export async function importStudentsCsv(
   file: File
 ): Promise<{ imported_count: number; skipped_count: number; errors: string[] }> {

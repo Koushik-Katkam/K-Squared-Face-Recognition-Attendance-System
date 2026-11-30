@@ -34,6 +34,7 @@ from app.schemas.academic import (
     AuthorizedClassGroupCreate,
     AuthorizedClassGroupResponse,
     FacultyAssignmentCreate,
+    FacultyAssignmentUpdate,
     FacultyAssignmentResponse,
     StudentCreate,
     StudentUpdate,
@@ -228,6 +229,21 @@ def list_offerings(
     return ResponseEnvelope(data=items, correlation_id=correlation_id)
 
 
+@router.get("/class-packs/public-key", response_model=ResponseEnvelope[dict])
+def get_class_pack_signing_public_key(
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Returns the ECDSA P-256 public key (Uncompressed SEC1 Base64) used to verify downloaded class packs."""
+    from app.core.class_pack_crypto import get_public_key_uncompressed_b64
+    return ResponseEnvelope(
+        data={
+            "algorithm": "ECDSA-P256-SHA256",
+            "public_key_uncompressed_b64": get_public_key_uncompressed_b64(),
+        },
+        correlation_id=correlation_id,
+    )
+
+
 @router.get("/offerings/{offering_id}/class-pack", response_model=ResponseEnvelope[dict])
 def get_offering_class_pack(
     offering_id: str,
@@ -291,10 +307,31 @@ def list_authorized_groups(
 def assign_faculty(
     data: FacultyAssignmentCreate,
     db: Session = Depends(get_db),
-    admin_user=Depends(require_roles([UserRole.ADMIN])),
+    admin_user=Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN])),
     correlation_id: str = Depends(get_correlation_id),
 ):
     assignment = AcademicService.assign_faculty(db, data)
+    return ResponseEnvelope(data=FacultyAssignmentResponse.model_validate(assignment), correlation_id=correlation_id)
+
+
+@router.patch("/faculty-assignments/{assignment_id}", response_model=ResponseEnvelope[FacultyAssignmentResponse])
+def update_faculty_assignment(
+    assignment_id: str,
+    data: FacultyAssignmentUpdate,
+    db: Session = Depends(get_db),
+    admin_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Updates validity dates (start_date, end_date) or active flag of a faculty teaching assignment."""
+    assignment = AcademicService.update_faculty_assignment(
+        db=db,
+        assignment_id=assignment_id,
+        start_date=data.start_date,
+        end_date=data.end_date,
+        is_active=data.is_active,
+        user=admin_user,
+        correlation_id=correlation_id,
+    )
     return ResponseEnvelope(data=FacultyAssignmentResponse.model_validate(assignment), correlation_id=correlation_id)
 
 

@@ -19,11 +19,13 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.api.dependencies import require_roles
 from app.core.circuit_breaker import get_all_circuit_breakers
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.slo import slo_registry
-from app.domain.enums import JobState
+from app.domain.enums import JobState, UserRole
+from app.domain.models.academic import User
 from app.domain.models.job import VisionJob, WorkerHeartbeat
 from app.domain.models.model_registry import ModelArtifact
 from app.domain.models.outbox import OutboxEvent
@@ -408,7 +410,9 @@ def prometheus_metrics(db: Session = Depends(get_db)):
     lines.append("# HELP frs_slo_budget_remaining_percent Remaining error budget percentage for registered SLOs.")
     lines.append("# TYPE frs_slo_budget_remaining_percent gauge")
     for obj in slo_data["objectives"]:
-        lines.append(f'frs_slo_budget_remaining_percent{{slo="{obj["id"]}"}} {obj["remaining_budget_percentage"]:.2f}')
+        rem = obj["remaining_budget_percentage"]
+        val_str = f"{rem:.2f}" if rem is not None else "NaN"
+        lines.append(f'frs_slo_budget_remaining_percent{{slo="{obj["id"]}"}} {val_str}')
     lines.append("")
 
     return "\n".join(lines)
@@ -437,9 +441,22 @@ def get_dead_letter_queue(
     limit: int = 50,
     offset: int = 0,
     db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER])),
 ):
-    """Inspects poison-pill jobs quarantined in the dead-letter queue."""
-    jobs = QueueService.get_dead_letter_jobs(db, limit=limit, offset=offset)
+    """Inspects poison-pill jobs quarantined in the dead-letter queue (authenticated operators only, sanitized errors)."""
+    import re
+    safe_limit = max(1, min(200, limit))
+    safe_offset = max(0, offset)
+    jobs = QueueService.get_dead_letter_jobs(db, limit=safe_limit, offset=safe_offset)
+
+    def _sanitize_error(raw_err: Optional[str]) -> str:
+        if not raw_err:
+            return "Terminal processing failure"
+        # Strip file paths, stack traces, and SQL fragments
+        cleaned = re.sub(r"([A-Za-z]:\\|/)[^\s:;\"']+", "[REDACTED_PATH]", str(raw_err))
+        cleaned = cleaned.splitlines()[0][:180]
+        return cleaned
+
     serialized = [
         {
             "id": j.id,
@@ -447,7 +464,7 @@ def get_dead_letter_queue(
             "frame_id": j.frame_id,
             "attempt_count": j.attempt_count,
             "max_attempts": j.max_attempts,
-            "error_message": j.error_message,
+            "error_message": _sanitize_error(j.error_message),
             "created_at": j.created_at.isoformat() if j.created_at else None,
             "updated_at": j.updated_at.isoformat() if j.updated_at else None,
         }
@@ -457,4 +474,23 @@ def get_dead_letter_queue(
         data=serialized,
         correlation_id="dead-letter-inspection",
     )
+
+
+@router.post("/queue/dead-letter/{job_id}/retry", response_model=ResponseEnvelope[dict])
+def retry_dead_letter_job(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER])),
+):
+    """Re-enqueues a terminal failure dead-letter job for fresh worker processing."""
+    from fastapi import HTTPException
+    try:
+        requeued = QueueService.retry_dead_letter_job(db, job_id)
+        db.commit()
+        return ResponseEnvelope(
+            data={"job_id": requeued.id, "status": requeued.status.value, "attempt_count": requeued.attempt_count},
+            correlation_id=f"dlq-retry-{job_id}",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 

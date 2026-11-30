@@ -10,7 +10,7 @@ from typing import List, Optional
 from sqlalchemy import select, and_, delete, text
 from sqlalchemy.orm import Session
 from app.core.config import settings
-from app.core.errors import PermissionDeniedError, ResourceNotFoundError
+from app.core.errors import BusinessRuleViolationError, PermissionDeniedError, ResourceNotFoundError
 from app.domain.enums import EnrollmentStatus, UserRole, StudentLifecycleStatus, AuditAction, EnrollmentSubmissionStatus
 from app.domain.models.academic import (
     User,
@@ -310,33 +310,14 @@ class AcademicService:
         subj_code = subject.code if subject else "CS101"
         subj_name = subject.name if subject else "Subject"
 
-        # 4. Cryptographic integrity protection: HMAC-SHA256 of canonical student payload
-        canonical_payload = json.dumps(students_data, sort_keys=True).encode("utf-8")
-        integrity_hmac = hmac.new(settings.SECRET_KEY.encode("utf-8"), canonical_payload, hashlib.sha256).hexdigest()
+        # 4. Complete canonical pack assembly & asymmetric ECDSA P-256 signature (NEW-32)
+        from app.core.class_pack_crypto import canonical_pack_bytes, sign_class_pack
 
-        # 5. Audit trail emission for biometric data export (Section 4.4)
-        audit = AuditEvent(
-            session_id=None,
-            actor_id=user.id,
-            action=AuditAction.CLASS_PACK_EXPORTED,
-            reason=f"Class pack downloaded for offering {offering.id} ({subj_code}) by {user.role.value} {user.email}",
-            before_state={"offering_id": offering.id, "subject_code": subj_code},
-            after_state={
-                "student_count": len(students_data),
-                "embeddings_count": total_embeddings,
-                "expires_at": expires_at.isoformat(),
-                "integrity_hmac": integrity_hmac[:16],
-            },
-            correlation_id=correlation_id or "audit-class-pack-export",
-            timestamp=now,
-        )
-        db.add(audit)
-        db.flush()
-
-        return {
+        pack_payload = {
             "schema_version": "1.0.0",
             "pack_id": offering.id,
             "offering_id": offering.id,
+            "faculty_id": user.id,
             "title": f"B.Tech {dept_code} — {subj_code}",
             "department": dept_code,
             "academic_year": year_str,
@@ -351,9 +332,37 @@ class AcademicService:
             "consent_version": "DPDP_ACT_2023_V1",
             "issued_at": now.isoformat(),
             "expires_at": expires_at.isoformat(),
-            "integrity_hmac_sha256": integrity_hmac,
             "students": students_data,
         }
+
+        canonical_bytes = canonical_pack_bytes(pack_payload)
+        integrity_hmac = hmac.new(settings.SECRET_KEY.encode("utf-8"), canonical_bytes, hashlib.sha256).hexdigest()
+        signature = sign_class_pack(pack_payload)
+
+        # 5. Audit trail emission for biometric data export (Section 4.4)
+        audit = AuditEvent(
+            session_id=None,
+            actor_id=user.id,
+            action=AuditAction.CLASS_PACK_EXPORTED,
+            reason=f"Class pack downloaded for offering {offering.id} ({subj_code}) by {user.role.value} {user.email}",
+            before_state={"offering_id": offering.id, "subject_code": subj_code},
+            after_state={
+                "student_count": len(students_data),
+                "embeddings_count": total_embeddings,
+                "expires_at": expires_at.isoformat(),
+                "integrity_hmac": integrity_hmac[:16],
+                "signature_prefix": signature[:16],
+            },
+            correlation_id=correlation_id or "audit-class-pack-export",
+            timestamp=now,
+        )
+        db.add(audit)
+        db.flush()
+
+        pack_payload["signature_algorithm"] = "ECDSA-P256-SHA256"
+        pack_payload["signature"] = signature
+        pack_payload["integrity_hmac_sha256"] = integrity_hmac
+        return pack_payload
 
     @staticmethod
     def create_authorized_group(db: Session, data: AuthorizedClassGroupCreate) -> AuthorizedClassGroup:
@@ -377,8 +386,81 @@ class AcademicService:
 
     @staticmethod
     def assign_faculty(db: Session, data: FacultyAssignmentCreate) -> FacultyAssignment:
+        if data.end_date < data.start_date:
+            raise BusinessRuleViolationError(
+                message="Assignment end_date cannot precede start_date.",
+                reason_code="INVALID_ASSIGNMENT_DATE_WINDOW",
+            )
         assignment = FacultyAssignment(**data.model_dump())
         db.add(assignment)
+        db.flush()
+        return assignment
+
+    @staticmethod
+    def update_faculty_assignment(
+        db: Session,
+        assignment_id: str,
+        start_date: Optional[date],
+        end_date: Optional[date],
+        is_active: Optional[bool],
+        user: User,
+        correlation_id: Optional[str] = None,
+    ) -> FacultyAssignment:
+        """
+        Safely updates faculty assignment validity date window or active status with RBAC and audit trail.
+        """
+        if user.role not in (UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER):
+            raise PermissionDeniedError(
+                message="Administrator role required to update faculty teaching assignments.",
+                reason_code="INSUFFICIENT_PERMISSIONS",
+            )
+
+        assignment = db.get(FacultyAssignment, assignment_id)
+        if not assignment:
+            raise ResourceNotFoundError(resource="FacultyAssignment", identifier=assignment_id)
+
+        offering = db.get(SubjectOffering, assignment.offering_id)
+        subject = db.get(Subject, offering.subject_id) if offering else None
+        if user.role == UserRole.ADMIN and user.department_id and subject and subject.department_id != user.department_id:
+            raise PermissionDeniedError(
+                message="Department administrator cannot modify assignments outside their department.",
+                reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+            )
+
+        new_start = start_date if start_date is not None else assignment.start_date
+        new_end = end_date if end_date is not None else assignment.end_date
+        if new_end < new_start:
+            raise BusinessRuleViolationError(
+                message="Assignment end_date cannot precede start_date.",
+                reason_code="INVALID_ASSIGNMENT_DATE_WINDOW",
+            )
+
+        before_state = {
+            "start_date": assignment.start_date.isoformat(),
+            "end_date": assignment.end_date.isoformat(),
+            "is_active": assignment.is_active,
+        }
+        assignment.start_date = new_start
+        assignment.end_date = new_end
+        if is_active is not None:
+            assignment.is_active = is_active
+
+        db.add(
+            AuditEvent(
+                session_id=None,
+                actor_id=user.id,
+                action=AuditAction.CLASS_PACK_EXPORTED if hasattr(AuditAction, "ASSIGNMENT_UPDATED") is False else AuditAction.ASSIGNMENT_UPDATED,
+                reason=f"Updated teaching assignment {assignment.id} validity window to {new_start}..{new_end}",
+                before_state=before_state,
+                after_state={
+                    "start_date": assignment.start_date.isoformat(),
+                    "end_date": assignment.end_date.isoformat(),
+                    "is_active": assignment.is_active,
+                },
+                correlation_id=correlation_id or f"asg-upd-{assignment.id}",
+                timestamp=utc_now(),
+            )
+        )
         db.flush()
         return assignment
 

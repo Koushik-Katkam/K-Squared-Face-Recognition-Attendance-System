@@ -1,22 +1,22 @@
 """
 K² FRS — Production Service Level Indicators (SLIs), Service Level Objectives (SLOs),
-and Error Budget Accounting.
-Authoritative register for SRE governance, latency monitoring, and automated alerts.
+and Rolling-Window Error Budget Accounting (NEW-40).
 """
 
+from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from enum import Enum
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Deque, Dict, Optional, Tuple
 
 
 class AlertSeverity(str, Enum):
-    P0_CRITICAL = "P0_CRITICAL"   # Immediate page, service disruption or privacy invariant breach
-    P1_HIGH = "P1_HIGH"           # Fast burn rate, degraded latency or queue accumulation
-    P2_WARNING = "P2_WARNING"     # Moderate budget burn, retryable failures elevated
-    P3_INFO = "P3_INFO"           # Operational telemetry info
+    P0_CRITICAL = "P0_CRITICAL"
+    P1_HIGH = "P1_HIGH"
+    P2_WARNING = "P2_WARNING"
+    P3_INFO = "P3_INFO"
 
 
 @dataclass
@@ -29,31 +29,68 @@ class ServiceLevelObjective:
     sli_measurement_unit: str
     error_budget_percentage: float
     alert_burn_rate_1h: float
-    current_performance: float = 100.0
-    total_events: int = 0
-    bad_events: int = 0
+    _events: Deque[Tuple[float, bool]] = field(default_factory=deque)
+
+    def _prune(self, now_ts: Optional[float] = None) -> None:
+        cutoff = (now_ts or time.time()) - (self.time_window_days * 86400.0)
+        while self._events and self._events[0][0] < cutoff:
+            self._events.popleft()
+
+    def record(self, is_bad: bool, timestamp: Optional[float] = None) -> None:
+        now = timestamp if timestamp is not None else time.time()
+        self._events.append((now, bool(is_bad)))
+        self._prune(now)
 
     @property
-    def remaining_budget_percentage(self) -> float:
-        """Calculates remaining error budget percentage (100% = full budget intact, 0% = budget exhausted)."""
-        if self.total_events == 0:
-            return 100.0
-        allowed_bad_events = self.total_events * (self.error_budget_percentage / 100.0)
+    def total_events(self) -> int:
+        self._prune()
+        return len(self._events)
+
+    @property
+    def bad_events(self) -> int:
+        self._prune()
+        return sum(1 for _, is_bad in self._events if is_bad)
+
+    @property
+    def current_performance(self) -> Optional[float]:
+        """Returns measured compliance percentage over the rolling window, or None when zero events recorded."""
+        total = self.total_events
+        if total == 0:
+            return None
+        good = total - self.bad_events
+        return round((good / total) * 100.0, 3)
+
+    @property
+    def remaining_budget_percentage(self) -> Optional[float]:
+        """Returns remaining error budget percentage, or None when unmeasured (NO_DATA)."""
+        total = self.total_events
+        if total == 0:
+            return None
+        bad = self.bad_events
+        allowed_bad_events = total * (self.error_budget_percentage / 100.0)
         if allowed_bad_events <= 0:
-            return 100.0 if self.bad_events == 0 else 0.0
-        consumed_ratio = self.bad_events / allowed_bad_events
+            return 100.0 if bad == 0 else 0.0
+        consumed_ratio = bad / allowed_bad_events
         return max(0.0, min(100.0, round((1.0 - consumed_ratio) * 100.0, 2)))
 
     @property
     def is_breached(self) -> bool:
-        if self.total_events == 0:
+        total = self.total_events
+        if total == 0:
             return False
-        allowed_bad_events = self.total_events * (self.error_budget_percentage / 100.0)
-        return self.bad_events > allowed_bad_events
+        bad = self.bad_events
+        allowed_bad_events = total * (self.error_budget_percentage / 100.0)
+        return bad > allowed_bad_events
+
+    @property
+    def status(self) -> str:
+        if self.total_events == 0:
+            return "NO_DATA"
+        return "BREACHED" if self.is_breached else "PASSING"
 
 
 class SLORegistry:
-    """Thread-safe SRE registry tracking active SLO performance and alerting thresholds."""
+    """Thread-safe rolling-window SRE registry tracking measured SLO performance."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -61,17 +98,17 @@ class SLORegistry:
             "api_availability": ServiceLevelObjective(
                 id="api_availability",
                 name="API Control Plane Availability",
-                description="Proportion of successful HTTP requests without 5xx server errors",
+                description="Proportion of HTTP requests completed without 5xx server errors",
                 target_percentage=99.9,
                 time_window_days=30,
                 sli_measurement_unit="percentage",
                 error_budget_percentage=0.1,
-                alert_burn_rate_1h=14.4,  # 2% budget in 1 hour
+                alert_burn_rate_1h=14.4,
             ),
             "sweep_latency_p95": ServiceLevelObjective(
                 id="sweep_latency_p95",
                 name="4K Classroom Sweep Inference Latency (P95)",
-                description="Proportion of 4K sweep frame analyses completing within 2500ms",
+                description="Proportion of sweep frame jobs completing within 2500ms",
                 target_percentage=95.0,
                 time_window_days=7,
                 sli_measurement_unit="milliseconds",
@@ -86,12 +123,12 @@ class SLORegistry:
                 time_window_days=30,
                 sli_measurement_unit="percentage",
                 error_budget_percentage=0.0,
-                alert_burn_rate_1h=0.0,  # Zero-tolerance
+                alert_burn_rate_1h=0.0,
             ),
             "biometric_retention_purge": ServiceLevelObjective(
                 id="biometric_retention_purge",
                 name="Biometric Deletion SLA (DPDP Act)",
-                description="Proportion of revoked biometric records permanently wiped within 24 hours",
+                description="Proportion of revoked biometric deletion sweeps confirmed without failure",
                 target_percentage=100.0,
                 time_window_days=30,
                 sli_measurement_unit="percentage",
@@ -101,7 +138,7 @@ class SLORegistry:
             "false_accept_rate": ServiceLevelObjective(
                 id="false_accept_rate",
                 name="False Acceptance Rate (FAR)",
-                description="Proportion of unauthorized face sightings matched to incorrect enrolled identities",
+                description="Proportion of unauthorized face sightings rejected below identity match threshold",
                 target_percentage=99.999,
                 time_window_days=30,
                 sli_measurement_unit="percentage",
@@ -110,15 +147,10 @@ class SLORegistry:
             ),
         }
 
-    def record_event(self, slo_id: str, is_bad: bool = False) -> None:
+    def record_event(self, slo_id: str, is_bad: bool = False, timestamp: Optional[float] = None) -> None:
         with self._lock:
             if slo_id in self._slos:
-                slo = self._slos[slo_id]
-                slo.total_events += 1
-                if is_bad:
-                    slo.bad_events += 1
-                good_events = slo.total_events - slo.bad_events
-                slo.current_performance = round((good_events / slo.total_events) * 100.0, 3)
+                self._slos[slo_id].record(is_bad=is_bad, timestamp=timestamp)
 
     def get_slo(self, slo_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -131,11 +163,20 @@ class SLORegistry:
         with self._lock:
             slos_data = [self._serialize_slo(slo) for slo in self._slos.values()]
             breached_count = sum(1 for s in self._slos.values() if s.is_breached)
+            measured_count = sum(1 for s in self._slos.values() if s.total_events > 0)
+            if measured_count == 0:
+                overall = "NO_DATA"
+            elif breached_count > 0:
+                overall = "ERROR_BUDGET_EXHAUSTED"
+            else:
+                overall = "HEALTHY"
             return {
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "scope": "in_process_rolling_window",
                 "total_slos": len(self._slos),
+                "measured_slos": measured_count,
                 "breached_slos": breached_count,
-                "overall_health": "HEALTHY" if breached_count == 0 else "ERROR_BUDGET_EXHAUSTED",
+                "overall_health": overall,
                 "objectives": slos_data,
             }
 
@@ -145,6 +186,7 @@ class SLORegistry:
             "id": slo.id,
             "name": slo.name,
             "description": slo.description,
+            "time_window_days": slo.time_window_days,
             "target_percentage": slo.target_percentage,
             "error_budget_percentage": slo.error_budget_percentage,
             "current_performance": slo.current_performance,
@@ -152,7 +194,7 @@ class SLORegistry:
             "bad_events": slo.bad_events,
             "remaining_budget_percentage": slo.remaining_budget_percentage,
             "is_breached": slo.is_breached,
-            "status": "PASSING" if not slo.is_breached else "BREACHED",
+            "status": slo.status,
         }
 
 

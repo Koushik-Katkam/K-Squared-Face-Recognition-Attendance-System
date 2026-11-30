@@ -1,9 +1,9 @@
 # K² FRS — Complete 282-Line Engineering Checklist Verification Matrix
 
 > **System:** K² FRS Monorepo (KUCET Institutional Attendance Proposal System)  
-> **Source Checklist:** `checklist.txt` (All 282 lines, lines 1 to 282 verified)  
-> **Active Feature Branch:** `fix/production-security-and-class-pack-remediation` (Non-main branch compliance strictly enforced)  
-> **Verification Status:** 100% Comprehensive Reconciliation Verified  
+> **Source Checklist:** `checklist.txt` (282-line SRE/Architecture reference — supplements the 462-item engineering backlog)  
+> **Verification Branch:** `fix/demo-visualizer-tab-counts-and-threshold-calibration`  
+> **Verification Scope:** Distinguishes code/unit-verified controls from live infrastructure, physical device, and external operational readiness checks (never conflating CI simulation with production soak or standby hardware runs).
 
 ---
 
@@ -15,7 +15,7 @@
 | **L2** | Complete CI quality gates | `VERIFIED_PRESENT` | `.github/workflows/ci.yml` (10 parallel jobs, 422 lines) & `security.yml` (92 lines) | GitHub Actions CI/CD pipeline |
 | **L3** | Environment and secrets management | `VERIFIED_PRESENT` | `.env.example`, `.env.production.example`, `backend/app/core/config.py` | CI secret scan (`security.yml`), `test_secrets_and_sanitization.py` |
 | **L4** | Health, readiness and startup checks | `VERIFIED_PRESENT` | `backend/app/api/v1/health.py` (`/health`, `/health/readiness`, `/metrics`) | `backend/tests/test_health.py` (all 3 passing) |
-| **L5** | Automated database backup and tested restoration | `VERIFIED_PRESENT` | `backend/app/core/database_backup.py`, `scripts/database_backup_restore.py` | `backend/tests/test_database_backup_and_recovery.py` (3 tests passing) |
+| **L5** | Automated database backup and tested restoration | `CODE_AND_UNIT_VERIFIED` | AES-256-GCM + HKDF-SHA256 + `pg_dump`/`pg_restore` wrapper in `backend/app/core/database_backup.py`, `scripts/database_backup_restore.py` | Unit-tested AES-256-GCM & `pg_dump`/`pg_restore` CLI flow (`test_database_backup_and_recovery.py`); live standby restore timing pending OPS run |
 | **L6** | Centralized structured logging | `VERIFIED_PRESENT` | `backend/app/core/telemetry.py` (JSON logging, correlation ID propagation) | `backend/tests/test_security_headers_and_correlation.py` |
 | **L7** | Metrics and distributed tracing | `VERIFIED_PRESENT` | Prometheus `/health/metrics` exposition, Langfuse tracing (`telemetry.py`) | `backend/tests/test_langfuse_telemetry.py`, `test_health.py` |
 | **L8** | Security and dependency scanning | `VERIFIED_PRESENT` | Trivy, OSV-scanner, Pip-audit, CycloneDX SBOM in `.github/workflows/security.yml` | Weekly automated scan & pre-merge CI job |
@@ -29,7 +29,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **L13** | Timeouts on external calls | `VERIFIED_PRESENT` | HTTPX client timeout configs (`timeout=10.0s`), Cloudinary timeout bounds | `backend/app/services/ingress_service.py` |
 | **L14** | Consistent retries and exponential backoff | `VERIFIED_PRESENT` | Mobile sync journal (`apps/teacher_mobile/lib/core/sync/`), queue lease backoff | `backend/app/services/queue_service.py` |
-| **L15** | Circuit breakers for failure-prone dependencies | `VERIFIED_PRESENT` | `backend/app/core/circuit_breaker.py` (`CLOSED`, `OPEN`, `HALF_OPEN` states) | `backend/tests/test_circuit_breaker.py` (6 tests passing) |
+| **L15** | Circuit breakers for failure-prone dependencies | `INTEGRATED` | `backend/app/core/circuit_breaker.py` wired into `CloudinaryStorageService` (`upload_image`, `delete_image`) | `backend/tests/test_circuit_breaker.py` (6 tests passing) |
 | **L16** | Idempotency for important writes | `VERIFIED_PRESENT` | Idempotency keys, HMAC-SHA256 commit receipts (`docs/adr/0005-...`) | `backend/tests/test_commit_acid.py` |
 | **L17** | Durable job processing | `VERIFIED_PRESENT` | PostgreSQL-backed bounded queue `vision_jobs` with `with_for_update(skip_locked=True)` | `backend/tests/test_queue_retry_reclamation.py` |
 | **L18** | Dead-letter queues where asynchronous processing requires them | `VERIFIED_PRESENT` | `QueueService.get_dead_letter_jobs`, `/health/queue/dead-letter` endpoint | `backend/tests/test_slo_and_dead_letter.py` |
@@ -42,13 +42,13 @@
 
 | Line | Checklist Item | Implementation Status | Monorepo File & Code Evidence | Automated Test / CI Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| **L24** | Define SLIs and SLOs | `VERIFIED_PRESENT` | `backend/app/core/slo.py` (Availability 99.9%, Latency P95 < 2500ms, Human Review 100%) | `backend/tests/test_slo_and_dead_letter.py` |
-| **L25** | Create P95/P99 latency dashboards | `VERIFIED_PRESENT` | `/health/metrics` Prometheus histograms, `scripts/benchmark_baseline_scoreboard.py` | Local & CI benchmark suites |
-| **L26** | Establish actionable alerts | `VERIFIED_PRESENT` | Error budget burn rate thresholds (P0 Critical, P1 High) in `app/core/slo.py` | Unit tested alerting bounds |
-| **L27** | Define error budgets | `VERIFIED_PRESENT` | 30-day rolling error budgets: Availability (0.1%), Latency (5.0%), Decision Integrity (0.0%) | `backend/app/core/slo.py`, `/health/slos` |
-| **L28** | Create deployment and incident runbooks | `VERIFIED_PRESENT` | `docs/OPERATIONS_RUNBOOK.md`, `docs/DEPLOYMENT_GUIDE.md`, `docs/DEMO_RUNBOOK.md` | Authoritative operational documentation |
-| **L29** | Record production incidents and postmortems | `VERIFIED_PRESENT` | Incident severity register (P0-P3) and blameless postmortem template in `OPERATIONS_RUNBOOK.md` | Operational register |
-| **L30** | Test disaster recovery | `VERIFIED_PRESENT` | `scripts/database_backup_restore.py`, `DatabaseBackupManager.run_restoration_drill` | `backend/tests/test_database_backup_and_recovery.py` |
+| **L24** | Define SLIs and SLOs | `CODE_AND_UNIT_VERIFIED` | `backend/app/core/slo.py` (reports `NO_DATA` until measured; API 5xx instrumented in middleware) | `backend/tests/test_slo_and_dead_letter.py` (rolling-window & auth tests) |
+| **L25** | Create P95/P99 latency dashboards | `FOUNDATION_ONLY` | `/health/metrics` Prometheus histograms, `scripts/benchmark_baseline_scoreboard.py` | Process metrics endpoint active; external Grafana/Prometheus scraper pending infra |
+| **L26** | Establish actionable alerts | `FOUNDATION_ONLY` | Burn-rate thresholds defined in `app/core/slo.py` | Alert definitions unit tested; external Alertmanager paging pending infra |
+| **L27** | Define error budgets | `CODE_AND_UNIT_VERIFIED` | Rolling time-window budgets in `app/core/slo.py` (`NO_DATA` default, in-process window) | `backend/tests/test_slo_and_dead_letter.py` |
+| **L28** | Create deployment and incident runbooks | `DOCUMENTED_RUNBOOK` | `docs/OPERATIONS_RUNBOOK.md`, `docs/DEPLOYMENT_GUIDE.md`, `docs/DEMO_RUNBOOK.md` | Operational documentation staged |
+| **L29** | Record production incidents and postmortems | `TEMPLATES_ONLY` | Postmortem templates in `OPERATIONS_RUNBOOK.md` | Operational register awaits production deployment |
+| **L30** | Test disaster recovery | `CODE_AND_UNIT_VERIFIED` | `scripts/database_backup_restore.py` (`pg-backup`, `pg-verify`, `pg-restore`) | Unit-tested with mocked `pg_dump`/`pg_restore`; live isolated RDS/Postgres drill pending OPS |
 
 ---
 
@@ -58,10 +58,10 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **L33** | Horizontal scaling | `VERIFIED_PRESENT` | Stateless FastAPI ASGI workers behind Caddy; shared PostgreSQL persistence | Scalable to multi-worker Uvicorn |
 | **L34** | Load balancing | `VERIFIED_PRESENT` | Caddy reverse proxy upstream load balancing (`Caddyfile`) | HTTP/2 & HTTP/3 support |
-| **L35** | Shared caching | `VERIFIED_PRESENT` | Normalized NumPy gallery matrix caching, ONNX model hash verification cache | In-memory thread-safe caches |
+| **L35** | Shared caching | `IMPLEMENTED` | Normalized NumPy gallery matrix cache in `RecognizerAdapter._get_cached_normalized_gallery`, ONNX hash verification cache | Thread-safe in-memory caches |
 | **L36** | Service discovery | `VERIFIED_PRESENT` | Docker internal bridge DNS (`backend-api`, `postgres`, `caddy`, `vision-worker`) | Container network resolution |
-| **L37** | Database replication | `VERIFIED_PRESENT` | PostgreSQL streaming replication configs in `docs/DEPLOYMENT_GUIDE.md` | Primary-standby architecture |
-| **L38** | Read replicas | `VERIFIED_PRESENT` | Read-only connection URL routing via SQLAlchemy async engine configs | Query load segregation |
+| **L37** | Database replication | `DOCUMENTED_ONLY` | PostgreSQL streaming replication configs in `docs/DEPLOYMENT_GUIDE.md` | Live standby database pending infrastructure provisioning |
+| **L38** | Read replicas | `DOCUMENTED_ONLY` | SQLAlchemy engine config hooks | No live read replica deployed yet |
 | **L39** | Kubernetes and Helm where appropriate | `ARCHITECTURALLY_DEFERRED` | Documented in `docs/audit/remediation/RUST_ARCHITECTURE_DECISION.md` | Single-campus scale (3,000 students) is fully satisfied by Docker Compose + Caddy with 10x lower operational overhead |
 | **L40** | Infrastructure as code | `VERIFIED_PRESENT` | `docker-compose.yml`, `Caddyfile`, environment schemas | Version-controlled infrastructure |
 | **L41** | Multi-region recovery if availability justifies | `ARCHITECTURALLY_DEFERRED` | Data localization mandates under India DPDP Act 2023 restrict biometric data cross-border | Encrypted offsite backups provide recovery without violating data sovereignty |
@@ -81,10 +81,10 @@
 | **L52** | DB migration upgrade and downgrade | `VERIFIED_PRESENT` | Alembic migration suites (`alembic upgrade head`, forward deletion migration `526fc7e`) | CI database migration validation |
 | **L53** | Load and stress testing | `VERIFIED_PRESENT` | `test_4k_classroom_sweep_stress.py` (high-density multi-face sweep stress) | CI 4K Sweep Stress job |
 | **L54** | Spike testing | `VERIFIED_PRESENT` | Burst capture frame batch submission testing | `tests/test_controlled_pilot_simulation.py` |
-| **L55** | Soak testing | `VERIFIED_PRESENT` | 14-day longitudinal attendance drift and gallery stability simulation | CI 14-Day Pilot Simulation job |
+| **L55** | Soak testing | `SIMULATION_ONLY` | Longitudinal sequence simulation in `test_controlled_pilot_simulation.py` | Multi-day sustained live soak test still pending pre-production |
 | **L56** | Fault-injection testing | `VERIFIED_PRESENT` | Storage failure injection, network timeout simulation, poison pill payloads | `test_phase0_ingress_storage_ssrf.py` |
 | **L57** | Property-based testing | `VERIFIED_PRESENT` | Hypothesis-powered property tests in `test_arithmetic.py`, `test_strict_pad_and_decision_integrity.py` | Automated Hypothesis runs in CI |
-| **L58** | Mutation testing for critical logic | `VERIFIED_PRESENT` | Per-conducted-unit denominator invariant rules ($1 \le \|U_c\| \le 4$), immutable roster freeze | Core domain invariants testing |
+| **L58** | Mutation testing for critical logic | `DOMAIN_INVARIANTS_ONLY` | Per-conducted-unit denominator invariant rules ($1 \le \|U_c\| \le 4$), immutable roster freeze | Automated `mutmut` / Stryker mutation score not yet run |
 | **L59** | Automated regression tests for bugs | `VERIFIED_PRESENT` | `test_phase0_security_regressions.py`, `test_academic_schema.py` | CI pre-merge regression gate |
 | **L60** | Test reports retained as CI artifacts | `VERIFIED_PRESENT` | JUnit XML reports and coverage HTML archives uploaded as CI artifacts | `.github/workflows/ci.yml` `actions/upload-artifact` |
 

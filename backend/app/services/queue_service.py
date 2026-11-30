@@ -91,6 +91,26 @@ class QueueService:
         return True
 
     @staticmethod
+    def reap_expired_exhausted_jobs(db: Session) -> int:
+        """Moves LEASED/RUNNING jobs whose lease expired at max_attempts into TERMINAL_FAILURE (DLQ)."""
+        now = utc_now()
+        stmt = select(VisionJob).where(
+            and_(
+                VisionJob.status.in_([JobState.LEASED, JobState.RUNNING]),
+                VisionJob.lease_expires_at < now,
+                VisionJob.attempt_count >= VisionJob.max_attempts,
+            )
+        )
+        expired = list(db.execute(stmt).scalars().all())
+        for job in expired:
+            job.status = JobState.TERMINAL_FAILURE
+            job.lease_expires_at = None
+            job.error_message = job.error_message or "Worker lease expired at maximum retry attempts"
+        if expired:
+            db.flush()
+        return len(expired)
+
+    @staticmethod
     def complete_job(
         db: Session,
         job_id: str,
@@ -98,13 +118,17 @@ class QueueService:
         success: bool,
         error_message: Optional[str] = None,
     ) -> VisionJob:
-        """Marks a job terminal success or failure."""
+        """Marks a job terminal success or failure with strict worker fencing (stale-result rejection)."""
         stmt = select(VisionJob).where(
-            and_(VisionJob.id == job_id, VisionJob.worker_id == worker_id)
+            and_(
+                VisionJob.id == job_id,
+                VisionJob.worker_id == worker_id,
+                VisionJob.status.in_([JobState.LEASED, JobState.RUNNING]),
+            )
         )
         job = db.execute(stmt).scalar_one_or_none()
         if not job:
-            raise ValueError(f"Job {job_id} not claimed by worker {worker_id}")
+            raise ValueError(f"Job {job_id} is not actively leased by worker {worker_id} (stale or fenced result rejected)")
 
         if success:
             job.status = JobState.SUCCEEDED

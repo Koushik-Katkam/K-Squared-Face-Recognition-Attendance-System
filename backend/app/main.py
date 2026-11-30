@@ -112,10 +112,13 @@ def create_application() -> FastAPI:
     if settings.ENVIRONMENT in ["production", "staging"]:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.ALLOWED_HOSTS)
 
-    # 1. Security Headers Middleware (Checklist Section 11)
+    # 1. Security Headers & API Availability SLO Middleware
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next):
+        from app.core.slo import slo_registry
         response = await call_next(request)
+        if request.url.path.startswith(settings.API_V1_STR):
+            slo_registry.record_event("api_availability", is_bad=(response.status_code >= 500))
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["X-XSS-Protection"] = "1; mode=block"

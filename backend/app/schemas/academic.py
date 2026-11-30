@@ -156,6 +156,12 @@ class FacultyAssignmentCreate(BaseModel):
     end_date: date
 
 
+class FacultyAssignmentUpdate(BaseModel):
+    start_date: Optional[date] = None
+    end_date: Optional[date] = None
+    is_active: Optional[bool] = None
+
+
 class FacultyAssignmentResponse(FacultyAssignmentCreate):
     model_config = ConfigDict(from_attributes=True)
 

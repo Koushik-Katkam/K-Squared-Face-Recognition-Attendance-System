@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:pointycastle/export.dart' as pc;
 
 /// Thrown when persistent hardware secure storage / Android Keystore is inaccessible.
 class SecureStorageUnavailableException implements Exception {
@@ -331,21 +332,12 @@ class EncryptedFileJournalStorage implements JournalStorage {
                 allowKeyFileFallback: allowKeyFileFallback || keyFile != null,
               );
 
-  List<int> _deriveKeyStream(List<int> nonce, int length) {
-    final keyBytes = utf8.encode(secretKey);
-    final keyDigest = sha256.convert(keyBytes).bytes;
-    final hmac = Hmac(sha256, keyDigest);
-    final subKey = hmac.convert(nonce).bytes;
+  static final Uint8List _gcmMagic = Uint8List.fromList(utf8.encode('K2G2'));
+  static final Uint8List _gcmAad = Uint8List.fromList(utf8.encode('K2_JOURNAL_AES256GCM_V2'));
 
-    final stream = <int>[];
-    int counter = 0;
-    while (stream.length < length) {
-      final counterBytes = Uint8List(4)..buffer.asByteData().setUint32(0, counter);
-      final block = sha256.convert([...subKey, ...counterBytes]).bytes;
-      stream.addAll(block);
-      counter++;
-    }
-    return stream.sublist(0, length);
+  Uint8List _deriveAes256Key() {
+    final keyBytes = utf8.encode(secretKey);
+    return Uint8List.fromList(sha256.convert(keyBytes).bytes);
   }
 
   @override
@@ -358,36 +350,31 @@ class EncryptedFileJournalStorage implements JournalStorage {
       if (raw.isEmpty) return null;
 
       final packed = base64Decode(raw);
-      if (packed.length < 48) {
+      // Format: magic (4) + nonce (12) + ciphertext + gcm_tag (16) => minimum 32 bytes
+      if (packed.length < 32) {
         debugPrint('EncryptedFileJournalStorage: payload too short');
         return null;
       }
 
-      final nonce = packed.sublist(0, 16);
-      final expectedHmac = packed.sublist(16, 48);
-      final ciphertext = packed.sublist(48);
-
-      final keyBytes = utf8.encode(secretKey);
-      final keyDigest = sha256.convert(keyBytes).bytes;
-      final actualHmac = Hmac(sha256, keyDigest).convert([...nonce, ...ciphertext]).bytes;
-
-      var diff = 0;
-      for (int i = 0; i < 32; i++) {
-        diff |= (expectedHmac[i] ^ actualHmac[i]);
-      }
-      if (diff != 0) {
-        debugPrint('EncryptedFileJournalStorage: HMAC verification failed (tampered data)');
-        return null;
+      for (int i = 0; i < 4; i++) {
+        if (packed[i] != _gcmMagic[i]) {
+          debugPrint('EncryptedFileJournalStorage: invalid AES-256-GCM envelope header');
+          return null;
+        }
       }
 
-      final keystream = _deriveKeyStream(nonce, ciphertext.length);
-      final plaintext = Uint8List(ciphertext.length);
-      for (int i = 0; i < ciphertext.length; i++) {
-        plaintext[i] = ciphertext[i] ^ keystream[i];
-      }
+      final nonce = Uint8List.sublistView(packed, 4, 16);
+      final ciphertextAndTag = Uint8List.sublistView(packed, 16);
+
+      final aesKey = _deriveAes256Key();
+      final cipher = pc.GCMBlockCipher(pc.AESEngine());
+      final params = pc.AEADParameters(pc.KeyParameter(aesKey), 128, nonce, _gcmAad);
+      cipher.init(false, params);
+
+      final plaintext = cipher.process(ciphertextAndTag);
       return utf8.decode(plaintext);
     } catch (e) {
-      debugPrint('EncryptedFileJournalStorage read error: $e');
+      debugPrint('EncryptedFileJournalStorage AES-256-GCM read/auth error: $e');
       return null;
     }
   }
@@ -400,24 +387,24 @@ class EncryptedFileJournalStorage implements JournalStorage {
         parentDir.createSync(recursive: true);
       }
 
-      final plaintext = utf8.encode(data);
+      final plaintext = Uint8List.fromList(utf8.encode(data));
       final random = Random.secure();
-      final nonce = Uint8List(16);
-      for (int i = 0; i < 16; i++) {
+      final nonce = Uint8List(12);
+      for (int i = 0; i < 12; i++) {
         nonce[i] = random.nextInt(256);
       }
 
-      final keystream = _deriveKeyStream(nonce, plaintext.length);
-      final ciphertext = Uint8List(plaintext.length);
-      for (int i = 0; i < plaintext.length; i++) {
-        ciphertext[i] = plaintext[i] ^ keystream[i];
-      }
+      final aesKey = _deriveAes256Key();
+      final cipher = pc.GCMBlockCipher(pc.AESEngine());
+      final params = pc.AEADParameters(pc.KeyParameter(aesKey), 128, nonce, _gcmAad);
+      cipher.init(true, params);
 
-      final keyBytes = utf8.encode(secretKey);
-      final keyDigest = sha256.convert(keyBytes).bytes;
-      final hmac = Hmac(sha256, keyDigest).convert([...nonce, ...ciphertext]).bytes;
+      final ciphertextAndTag = cipher.process(plaintext);
+      final packed = Uint8List(_gcmMagic.length + nonce.length + ciphertextAndTag.length);
+      packed.setRange(0, _gcmMagic.length, _gcmMagic);
+      packed.setRange(_gcmMagic.length, _gcmMagic.length + nonce.length, nonce);
+      packed.setRange(_gcmMagic.length + nonce.length, packed.length, ciphertextAndTag);
 
-      final packed = <int>[...nonce, ...hmac, ...ciphertext];
       final encoded = base64Encode(packed);
 
       final tmpFile = File('${file.path}.tmp');

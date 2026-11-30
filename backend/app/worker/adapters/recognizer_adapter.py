@@ -263,6 +263,44 @@ class RecognizerAdapter:
             return 0.0
         return float(np.dot(a, b) / (norm_a * norm_b))
 
+    _GALLERY_CACHE: Dict[Tuple[Tuple[str, ...], int, int], Tuple[List[str], np.ndarray, np.ndarray]] = {}
+    _GALLERY_CACHE_MAX_ENTRIES: int = 32
+
+    @classmethod
+    def _get_cached_normalized_gallery(
+        cls, enrolled_profiles: Dict[str, List[float]]
+    ) -> Tuple[List[str], np.ndarray, np.ndarray]:
+        """
+        Caches normalized (N, D) float32 gallery matrices per distinct enrolled roster snapshot
+        to avoid recomputing L2 norms and reallocating NumPy buffers on every classroom face.
+        """
+        student_ids = list(enrolled_profiles.keys())
+        if not student_ids:
+            empty = np.empty((0, 0), dtype=np.float32)
+            return [], empty, np.empty((0,), dtype=bool)
+
+        first_vec = enrolled_profiles[student_ids[0]]
+        last_vec = enrolled_profiles[student_ids[-1]]
+        sig = (
+            tuple(student_ids),
+            len(first_vec),
+            hash((tuple(first_vec[:4]), tuple(last_vec[:4]))),
+        )
+        cached = cls._GALLERY_CACHE.get(sig)
+        if cached is not None:
+            return cached
+
+        gallery_mat = np.asarray([enrolled_profiles[s_id] for s_id in student_ids], dtype=np.float32)
+        norms = np.linalg.norm(gallery_mat, axis=1, keepdims=True)
+        valid_mask = norms.ravel() > 0.0
+        safe_norms = np.where(norms > 0.0, norms, 1.0)
+        normalized_mat = gallery_mat / safe_norms
+
+        if len(cls._GALLERY_CACHE) >= cls._GALLERY_CACHE_MAX_ENTRIES:
+            cls._GALLERY_CACHE.clear()
+        cls._GALLERY_CACHE[sig] = (student_ids, normalized_mat, valid_mask)
+        return student_ids, normalized_mat, valid_mask
+
     def search_exact_roster(
         self,
         query_vector: List[float],
@@ -272,7 +310,7 @@ class RecognizerAdapter:
     ) -> RetrievalCandidate:
         """
         Vectorized exact 1:N cosine retrieval across the enrolled roster gallery.
-        Evaluates top-1 match score, top-2 score margin, and open-set ambiguity.
+        Reuses cached L2-normalized gallery matrix across faces and evaluates top-1/top-2 margin.
         """
         if not enrolled_profiles:
             return RetrievalCandidate(
@@ -296,12 +334,9 @@ class RecognizerAdapter:
             )
         q_unit = q / q_norm
 
-        student_ids = list(enrolled_profiles.keys())
-        gallery_mat = np.asarray([enrolled_profiles[s_id] for s_id in student_ids], dtype=np.float32)
-        norms = np.linalg.norm(gallery_mat, axis=1, keepdims=True)
-        safe_norms = np.where(norms > 0.0, norms, 1.0)
-        sims = (gallery_mat / safe_norms) @ q_unit
-        sims = np.where(norms.ravel() > 0.0, sims, 0.0)
+        student_ids, normalized_mat, valid_mask = self._get_cached_normalized_gallery(enrolled_profiles)
+        sims = normalized_mat @ q_unit
+        sims = np.where(valid_mask, sims, 0.0)
 
         n = len(student_ids)
         if n == 1:

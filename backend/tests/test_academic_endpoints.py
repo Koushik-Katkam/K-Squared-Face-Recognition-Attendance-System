@@ -153,6 +153,23 @@ def test_academic_offering_class_pack_endpoint(auth_client, db_session, seed_dat
     assert res_expired.status_code == 403
     assert res_expired.json()["error"]["reason_code"] == "ASSIGNMENT_DATE_OUT_OF_RANGE"
 
+    # Admin updates assignment validity dates via PATCH
+    patch_invalid = auth_client.patch(
+        f"/api/v1/academic/faculty-assignments/{assignment.id}",
+        json={"start_date": "2027-05-01", "end_date": "2027-01-01"},
+    )
+    assert patch_invalid.status_code == 422
+
+    new_start = (date.today() - timedelta(days=2)).isoformat()
+    new_end = (date.today() + timedelta(days=90)).isoformat()
+    patch_ok = auth_client.patch(
+        f"/api/v1/academic/faculty-assignments/{assignment.id}",
+        json={"start_date": new_start, "end_date": new_end, "is_active": True},
+    )
+    assert patch_ok.status_code == 200
+    assert patch_ok.json()["data"]["start_date"] == new_start
+    assert patch_ok.json()["data"]["end_date"] == new_end
+
 
 def test_academic_students_endpoint(auth_client):
     response = auth_client.get("/api/v1/academic/students")

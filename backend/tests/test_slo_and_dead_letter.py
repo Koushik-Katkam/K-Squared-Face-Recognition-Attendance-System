@@ -12,6 +12,17 @@ from app.domain.models.job import VisionJob
 from app.services.queue_service import QueueService
 
 
+def test_slo_no_data_by_default():
+    registry = SLORegistry()
+    all_slos = registry.get_all_slos()
+    assert all_slos["overall_health"] == "NO_DATA"
+    assert all_slos["measured_slos"] == 0
+    slo = registry.get_slo("api_availability")
+    assert slo["status"] == "NO_DATA"
+    assert slo["current_performance"] is None
+    assert slo["remaining_budget_percentage"] is None
+
+
 def test_slo_budget_calculation_and_breach():
     registry = SLORegistry()
 
@@ -98,3 +109,116 @@ def test_dead_letter_queue_retry_re_enqueues():
     assert requeued.attempt_count == 0
     assert requeued.error_message is None
     assert requeued.worker_id is None
+
+
+def test_dead_letter_endpoint_requires_admin_and_sanitizes_errors(db_session, seed_data):
+    from fastapi.testclient import TestClient
+    from unittest.mock import patch
+    from app.main import create_application
+    from app.core.database import get_db
+    from app.core.security import create_access_token
+
+    app = create_application()
+    app.dependency_overrides[get_db] = lambda: db_session
+    client = TestClient(app)
+
+    # Unauthenticated access must fail (401/403)
+    unauth = client.get("/api/v1/health/queue/dead-letter")
+    assert unauth.status_code in (401, 403)
+
+    # Faculty access must be denied (403)
+    fac_user = seed_data["faculty_user"]
+    fac_token = create_access_token(subject=str(fac_user.id), role="FACULTY")
+    fac_resp = client.get(
+        "/api/v1/health/queue/dead-letter",
+        headers={"Authorization": f"Bearer {fac_token}"},
+    )
+    assert fac_resp.status_code == 403
+
+    # Authenticated admin gets sanitized errors
+    admin_user = seed_data["admin_user"]
+    admin_token = create_access_token(subject=str(admin_user.id), role="ADMIN")
+    mock_job = VisionJob(
+        id="j1",
+        session_id="s1",
+        frame_id="f1",
+        status=JobState.TERMINAL_FAILURE,
+        attempt_count=3,
+        max_attempts=3,
+        error_message="OSError: cannot open /var/secret/private/key.pem\nTraceback...",
+    )
+    with patch.object(QueueService, "get_dead_letter_jobs", return_value=[mock_job]):
+        resp = client.get(
+            "/api/v1/health/queue/dead-letter",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        err_msg = resp.json()["data"][0]["error_message"]
+        assert "/var/secret" not in err_msg
+        assert "[REDACTED_PATH]" in err_msg
+        assert "Traceback" not in err_msg
+
+
+def test_worker_fencing_and_dead_letter_retry_endpoint(db_session, seed_data):
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from app.main import create_application
+    from app.core.database import get_db
+    from app.core.security import create_access_token
+    from app.domain.enums import JobType
+
+    # 1. Worker fencing: stale/wrong worker cannot complete an active job
+    leased_job = VisionJob(
+        id="job-fence-001",
+        session_id="sess-fence",
+        frame_id="frame-fence",
+        job_type=JobType.FACE_EMBEDDING,
+        idempotency_key="idemp-fence-001",
+        correlation_id="corr-fence-001",
+        status=JobState.RUNNING,
+        worker_id="worker-active",
+        attempt_count=1,
+        max_attempts=3,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+    )
+    db_session.add(leased_job)
+    db_session.commit()
+
+    with pytest.raises(ValueError, match="stale or fenced"):
+        QueueService.complete_job(db_session, "job-fence-001", worker_id="worker-stale", success=True)
+
+    # 2. Reap expired exhausted leases to dead-letter queue
+    exhausted_job = VisionJob(
+        id="job-exhausted-001",
+        session_id="sess-fence",
+        frame_id="frame-exhausted",
+        job_type=JobType.FACE_EMBEDDING,
+        idempotency_key="idemp-exhausted-001",
+        correlation_id="corr-exhausted-001",
+        status=JobState.LEASED,
+        worker_id="worker-crashed",
+        attempt_count=3,
+        max_attempts=3,
+        lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+    )
+    db_session.add(exhausted_job)
+    db_session.commit()
+
+    reaped_count = QueueService.reap_expired_exhausted_jobs(db_session)
+    db_session.commit()
+    assert reaped_count >= 1
+    db_session.refresh(exhausted_job)
+    assert exhausted_job.status == JobState.TERMINAL_FAILURE
+
+    # 3. Admin retries dead-letter job via authenticated endpoint
+    app = create_application()
+    app.dependency_overrides[get_db] = lambda: db_session
+    client = TestClient(app)
+    admin_token = create_access_token(subject=str(seed_data["admin_user"].id), role="ADMIN")
+    resp = client.post(
+        "/api/v1/health/queue/dead-letter/job-exhausted-001/retry",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["data"]["status"] == "PENDING"
+    assert resp.json()["data"]["attempt_count"] == 0

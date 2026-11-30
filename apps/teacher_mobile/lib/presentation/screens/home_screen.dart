@@ -1,22 +1,67 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/theme/app_theme.dart';
+import '../../data/models/domain_contracts.dart';
 import '../../logic/auth_provider.dart';
 import '../../logic/session_provider.dart';
-import 'session_setup_screen.dart';
-import 'student_enrollment_screen.dart';
-import 'model_manager_screen.dart';
+import 'capture_gallery_screen.dart';
 import 'class_pack_screen.dart';
 import 'developer_student_manager_screen.dart';
+import 'model_manager_screen.dart';
+import 'proposal_review_screen.dart';
+import 'secure_storage_recovery_screen.dart';
+import 'session_setup_screen.dart';
+import 'student_enrollment_screen.dart';
 
-class HomeScreen extends ConsumerWidget {
+class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObserver {
+  bool _autoSyncInFlight = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    Future.microtask(_attemptAutoSyncIfNeeded);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _attemptAutoSyncIfNeeded();
+    }
+  }
+
+  Future<void> _attemptAutoSyncIfNeeded() async {
+    if (_autoSyncInFlight || !mounted) return;
+    final journal = ref.read(offlineSyncJournalProvider);
+    if (journal.pendingCount <= 0) return;
+
+    _autoSyncInFlight = true;
+    try {
+      await ref.read(sessionProvider.notifier).syncOfflineJournal();
+    } finally {
+      _autoSyncInFlight = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final offeringsAsync = ref.watch(assignedOfferingsProvider);
     final journal = ref.watch(offlineSyncJournalProvider);
+    final sessionState = ref.watch(sessionProvider);
     final auth = ref.watch(authProvider);
     final facultyDisplayName = auth.email ?? 'Faculty Member';
     final facultyDisplayDesignation = 'Faculty & Academic Instructor';
@@ -407,6 +452,105 @@ class HomeScreen extends ConsumerWidget {
                     ),
                   ],
                 ),
+
+                // Secure Storage Recovery Alert
+                if (!journal.isStorageAvailable) ...[
+                  const SizedBox(height: 16),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.red.shade50,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.red.shade300),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.lock_reset_rounded, color: Colors.red.shade800, size: 24),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Secure Storage Recovery Required',
+                                style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red.shade900, fontSize: 13),
+                              ),
+                              Text(
+                                journal.storageError ?? 'Encrypted offline store needs re-initialization.',
+                                style: TextStyle(color: Colors.red.shade800, fontSize: 11),
+                              ),
+                            ],
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(builder: (_) => const SecureStorageRecoveryScreen()),
+                            );
+                          },
+                          child: const Text('Recover', style: TextStyle(fontWeight: FontWeight.bold)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+
+                // Interrupted Session Resume Banner
+                if (sessionState.sessionId.isNotEmpty && sessionState.state != SessionState.finalized) ...[
+                  const SizedBox(height: 16),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: Colors.indigo.shade50,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: Colors.indigo.shade200),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.play_circle_outline_rounded, color: Colors.indigo.shade800, size: 24),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Interrupted Session In Progress',
+                                style: TextStyle(fontWeight: FontWeight.bold, color: Colors.indigo.shade900, fontSize: 13),
+                              ),
+                              Text(
+                                '${sessionState.selectedOffering?['subjectCode'] ?? sessionState.sessionId} • ${sessionState.state.name.toUpperCase()}',
+                                style: TextStyle(color: Colors.indigo.shade700, fontSize: 11),
+                              ),
+                            ],
+                          ),
+                        ),
+                        ElevatedButton(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.indigo.shade700,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                          ),
+                          onPressed: () {
+                            Widget targetScreen;
+                            if (sessionState.state == SessionState.inReview) {
+                              targetScreen = const ProposalReviewScreen();
+                            } else if (sessionState.state == SessionState.capturing ||
+                                sessionState.state == SessionState.rosterFrozen) {
+                              targetScreen = const CaptureGalleryScreen();
+                            } else {
+                              targetScreen = const SessionSetupScreen();
+                            }
+                            Navigator.push(context, MaterialPageRoute(builder: (_) => targetScreen));
+                          },
+                          child: const Text('Resume', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
 
                 // Offline Sync Pending Banner
                 if (journal.pendingCount > 0) ...[

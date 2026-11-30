@@ -8,13 +8,21 @@ import { subscribeToRealtimeEvents } from "@/lib/api/events";
 export function AdminHeader() {
   const pathname = usePathname();
   const [sseStatus, setSseStatus] = useState<"connected" | "reconnecting" | "offline">("offline");
+  const [lastSyncTime, setLastSyncTime] = useState<string | null>(null);
 
   useEffect(() => {
     const unsubscribe = subscribeToRealtimeEvents(
       ["institutional:alerts", "audit:events"],
+      () => {
+        setLastSyncTime(new Date().toLocaleTimeString());
+      },
       () => {},
-      () => {},
-      (status) => setSseStatus(status)
+      (status) => {
+        setSseStatus(status);
+        if (status === "connected") {
+          setLastSyncTime(new Date().toLocaleTimeString());
+        }
+      }
     );
     return () => {
       unsubscribe();
@@ -61,6 +69,11 @@ export function AdminHeader() {
         <div className={`flex items-center space-x-2 text-xs font-medium border px-2.5 py-1 rounded-full transition-colors ${sseBadgeConfig.bgColor} ${sseBadgeConfig.textColor}`}>
           <span className={`w-2 h-2 rounded-full ${sseBadgeConfig.dotColor}`}></span>
           <span>{sseBadgeConfig.label}</span>
+          {lastSyncTime && (
+            <span className="font-mono text-[10px] opacity-80 border-l pl-1.5 border-current">
+              {lastSyncTime}
+            </span>
+          )}
         </div>
         <div className="flex items-center space-x-2 text-xs font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 px-2.5 py-1 rounded-full">
           <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>

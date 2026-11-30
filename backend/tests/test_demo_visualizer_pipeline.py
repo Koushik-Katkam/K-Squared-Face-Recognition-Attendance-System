@@ -233,3 +233,22 @@ def test_list_demo_enrolled_students_with_year_and_mixed_filters(client: TestCli
     assert isinstance(data_mixed, list)
 
 
+def test_demo_blocked_when_unauthenticated_in_production(client: TestClient, monkeypatch):
+    """NEW-46: Unauthenticated callers must be denied access to /demo/analyze in production."""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    blank = Image.new("RGB", (200, 200), color=(128, 128, 128))
+    buf = io.BytesIO()
+    blank.save(buf, format="JPEG")
+
+    res_analyze = client.post(
+        "/api/v1/demo/analyze",
+        files={"file": ("blank.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert res_analyze.status_code == 403
+
+    res_list = client.get("/api/v1/demo/enrolled-students")
+    assert res_list.status_code == 403
+
+
