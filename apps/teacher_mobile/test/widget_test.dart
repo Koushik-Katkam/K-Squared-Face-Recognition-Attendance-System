@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:frs_teacher_app/main.dart';
+import 'package:frs_teacher_app/core/network/offline_sync_journal.dart';
 import 'package:frs_teacher_app/logic/auth_provider.dart';
 import 'package:frs_teacher_app/logic/session_provider.dart';
 
@@ -34,6 +35,7 @@ void main() {
       ProviderScope(
         overrides: [
           authProvider.overrideWith(() => MockAuthenticatedAuthNotifier()),
+          offlineSyncJournalProvider.overrideWith((ref) => OfflineSyncJournal()),
           assignedOfferingsProvider.overrideWith((ref) async => [
             {
               'offeringId': 'OFF-001',
