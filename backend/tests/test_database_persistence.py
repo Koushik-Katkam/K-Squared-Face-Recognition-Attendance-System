@@ -229,6 +229,7 @@ def test_all_domain_models_registered_in_base_metadata():
         "audit_events",
         "authorized_class_groups",
         "biometric_deletion_records",
+        "biometric_consent_revisions",
         "capture_batches",
         "class_group_member_cohorts",
         "cohorts",
