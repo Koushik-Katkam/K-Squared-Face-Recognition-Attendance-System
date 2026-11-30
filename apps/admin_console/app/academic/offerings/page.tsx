@@ -2,6 +2,7 @@ import React from "react";
 import { BookOpen, UserCheck, Shield, Database, Plus, Clock } from "lucide-react";
 import { getOfferings, getFacultyAssignments, SubjectOfferingItem, FacultyAssignmentItem } from "@/lib/api";
 import CourseOfferingsActions from "./CourseOfferingsActions";
+import EditAssignmentButton from "./EditAssignmentButton";
 
 export const dynamic = "force-dynamic";
 
@@ -122,6 +123,7 @@ export default async function CourseOfferingsPage() {
                 <th className="px-6 py-3">Teaching Role</th>
                 <th className="px-6 py-3">Active Validity Window</th>
                 <th className="px-6 py-3">Status</th>
+                <th className="px-6 py-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -187,12 +189,21 @@ export default async function CourseOfferingsPage() {
                           );
                         })()}
                       </td>
+                      <td className="px-6 py-4 text-right">
+                        <EditAssignmentButton
+                          assignmentId={asg.id}
+                          facultyLabel={asgWithMeta.faculty_name || asg.faculty_id}
+                          initialStartDate={asg.start_date}
+                          initialEndDate={asg.end_date}
+                          initialIsActive={asg.is_active}
+                        />
+                      </td>
                     </tr>
                   );
                 })
               ) : (
                 <tr>
-                  <td colSpan={5} className="px-6 py-8 text-center text-slate-500">
+                  <td colSpan={6} className="px-6 py-8 text-center text-slate-500">
                     No faculty teaching assignments registered in the active database.
                   </td>
                 </tr>

@@ -475,3 +475,22 @@ def get_dead_letter_queue(
         correlation_id="dead-letter-inspection",
     )
 
+
+@router.post("/queue/dead-letter/{job_id}/retry", response_model=ResponseEnvelope[dict])
+def retry_dead_letter_job(
+    job_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER])),
+):
+    """Re-enqueues a terminal failure dead-letter job for fresh worker processing."""
+    from fastapi import HTTPException
+    try:
+        requeued = QueueService.retry_dead_letter_job(db, job_id)
+        db.commit()
+        return ResponseEnvelope(
+            data={"job_id": requeued.id, "status": requeued.status.value, "attempt_count": requeued.attempt_count},
+            correlation_id=f"dlq-retry-{job_id}",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+

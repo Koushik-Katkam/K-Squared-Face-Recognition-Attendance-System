@@ -157,3 +157,68 @@ def test_dead_letter_endpoint_requires_admin_and_sanitizes_errors(db_session, se
         assert "/var/secret" not in err_msg
         assert "[REDACTED_PATH]" in err_msg
         assert "Traceback" not in err_msg
+
+
+def test_worker_fencing_and_dead_letter_retry_endpoint(db_session, seed_data):
+    from datetime import datetime, timedelta, timezone
+    from fastapi.testclient import TestClient
+    from app.main import create_application
+    from app.core.database import get_db
+    from app.core.security import create_access_token
+    from app.domain.enums import JobType
+
+    # 1. Worker fencing: stale/wrong worker cannot complete an active job
+    leased_job = VisionJob(
+        id="job-fence-001",
+        session_id="sess-fence",
+        frame_id="frame-fence",
+        job_type=JobType.FACE_EMBEDDING,
+        idempotency_key="idemp-fence-001",
+        correlation_id="corr-fence-001",
+        status=JobState.RUNNING,
+        worker_id="worker-active",
+        attempt_count=1,
+        max_attempts=3,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+    )
+    db_session.add(leased_job)
+    db_session.commit()
+
+    with pytest.raises(ValueError, match="stale or fenced"):
+        QueueService.complete_job(db_session, "job-fence-001", worker_id="worker-stale", success=True)
+
+    # 2. Reap expired exhausted leases to dead-letter queue
+    exhausted_job = VisionJob(
+        id="job-exhausted-001",
+        session_id="sess-fence",
+        frame_id="frame-exhausted",
+        job_type=JobType.FACE_EMBEDDING,
+        idempotency_key="idemp-exhausted-001",
+        correlation_id="corr-exhausted-001",
+        status=JobState.LEASED,
+        worker_id="worker-crashed",
+        attempt_count=3,
+        max_attempts=3,
+        lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+    )
+    db_session.add(exhausted_job)
+    db_session.commit()
+
+    reaped_count = QueueService.reap_expired_exhausted_jobs(db_session)
+    db_session.commit()
+    assert reaped_count >= 1
+    db_session.refresh(exhausted_job)
+    assert exhausted_job.status == JobState.TERMINAL_FAILURE
+
+    # 3. Admin retries dead-letter job via authenticated endpoint
+    app = create_application()
+    app.dependency_overrides[get_db] = lambda: db_session
+    client = TestClient(app)
+    admin_token = create_access_token(subject=str(seed_data["admin_user"].id), role="ADMIN")
+    resp = client.post(
+        "/api/v1/health/queue/dead-letter/job-exhausted-001/retry",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["data"]["status"] == "PENDING"
+    assert resp.json()["data"]["attempt_count"] == 0

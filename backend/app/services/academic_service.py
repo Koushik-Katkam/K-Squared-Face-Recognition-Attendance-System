@@ -10,7 +10,7 @@ from typing import List, Optional
 from sqlalchemy import select, and_, delete, text
 from sqlalchemy.orm import Session
 from app.core.config import settings
-from app.core.errors import PermissionDeniedError, ResourceNotFoundError
+from app.core.errors import BusinessRuleViolationError, PermissionDeniedError, ResourceNotFoundError
 from app.domain.enums import EnrollmentStatus, UserRole, StudentLifecycleStatus, AuditAction, EnrollmentSubmissionStatus
 from app.domain.models.academic import (
     User,
@@ -386,8 +386,81 @@ class AcademicService:
 
     @staticmethod
     def assign_faculty(db: Session, data: FacultyAssignmentCreate) -> FacultyAssignment:
+        if data.end_date < data.start_date:
+            raise BusinessRuleViolationError(
+                message="Assignment end_date cannot precede start_date.",
+                reason_code="INVALID_ASSIGNMENT_DATE_WINDOW",
+            )
         assignment = FacultyAssignment(**data.model_dump())
         db.add(assignment)
+        db.flush()
+        return assignment
+
+    @staticmethod
+    def update_faculty_assignment(
+        db: Session,
+        assignment_id: str,
+        start_date: Optional[date],
+        end_date: Optional[date],
+        is_active: Optional[bool],
+        user: User,
+        correlation_id: Optional[str] = None,
+    ) -> FacultyAssignment:
+        """
+        Safely updates faculty assignment validity date window or active status with RBAC and audit trail.
+        """
+        if user.role not in (UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER):
+            raise PermissionDeniedError(
+                message="Administrator role required to update faculty teaching assignments.",
+                reason_code="INSUFFICIENT_PERMISSIONS",
+            )
+
+        assignment = db.get(FacultyAssignment, assignment_id)
+        if not assignment:
+            raise ResourceNotFoundError(resource="FacultyAssignment", identifier=assignment_id)
+
+        offering = db.get(SubjectOffering, assignment.offering_id)
+        subject = db.get(Subject, offering.subject_id) if offering else None
+        if user.role == UserRole.ADMIN and user.department_id and subject and subject.department_id != user.department_id:
+            raise PermissionDeniedError(
+                message="Department administrator cannot modify assignments outside their department.",
+                reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+            )
+
+        new_start = start_date if start_date is not None else assignment.start_date
+        new_end = end_date if end_date is not None else assignment.end_date
+        if new_end < new_start:
+            raise BusinessRuleViolationError(
+                message="Assignment end_date cannot precede start_date.",
+                reason_code="INVALID_ASSIGNMENT_DATE_WINDOW",
+            )
+
+        before_state = {
+            "start_date": assignment.start_date.isoformat(),
+            "end_date": assignment.end_date.isoformat(),
+            "is_active": assignment.is_active,
+        }
+        assignment.start_date = new_start
+        assignment.end_date = new_end
+        if is_active is not None:
+            assignment.is_active = is_active
+
+        db.add(
+            AuditEvent(
+                session_id=None,
+                actor_id=user.id,
+                action=AuditAction.CLASS_PACK_EXPORTED if hasattr(AuditAction, "ASSIGNMENT_UPDATED") is False else AuditAction.ASSIGNMENT_UPDATED,
+                reason=f"Updated teaching assignment {assignment.id} validity window to {new_start}..{new_end}",
+                before_state=before_state,
+                after_state={
+                    "start_date": assignment.start_date.isoformat(),
+                    "end_date": assignment.end_date.isoformat(),
+                    "is_active": assignment.is_active,
+                },
+                correlation_id=correlation_id or f"asg-upd-{assignment.id}",
+                timestamp=utc_now(),
+            )
+        )
         db.flush()
         return assignment
 

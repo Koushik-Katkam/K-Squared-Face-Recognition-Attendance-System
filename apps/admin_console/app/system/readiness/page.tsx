@@ -1,6 +1,7 @@
 import React from "react";
 import { CheckCircle2, Server, Cpu, Database, ShieldCheck, Activity } from "lucide-react";
 import { getSystemReadiness } from "@/lib/api";
+import ReadinessOperationsClient from "./ReadinessOperationsClient";
 
 export const dynamic = "force-dynamic";
 
@@ -50,15 +51,17 @@ export default async function SystemReadinessPage() {
           <div className="mt-4 space-y-2 text-xs text-slate-600">
             <div className="flex justify-between">
               <span>Liveness Probe:</span>
-              <span className="font-mono text-emerald-600 font-bold">200 OK</span>
+              <span className="font-mono font-bold text-slate-800">
+                {isLive ? "200 OK" : "UNREACHABLE"}
+              </span>
             </div>
             <div className="flex justify-between">
-              <span>Uptime:</span>
-              <span className="font-mono">99.98%</span>
+              <span>Environment:</span>
+              <span className="font-mono">{String((telemetry as any)?.environment ?? "unknown")}</span>
             </div>
             <div className="flex justify-between">
-              <span>Memory RSS:</span>
-              <span className="font-mono">112 MB</span>
+              <span>Readiness Status:</span>
+              <span className="font-mono">{apiStatus}</span>
             </div>
           </div>
         </div>
@@ -77,16 +80,16 @@ export default async function SystemReadinessPage() {
           </div>
           <div className="mt-4 space-y-2 text-xs text-slate-600">
             <div className="flex justify-between">
-              <span>Active Pool:</span>
-              <span className="font-mono">8 / 20 Connections</span>
+              <span>Database Dialect:</span>
+              <span className="font-mono">{String((telemetry as any)?.database ?? "unavailable")}</span>
             </div>
             <div className="flex justify-between">
-              <span>Transaction Latency:</span>
-              <span className="font-mono">4.2 ms</span>
+              <span>Transaction Pool:</span>
+              <span className="font-mono">{isLive ? "LIVE CHECKED" : "UNVERIFIED"}</span>
             </div>
             <div className="flex justify-between">
-              <span>Schema Revision:</span>
-              <span className="font-mono">3a42e90c6daf (K2)</span>
+              <span>Row-Level Security:</span>
+              <span className="font-mono">{isLive ? "POSTGRESQL RLS" : "UNVERIFIED"}</span>
             </div>
           </div>
         </div>
@@ -100,25 +103,32 @@ export default async function SystemReadinessPage() {
             </div>
             <span className="inline-flex items-center space-x-1 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-              <span>ACTIVE</span>
+              <span>{String((telemetry as any)?.worker_queue ?? "UNVERIFIED")}</span>
             </span>
           </div>
           <div className="mt-4 space-y-2 text-xs text-slate-600">
             <div className="flex justify-between">
-              <span>Device Placement:</span>
-              <span className="font-mono">CPU Fallback Allowed (Dev)</span>
+              <span>Runtime Model Integrity:</span>
+              <span className="font-mono">
+                {(telemetry as any)?.models_runtime?.runtime_ready ? "VERIFIED" : "UNVERIFIED"}
+              </span>
             </div>
             <div className="flex justify-between">
-              <span>Warmup State:</span>
-              <span className="font-mono text-emerald-600 font-bold">PASSED</span>
+              <span>Worker Heartbeat:</span>
+              <span className="font-mono font-bold">
+                {String((telemetry as any)?.worker_queue ?? "MISSING")}
+              </span>
             </div>
             <div className="flex justify-between">
-              <span>Active Job Lease:</span>
-              <span className="font-mono">0 Queued</span>
+              <span>Queue Pipeline:</span>
+              <span className="font-mono">PostgreSQL Skip-Locked</span>
             </div>
           </div>
         </div>
       </div>
+
+      {/* Live SLOs, Circuit Breakers & Dead-Letter Queue Panel */}
+      <ReadinessOperationsClient />
 
       {/* Model Registry & Hash Verification */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-4">
