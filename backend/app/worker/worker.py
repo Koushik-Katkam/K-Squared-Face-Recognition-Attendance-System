@@ -534,7 +534,7 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                 for job, job_id, lease_token in claims:
                     if not running:
                         break
-                    logger.info(f"Processing vision job {job.id} (type={job.job_type.value}, frame={job.frame_id})...")
+                    logger.info(f"Processing vision job {job.id} (type={job.job_type}, frame={job.frame_id})...")
                     t_job_start = time.monotonic()
                     try:
                         worker.process_job(db, job, lease_token)
