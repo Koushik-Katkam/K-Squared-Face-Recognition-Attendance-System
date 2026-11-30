@@ -25,7 +25,6 @@ import {
   Database,
 } from "lucide-react";
 import { submitStudentEnrollment, EnrollmentSubmissionItem, getStoredUser } from "@/lib/api";
-import { getStoredAdminToken } from "@/lib/session";
 
 const DEPARTMENTS = [
   { code: "CSE", name: "Computer Science & Engineering" },
@@ -77,8 +76,7 @@ export default function StudentEnrollmentPage() {
 
   useEffect(() => {
     const user = getStoredUser();
-    const token = getStoredAdminToken();
-    setIsLoggedIn(!!(user || token));
+    setIsLoggedIn(Boolean(user));
   }, []);
 
   // Clean up camera stream on unmount

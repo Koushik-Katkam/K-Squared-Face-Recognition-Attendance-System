@@ -1,4 +1,4 @@
-import { getApiBase, getAuthToken, setAuthToken, setStoredUser } from "./client";
+import { getApiBase, setStoredUser } from "./client";
 import { purgeAdminSession } from "../session";
 import type { LoginResponse } from "./types";
 
@@ -8,7 +8,7 @@ async function authenticateWithEndpoint(
   remember: boolean
 ): Promise<LoginResponse | null> {
   try {
-    const res = await fetch(`${getApiBase()}${endpoint}`, {
+    const res = await fetch(`${getApiBase()}${endpoint}?remember=${remember ? "1" : "0"}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -17,9 +17,8 @@ async function authenticateWithEndpoint(
 
     const json = await res.json();
     const data = json && typeof json === "object" && "data" in json ? json.data : json;
-    if (data && data.access_token) {
+    if (data && data.user_id) {
       const loginData = data as LoginResponse;
-      setAuthToken(loginData.access_token, remember);
       setStoredUser(
         {
           user_id: loginData.user_id,
@@ -55,48 +54,24 @@ export async function loginWithFirebase(
 
 export async function refreshApiToken(): Promise<boolean> {
   try {
-    const token = getAuthToken();
-    if (!token) return false;
-    const res = await fetch(`${getApiBase()}/auth/refresh`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-    });
-    if (!res.ok) return false;
-    const json = await res.json();
-    const data = json && typeof json === "object" && "data" in json ? json.data : json;
-    if (data && data.access_token) {
-      setAuthToken(data.access_token);
-      return true;
-    }
-    return false;
+    const response = await fetch(`${getApiBase()}/auth/refresh`, { method: "POST" });
+    if (response.status === 401) logout();
+    return response.ok;
   } catch {
     return false;
   }
 }
 
-export function logout(): void {
-  setAuthToken(null);
+function logout(): void {
   setStoredUser(null);
   purgeAdminSession();
 }
 
 export async function logoutApi(): Promise<void> {
   try {
-    const token = getAuthToken();
-    if (token) {
-      await fetch(`${getApiBase()}/auth/logout`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-      });
-    }
+    await fetch(`${getApiBase()}/auth/logout`, { method: "POST" });
   } catch {
-    // Session cleanup continues regardless
+    // Clear the local profile even if the connection is interrupted.
   } finally {
     logout();
   }

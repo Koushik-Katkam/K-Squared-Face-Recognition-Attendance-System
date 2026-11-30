@@ -25,7 +25,7 @@ pytestmark = pytest.mark.playwright
 
 
 @pytest.fixture(scope="session")
-def admin_server():
+def admin_server(live_backend_port):
     """Starts the Next.js production server on TEST_PORT for the duration of the test session."""
     node_bin = "node"
     next_cli = os.path.join("node_modules", "next", "dist", "bin", "next")
@@ -34,6 +34,7 @@ def admin_server():
         proc = subprocess.Popen(
             [node_bin, next_cli, "start", "--hostname", "127.0.0.1", "-p", str(TEST_PORT)],
             cwd=ADMIN_CONSOLE_DIR,
+            env={**os.environ, "BACKEND_INTERNAL_URL": f"http://127.0.0.1:{live_backend_port}"},
             stdout=server_log,
             stderr=subprocess.STDOUT,
         )
@@ -81,8 +82,6 @@ def page(browser: Browser) -> Page:
     """Provides an authenticated admin browser tab/page for administrative console tests."""
     context = browser.new_context(viewport={"width": 1280, "height": 800})
     context.add_init_script("""
-        window.localStorage.setItem('kucet_frs_auth_token', 'mock-developer-token');
-        window.localStorage.setItem('frs_admin_access_token', 'mock-developer-token');
         window.localStorage.setItem('kucet_frs_auth_user', JSON.stringify({
             id: 'USR-DEV-001',
             email: 'developer@kucet.ac.in',
@@ -300,12 +299,17 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, browser: Browser):
+@pytest.fixture(scope="session")
+def live_backend_port():
+    return _find_free_port()
+
+
+def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, browser: Browser, live_backend_port):
     """
     Executes true browser authentication through /login against a live local FastAPI backend
     behind a same-origin /api/v1 reverse proxy without mocking browser localStorage tokens.
     """
-    backend_port = _find_free_port()
+    backend_port = live_backend_port
     proxy_port = _find_free_port()
     _, db_path = tempfile.mkstemp(prefix="k2_pw_e2e_", suffix=".db")
     backend_proc = None
@@ -383,7 +387,8 @@ def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, brows
                     k: v for k, v in self.headers.items()
                     if k.lower() not in ("host", "connection", "accept-encoding")
                 }
-                fwd_headers["Host"] = f"127.0.0.1:{target_port}"
+                fwd_headers["Host"] = (self.headers["Host"] if target_port == TEST_PORT
+                                       else f"127.0.0.1:{target_port}")
                 conn = http.client.HTTPConnection("127.0.0.1", target_port, timeout=10)
                 try:
                     conn.request(self.command, self.path, body=body, headers=fwd_headers)
@@ -416,15 +421,31 @@ def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, brows
 
         # 2. Valid institutional login -> real JWT issued -> redirect to /
         real_page.locator('input[type="password"]').fill("KucetFaculty@2026")
-        real_page.locator('button[type="submit"]').click()
+        with real_page.expect_response("**/control-plane/auth/login?*") as login_response:
+            real_page.locator('button[type="submit"]').click()
+        assert "access_token" not in login_response.value.json()["data"]
         real_page.wait_for_url(f"{proxy_base}/", timeout=10000)
-        token_in_storage = real_page.evaluate("window.localStorage.getItem('kucet_frs_auth_token')")
-        assert token_in_storage and len(token_in_storage.split(".")) == 3
+        session_cookie = next(cookie for cookie in context.cookies() if cookie["name"] == "frs_web_session")
+        assert session_cookie["httpOnly"] and session_cookie["secure"]
+        assert session_cookie["sameSite"] == "Lax"
+        assert real_page.evaluate("""() => ![localStorage, sessionStorage].some(
+            (storage) => storage.getItem('kucet_frs_auth_token') || storage.getItem('frs_admin_access_token')
+        )""")
+        forged = context.request.post(
+            f"{proxy_base}/control-plane/auth/logout", headers={"Origin": "https://other.example"}
+        )
+        assert forged.status == 403
 
         # 3. Authenticated navigation loads real seeded students from FastAPI
         real_page.goto(f"{proxy_base}/students")
         real_page.wait_for_selector("text=Katkam Koushik", timeout=10000)
         assert "00622501" in real_page.content()
+        assert real_page.evaluate("""async () => {
+            const result = await fetch('/control-plane/auth/logout', {method: 'POST'});
+            return result.ok;
+        }""")
+        assert not any(cookie["name"] == "frs_web_session" for cookie in context.cookies())
+        assert context.request.get(f"{proxy_base}/control-plane/auth/me").status == 401
         context.close()
     finally:
         if proxy_server is not None:

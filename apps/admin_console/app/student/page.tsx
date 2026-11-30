@@ -29,8 +29,7 @@ import {
   getMyConsentStatus,
   toggleBiometricConsent,
   getStudentAttendanceExportUrl,
-  setAuthToken,
-  setStoredUser,
+  logoutApi,
   StudentProfile,
   StudentAttendanceItem,
   AttendanceAppealItem,
@@ -147,9 +146,8 @@ export default function StudentDashboardPage() {
     }
   };
 
-  const handleSignOut = () => {
-    setAuthToken(null);
-    setStoredUser(null);
+  const handleSignOut = async () => {
+    await logoutApi();
     router.push("/student/login");
   };
 

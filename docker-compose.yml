@@ -71,6 +71,7 @@ services:
       - backend-api
     environment:
       NEXT_PUBLIC_API_URL: http://localhost:8000/api/v1
+      BACKEND_INTERNAL_URL: http://backend-api:8000
       NODE_ENV: production
       PORT: 3000
     ports:

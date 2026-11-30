@@ -1,4 +1,4 @@
-import { fetchFromApi, getApiBase, getAuthToken } from "./client";
+import { fetchFromApi, getApiBase } from "./client";
 import type { RealtimeEvent } from "./types";
 
 const REALTIME_EVENT_TYPES = [
@@ -26,12 +26,6 @@ export function subscribeToRealtimeEvents(
   onStatusChange?: (status: "connected" | "reconnecting" | "offline") => void
 ): () => void {
   if (typeof window === "undefined" || !("EventSource" in window)) {
-    onStatusChange?.("offline");
-    return () => {};
-  }
-
-  const token = getAuthToken();
-  if (!token) {
     onStatusChange?.("offline");
     return () => {};
   }

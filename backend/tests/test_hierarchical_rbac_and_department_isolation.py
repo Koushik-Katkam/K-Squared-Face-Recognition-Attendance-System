@@ -601,7 +601,7 @@ def test_complete_role_permission_matrix(db_session: Session, rbac_fixture: dict
 
 
 def test_firebase_raw_token_rejected_on_protected_endpoints(db_session: Session, monkeypatch):
-    """Passing a raw Firebase ID token directly to protected endpoints is rejected with SESSION_TOKEN_REQUIRED."""
+    """Protected endpoints reject a raw bearer token without consulting Firebase."""
     from unittest.mock import MagicMock
     import app.core.security as sec_mod
 
@@ -621,7 +621,8 @@ def test_firebase_raw_token_rejected_on_protected_endpoints(db_session: Session,
     headers = {"Authorization": "Bearer raw_firebase_token_payload"}
     res = client.get("/api/v1/student/me", headers=headers)
     assert res.status_code == 401
-    assert res.json()["error"]["reason_code"] == "SESSION_TOKEN_REQUIRED"
+    assert res.json()["error"]["reason_code"] == "TOKEN_INVALID"
+    mock_verify.assert_not_called()
 
 
 def test_student_user_explicit_link_and_unauthorized_offering_access(db_session: Session, rbac_fixture: dict):

@@ -26,7 +26,6 @@ import {
   requestRecaptureEnrollmentSubmission,
   getSubmissionPhotoUrl,
   EnrollmentSubmissionItem,
-  getAuthToken,
 } from "@/lib/api";
 
 export default function AdminEnrollmentQueuePage() {
@@ -45,7 +44,6 @@ export default function AdminEnrollmentQueuePage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
 
-  const token = getAuthToken();
 
   const filteredSubmissions = submissions.filter((sub) => {
     if (batchFilter === "ALL") return true;

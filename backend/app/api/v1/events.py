@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_correlation_id, get_current_user, get_db, security_scheme
 from app.core.errors import AuthenticationError
-from app.core.security import create_access_token, verify_token
+from app.core.security import create_access_token, decode_access_token
 from app.domain.models.academic import User
 from app.schemas.common import ResponseEnvelope
 from app.services.event_broadcaster import broadcaster, validate_channel_subscription
@@ -53,7 +53,7 @@ def _resolve_sse_user(
     db: Session,
     require_sse_ticket: bool = False,
 ) -> User:
-    payload = verify_token(raw_token)
+    payload = decode_access_token(raw_token)
     if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
         raise AuthenticationError(
             "Direct Firebase ID tokens are not permitted for SSE streams. Exchange via /api/v1/auth/firebase.",

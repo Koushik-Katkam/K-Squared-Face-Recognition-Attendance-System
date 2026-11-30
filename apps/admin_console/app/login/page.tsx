@@ -27,7 +27,7 @@ export default function LoginPage() {
 
     try {
       const res = await login(email.trim(), password, remember);
-      if (res && res.access_token) {
+      if (res) {
         setSuccess(true);
         setTimeout(() => {
           router.push("/");

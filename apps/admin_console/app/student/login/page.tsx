@@ -4,7 +4,7 @@ import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { GraduationCap, ShieldCheck, ArrowRight, AlertCircle } from "lucide-react";
-import { login, setAuthToken, setStoredUser } from "@/lib/api";
+import { login } from "@/lib/api";
 
 export default function StudentLoginPage() {
   const router = useRouter();
@@ -23,12 +23,6 @@ export default function StudentLoginPage() {
       if (!res) {
         throw new Error("Invalid institutional credentials. Please try again.");
       }
-      setAuthToken(res.access_token);
-      setStoredUser({
-        user_id: res.user_id,
-        email: res.email,
-        role: res.role,
-      });
 
       router.push("/student");
     } catch (err: any) {

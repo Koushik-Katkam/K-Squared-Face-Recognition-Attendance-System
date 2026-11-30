@@ -124,24 +124,3 @@ def verify_firebase_id_token(token: str) -> Dict[str, Any]:
         }
     except Exception as e:
         raise AuthenticationError(f"Firebase token verification failed: {str(e)}", reason_code="FIREBASE_TOKEN_INVALID")
-
-
-def verify_token(token: str) -> Dict[str, Any]:
-    """
-    Unified token validator supporting both internal HMAC JWTs and Firebase ID tokens.
-    Tries internal JWT decoding first; falls back to Firebase ID token verification.
-    """
-    # 1. Try decoding as local signed JWT
-    try:
-        return decode_access_token(token)
-    except AuthenticationError as e:
-        if e.reason_code == "TOKEN_EXPIRED":
-            raise
-
-    # 2. Try Firebase ID token verification
-    try:
-        return verify_firebase_id_token(token)
-    except AuthenticationError as fb_exc:
-        logger.debug("Token verification failed Firebase fallback: %s", fb_exc.reason_code)
-
-    raise AuthenticationError("Invalid or expired authentication credentials", reason_code="TOKEN_INVALID")

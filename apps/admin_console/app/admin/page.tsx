@@ -21,7 +21,6 @@ import {
   Eye,
 } from "lucide-react";
 import {
-  getAuthToken,
   getStoredUser,
   login,
   getAdminDashboardMetrics,
@@ -32,7 +31,6 @@ import {
 export default function AdminDashboardPage() {
   const router = useRouter();
   const [user, setUser] = useState<StoredAuthUser | null>(null);
-  const [token, setToken] = useState<string | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
 
   // Login form state (if not authenticated)
@@ -47,13 +45,11 @@ export default function AdminDashboardPage() {
   const [metricsError, setMetricsError] = useState<string | null>(null);
 
   useEffect(() => {
-    const t = getAuthToken();
     const u = getStoredUser();
-    setToken(t);
     setUser(u);
     setCheckingAuth(false);
 
-    if (t && u) {
+    if (u) {
       void loadLiveMetrics();
     }
   }, []);
@@ -88,8 +84,7 @@ export default function AdminDashboardPage() {
 
     try {
       const res = await login(loginEmail.trim(), loginPassword, true);
-      if (res && res.access_token) {
-        setToken(res.access_token);
+      if (res) {
         setUser({
           user_id: res.user_id,
           email: res.email,
@@ -118,7 +113,7 @@ export default function AdminDashboardPage() {
   }
 
   // Not authenticated: render real administrator login interface
-  if (!token || !user) {
+  if (!user) {
     return (
       <div className="max-w-md mx-auto py-12 px-4">
         <div className="bg-white p-8 rounded-2xl border border-slate-200 shadow-xl space-y-6">

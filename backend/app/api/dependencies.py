@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db, set_rls_session_context
 from app.core.errors import AuthenticationError, PermissionDeniedError
-from app.core.security import decode_access_token, verify_token
+from app.core.security import decode_access_token
 from app.domain.enums import UserRole
 from app.domain.models.academic import User, Faculty
 
@@ -37,7 +37,7 @@ def get_current_user(
 
     raw_token = auth.credentials
 
-    payload = verify_token(raw_token)
+    payload = decode_access_token(raw_token)
 
     # Session revocation hardening: raw Firebase ID tokens must be exchanged for an institutional session token
     if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
@@ -103,7 +103,7 @@ def get_optional_current_user(
     if not auth:
         return None
     try:
-        payload = verify_token(auth.credentials)
+        payload = decode_access_token(auth.credentials)
         if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
             return None
         if payload.get("purpose") == "sse_ticket":
