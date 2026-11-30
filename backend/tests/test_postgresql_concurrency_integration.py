@@ -410,7 +410,7 @@ def test_postgresql_row_level_security_enabled_and_enforced(pg_migrated_db_url):
         conn.execute(text(f"CREATE ROLE {anon_role} NOLOGIN NOSUPERUSER NOBYPASSRLS"))
         conn.execute(text(f"GRANT {anon_role} TO CURRENT_USER"))
         conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {anon_role}"))
-        conn.execute(text(f"GRANT SELECT ON public.students TO {anon_role}"))
+        conn.execute(text(f"GRANT SELECT ON public.students, public.users TO {anon_role}"))
         conn.execute(text(f"SET LOCAL ROLE {anon_role}"))
         visible = conn.execute(text("SELECT count(*) FROM public.students")).scalar()
         assert visible == 0
