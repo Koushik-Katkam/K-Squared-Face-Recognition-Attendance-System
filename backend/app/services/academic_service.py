@@ -412,7 +412,7 @@ class AcademicService:
             session_id=None,
             actor_id=user.id,
             action=AuditAction.CLASS_PACK_EXPORTED,
-            reason=f"Class pack downloaded for offering {offering.id} ({subj_code}) by {user.role.value} {user.email}",
+            reason=f"Class pack downloaded for offering {offering.id} ({subj_code}) by {UserRole(user.role).value} {user.email}",
             before_state={"offering_id": offering.id, "subject_code": subj_code},
             after_state={
                 "student_count": len(students_data),
