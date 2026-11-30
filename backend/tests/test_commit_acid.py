@@ -107,6 +107,12 @@ def test_atomic_commit_and_idempotency_receipt(db_session: Session, seed_data):
     assert receipt2.id == receipt1.id
     assert receipt2.receipt_hash == receipt1.receipt_hash
 
+    changed = commit_req.model_copy(update={"decisions": decisions[:-1]})
+    with pytest.raises(IdempotencyConflictError):
+        CommitService.commit_session_attendance(
+            db_session, session.id, fac_user.id, faculty.id, changed, "corr-mismatch",
+        )
+
     records_count_after = db_session.execute(select(func.count(AttendanceRecord.id))).scalar()
     assert records_count_after == 6
 

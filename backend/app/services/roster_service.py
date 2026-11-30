@@ -9,7 +9,7 @@ from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import Session
 from app.core.errors import StateTransitionError
 from app.domain.enums import EnrollmentStatus
-from app.domain.models.academic import AuthorizedClassGroup, ClassGroupMemberCohort, SubjectOffering
+from app.domain.models.academic import AuthorizedClassGroup, ClassGroupMemberCohort
 from app.domain.models.student import Student, Enrollment
 from app.domain.models.session import RosterSnapshot, SnapshotStudentItem
 
@@ -44,6 +44,14 @@ class RosterService:
         eligible_students: Dict[str, Student] = {}
 
         if class_group_id:
+            group = db.get(AuthorizedClassGroup, class_group_id)
+            if group is None or group.offering_id != offering_id:
+                raise StateTransitionError(
+                    message="The joint class group does not belong to this offering.",
+                    current_state="DRAFT",
+                    attempted_state="FREEZE_ROSTER",
+                    reason_code="CLASS_GROUP_MISMATCH",
+                )
             cohort_stmt = select(ClassGroupMemberCohort.cohort_id).where(
                 ClassGroupMemberCohort.group_id == class_group_id
             )

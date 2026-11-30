@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import uuid
 from sqlalchemy import select, and_, func
 from sqlalchemy.orm import selectinload, Session
 from app.core.config import settings
@@ -96,6 +97,15 @@ class CommitService:
         6. Issues durable cryptographically anchored receipt.
         7. Emits append-only audit event.
         """
+        decisions = sorted(
+            (decision.model_dump(mode="json") for decision in request.decisions),
+            key=lambda decision: (decision["student_id"], decision["unit_index"]),
+        )
+        request_hash = hashlib.sha256(json.dumps({
+            "conducted_units": request.conducted_unit_indices,
+            "decisions": decisions,
+        }, sort_keys=True).encode("utf-8")).hexdigest()
+
         # 1. Idempotency Check
         receipt_stmt = select(CommitReceipt).where(
             CommitReceipt.idempotency_key == request.idempotency_key
@@ -115,7 +125,18 @@ class CommitService:
                     message="Only the conducting faculty member may access this commit receipt.",
                     reason_code="FACULTY_MISMATCH",
                 )
-            return existing_receipt  # Return original durable receipt safely
+            commit_event = db.scalar(select(AuditEvent).where(
+                AuditEvent.session_id == session_id,
+                AuditEvent.action == AuditAction.ATTENDANCE_COMMITTED,
+            ).limit(1))
+            recorded_hash = ((commit_event.after_state or {}).get("request_hash")
+                             if commit_event else None)
+            if existing_receipt.receipt_version != 1 or (recorded_hash and recorded_hash != request_hash):
+                raise IdempotencyConflictError(
+                    key=request.idempotency_key,
+                    message="Idempotency key was previously used with a different attendance request.",
+                )
+            return existing_receipt
 
         # 2. Fetch session and validate faculty ownership for new commit
         session_stmt = (
@@ -288,7 +309,7 @@ class CommitService:
             action=AuditAction.ATTENDANCE_COMMITTED,
             reason="Faculty explicitly confirmed and committed instructional unit attendance.",
             before_state={"state": SessionState.IN_REVIEW.value},
-            after_state={"state": SessionState.FINALIZED.value, "receipt_hash": receipt_hash},
+            after_state={"state": SessionState.FINALIZED.value, "receipt_hash": receipt_hash, "request_hash": request_hash},
             correlation_id=correlation_id,
         )
         db.add(audit)
@@ -385,6 +406,7 @@ class CommitService:
             select(AttendanceSession)
             .options(selectinload(AttendanceSession.units))
             .where(AttendanceSession.id == session_id)
+            .with_for_update()
         )
         session = db.execute(session_stmt).scalar_one_or_none()
         if not session:
@@ -453,6 +475,7 @@ class CommitService:
         action = AuditAction.POST_COMMIT_OVERRIDE if action_type == "OVERRIDE" else AuditAction.APPEAL_PROCESSED
 
         # 5. Mutate record with audit lineage
+        previous_reason_code = record.reason_code
         record.status = request.new_status
         record.finalized_by_user_id = user.id
         record.reason_code = f"AUDIT_{action_type}"
@@ -467,13 +490,19 @@ class CommitService:
             session_id=session_id,
             actor_id=user.id,
             action=action,
-            reason=f"[{action_type}] {request.reason}" + (f" (Ref: {request.reference_document})" if request.reference_document else ""),
-            before_state={"status": prev_val, "reason_code": "FACULTY_COMMIT"},
-            after_state={"status": new_val, "reference_document": request.reference_document},
+            reason=f"[{action_type}] {request.reason}"[:255],
+            before_state={"status": prev_val, "reason_code": previous_reason_code},
+            after_state={
+                "status": new_val,
+                "reason_code": record.reason_code,
+                "reason": request.reason,
+                "reference_document": request.reference_document,
+                "student_id": record.student_id,
+                "unit_id": record.unit_id,
+            },
             correlation_id=correlation_id,
             timestamp=now,
         )
-        db.add(audit_event)
         db.flush()
 
         # 7. Preserve existing CommitReceipt immutably and issue signed versioned correction receipt (NEW-58)
@@ -498,7 +527,7 @@ class CommitService:
                 new_absent += 1
 
             next_version = (latest_receipt.receipt_version or 1) + 1
-            correction_key = f"{latest_receipt.idempotency_key.split('#v')[0]}#v{next_version}"
+            correction_key = f"correction-{uuid.uuid4()}"
             correction_payload = CommitService.compute_receipt_payload(
                 session_id=session_id,
                 idempotency_key=correction_key,
@@ -526,6 +555,10 @@ class CommitService:
             )
             db.add(correction_receipt)
             db.flush()
+            audit_event.after_state = {**audit_event.after_state, "receipt_id": correction_receipt.id}
+
+        db.add(audit_event)
+        db.flush()
 
         broadcaster.publish_sync(
             EventMessage(
