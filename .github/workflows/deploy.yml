@@ -13,39 +13,61 @@ concurrency:
   group: production-deploy
   cancel-in-progress: false
 
+env:
+  RELEASE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
 jobs:
+  release-gate:
+    name: Verify CI and security for release commit
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+    steps:
+      - name: Require successful main push workflows for the exact source commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          for workflow in ci.yml security.yml; do
+            run_id=$(gh api "repos/$REPO/actions/workflows/$workflow/runs?head_sha=$RELEASE_SHA&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].id // empty')
+            if [ -z "$run_id" ]; then
+              echo "::error::Missing $workflow run for $RELEASE_SHA"
+              exit 1
+            fi
+            while true; do
+              result=$(gh api "repos/$REPO/actions/runs/$run_id" --jq 'if .status == "completed" then .conclusion else "pending" end')
+              case "$result" in
+                success) break ;;
+                pending) sleep 15 ;;
+                *) echo "::error::$workflow finished with $result"; exit 1 ;;
+              esac
+            done
+          done
+
   # ============================================================================
   # 1. Publish Container Images to GitHub Container Registry (GHCR)
   # ============================================================================
   build-and-push-images:
     name: Build & Push Container Images (GHCR)
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    needs: release-gate
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: read
       packages: write
     steps:
-      - name: Verify Same-Commit CI & Security Audit Gate
-        if: github.event_name == 'workflow_run'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
-          REPO: ${{ github.repository }}
-        run: |
-          echo "Verifying all checks on commit $TARGET_SHA before building/publishing..."
-          SEC_STATE=$(gh api "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '.check_runs[] | select(.name | test("Audit|CodeQL|Bandit|Supply Chain"; "i")) | .conclusion' | grep -vE '^(success|neutral|skipped)$' || true)
-          if [ -n "$SEC_STATE" ]; then
-            echo "::error::Commit $TARGET_SHA has non-passing security audit checks: $SEC_STATE"
-            exit 1
-          fi
-
       - name: Checkout Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
 
       - name: Set up Docker Buildx
@@ -81,7 +103,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-backend-api:latest
-            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-backend-api:${{ github.sha }}
+            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-backend-api:${{ env.RELEASE_SHA }}
 
       # Build & Push Vision Worker
       - name: Build & Push Vision Worker Image
@@ -92,7 +114,7 @@ jobs:
           push: true
           tags: |
             ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-vision-worker:latest
-            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-vision-worker:${{ github.sha }}
+            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-vision-worker:${{ env.RELEASE_SHA }}
 
       # Build & Push Admin Console
       - name: Build & Push Admin Console Web Image
@@ -103,16 +125,14 @@ jobs:
           push: true
           tags: |
             ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-admin-console:latest
-            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-admin-console:${{ github.sha }}
+            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-admin-console:${{ env.RELEASE_SHA }}
 
   # ============================================================================
   # 2. Build Android APK Release Artifact
   # ============================================================================
   build-android:
     name: Build Android APK Release
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    needs: release-gate
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -121,24 +141,10 @@ jobs:
       run:
         working-directory: apps/teacher_mobile
     steps:
-      - name: Verify Same-Commit CI & Security Audit Gate
-        if: github.event_name == 'workflow_run'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
-          REPO: ${{ github.repository }}
-        run: |
-          echo "Verifying all checks on commit $TARGET_SHA before building/publishing..."
-          SEC_STATE=$(gh api "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '.check_runs[] | select(.name | test("Audit|CodeQL|Bandit|Supply Chain"; "i")) | .conclusion' | grep -vE '^(success|neutral|skipped)$' || true)
-          if [ -n "$SEC_STATE" ]; then
-            echo "::error::Commit $TARGET_SHA has non-passing security audit checks: $SEC_STATE"
-            exit 1
-          fi
-
       - name: Checkout Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
 
       - name: Setup Java
@@ -159,30 +165,12 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          STRICT_RELEASE_SIGNING: ${{ secrets.STRICT_RELEASE_SIGNING }}
-          REF_NAME: ${{ github.ref }}
         run: |
-          mkdir -p android/app
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "Configuring official institutional release keystore from repository secrets..."
-            KEYSTORE_ABS_PATH="$GITHUB_WORKSPACE/apps/teacher_mobile/android/app/upload-keystore.jks"
-            echo "$KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_ABS_PATH"
-            echo "KEYSTORE_PATH=$KEYSTORE_ABS_PATH" >> $GITHUB_ENV
-            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> $GITHUB_ENV
-            echo "KEY_ALIAS=$KEY_ALIAS" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=$KEY_PASSWORD" >> $GITHUB_ENV
-          elif [ "$STRICT_RELEASE_SIGNING" = "true" ] || [[ "$REF_NAME" == refs/tags/v* ]]; then
-            echo "::error::Production release signing failed: Institutional keystore secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) must be configured in GitHub Secrets for production releases. Throwaway self-signed keys are strictly prohibited."
-            exit 1
-          else
-            echo "::warning::Institutional release signing secrets not configured. Generating temporary self-signed CI keystore for workflow validation only. Not suitable for production distribution."
-            CI_KEYSTORE_PATH="$GITHUB_WORKSPACE/apps/teacher_mobile/android/app/ci-release-keystore.jks"
-            keytool -genkey -v -keystore "$CI_KEYSTORE_PATH" -alias k2-ci-release -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=FRS CI Release,O=KUCET,C=IN"
-            echo "KEYSTORE_PATH=$CI_KEYSTORE_PATH" >> $GITHUB_ENV
-            echo "KEYSTORE_PASSWORD=android" >> $GITHUB_ENV
-            echo "KEY_ALIAS=k2-ci-release" >> $GITHUB_ENV
-            echo "KEY_PASSWORD=android" >> $GITHUB_ENV
-          fi
+          : "${KEYSTORE_BASE64:?Missing release keystore}" "${KEYSTORE_PASSWORD:?Missing store password}"
+          : "${KEY_ALIAS:?Missing key alias}" "${KEY_PASSWORD:?Missing key password}"
+          install -m 600 /dev/null "$RUNNER_TEMP/upload-keystore.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload-keystore.jks"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/upload-keystore.jks" >> "$GITHUB_ENV"
 
       - name: Install Dependencies
         run: flutter pub get
@@ -191,80 +179,35 @@ jobs:
         env:
           PROD_API_URL: ${{ secrets.PROD_API_URL || 'https://api.frs.kucet.ac.in/api/v1' }}
           CLASS_PACK_PUBLIC_KEY_B64: ${{ secrets.CLASS_PACK_PUBLIC_KEY_B64 }}
-          STRICT_RELEASE_SIGNING: ${{ secrets.STRICT_RELEASE_SIGNING }}
-          REF_NAME: ${{ github.ref }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -z "$CLASS_PACK_PUBLIC_KEY_B64" ]; then
-            if [ "$STRICT_RELEASE_SIGNING" = "true" ] || [[ "$REF_NAME" == refs/tags/v* ]]; then
-              echo "::error::CLASS_PACK_PUBLIC_KEY_B64 secret is required for strict production APK builds (NEW-47)."
-              exit 1
-            fi
-            echo "::warning::CLASS_PACK_PUBLIC_KEY_B64 secret not set; release APK will fail closed until provisioned in CI secrets."
-          fi
-          DART_DEFINES=(--dart-define="API_URL=$PROD_API_URL")
-          if [ -n "$CLASS_PACK_PUBLIC_KEY_B64" ]; then
-            DART_DEFINES+=(--dart-define="CLASS_PACK_PUBLIC_KEY_B64=$CLASS_PACK_PUBLIC_KEY_B64")
-          fi
-          flutter build apk --release --android-skip-build-dependency-validation "${DART_DEFINES[@]}"
+          : "${CLASS_PACK_PUBLIC_KEY_B64:?Missing class pack verification key}"
+          flutter build apk --release --android-skip-build-dependency-validation \
+            --dart-define="API_URL=$PROD_API_URL" \
+            --dart-define="CLASS_PACK_PUBLIC_KEY_B64=$CLASS_PACK_PUBLIC_KEY_B64"
 
-      - name: Verify Signed Release APK & Certificate
+      - name: Verify institutional APK signer
         env:
           EXPECTED_SIGNER_SHA256: ${{ secrets.EXPECTED_SIGNER_SHA256 }}
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          APK_FILE="build/app/outputs/flutter-apk/app-release.apk"
-          if [ ! -f "$APK_FILE" ]; then
-            echo "::error::Release APK was not generated at $APK_FILE"
-            exit 1
-          fi
-          echo "Release APK generated successfully: $(ls -lh $APK_FILE)"
-
-          # Authoritative apksigner verification (v1, v2, v3, v4 schemes) (NEW-04, NEW-21)
-          APKSIGNER=$(find $ANDROID_HOME/build-tools -name apksigner 2>/dev/null | sort -V | tail -n 1)
-          if [ -z "$APKSIGNER" ] && command -v apksigner >/dev/null 2>&1; then
-            APKSIGNER=$(command -v apksigner)
-          fi
-
-          if [ -n "$APKSIGNER" ] && [ -x "$APKSIGNER" ]; then
-            echo "Executing apksigner verification ($APKSIGNER)..."
-            CERT_OUTPUT=$("$APKSIGNER" verify --verbose --print-certs "$APK_FILE")
-            echo "$CERT_OUTPUT"
-
-            # Verify institutional signer certificate fingerprint if configured
-            if [ -n "$EXPECTED_SIGNER_SHA256" ]; then
-              if echo "$CERT_OUTPUT" | grep -qi "$EXPECTED_SIGNER_SHA256"; then
-                echo "✓ Institutional certificate SHA-256 fingerprint matched."
-              else
-                echo "::error::Signer certificate fingerprint mismatch! Expected: $EXPECTED_SIGNER_SHA256"
-                exit 1
-              fi
-            fi
-          elif [ -n "$KEYSTORE_BASE64" ]; then
-            echo "::error::Official production releases require apksigner to verify signature integrity. keytool fallback is forbidden."
-            exit 1
-          else
-            echo "::warning::apksigner not found; inspect certificate via keytool for ephemeral CI validation."
-            keytool -printcert -jarfile "$APK_FILE"
-          fi
-
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "IS_OFFICIAL_RELEASE=true" >> $GITHUB_ENV
-            echo "ARTIFACT_NAME=frs-teacher-app-official-release" >> $GITHUB_ENV
-          else
-            echo "IS_OFFICIAL_RELEASE=false" >> $GITHUB_ENV
-            echo "ARTIFACT_NAME=frs-teacher-app-ci-test-build" >> $GITHUB_ENV
-            echo "::warning::Artifact is a non-distributable CI test build signed with ephemeral CI keys."
-          fi
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          certs=$("$apksigner" verify --verbose --print-certs "$apk")
+          actual=$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' <<< "$certs")
+          expected=${EXPECTED_SIGNER_SHA256//:/}
+          [[ "$expected" =~ ^[[:xdigit:]]{64}$ && "${actual,,}" == "${expected,,}" ]]
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
-          name: ${{ env.ARTIFACT_NAME || 'frs-teacher-app-ci-test-build' }}
+          name: frs-teacher-app-official-release
           path: apps/teacher_mobile/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 14
 
       - name: Publish Official Release APK to GitHub Release
-        if: env.IS_OFFICIAL_RELEASE == 'true' && startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -281,7 +224,7 @@ jobs:
   # ============================================================================
   deploy-to-host:
     name: Deploy to Production Host / Cloud Service (Conditional)
-    needs: [build-and-push-images]
+    needs: [build-and-push-images, build-android]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -289,23 +232,10 @@ jobs:
     timeout-minutes: 15
     if: github.ref == 'refs/heads/main'
     steps:
-      - name: Verify Same-Commit CI & Security Audit Gate
-        if: github.event_name == 'workflow_run'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
-          REPO: ${{ github.repository }}
-        run: |
-          echo "Verifying all checks on commit $TARGET_SHA before building/publishing..."
-          SEC_STATE=$(gh api "repos/$REPO/commits/$TARGET_SHA/check-runs" --jq '.check_runs[] | select(.name | test("Audit|CodeQL|Bandit|Supply Chain"; "i")) | .conclusion' | grep -vE '^(success|neutral|skipped)$' || true)
-          if [ -n "$SEC_STATE" ]; then
-            echo "::error::Commit $TARGET_SHA has non-passing security audit checks: $SEC_STATE"
-            exit 1
-          fi
-
       - name: Checkout Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.RELEASE_SHA }}
           persist-credentials: false
 
       - name: Trigger Deployment Webhook (Cloud Run / Railway / Render / Portainer)
@@ -333,7 +263,7 @@ jobs:
             echo "$HOST_SSH_KEY" > ~/.ssh/id_rsa
             chmod 600 ~/.ssh/id_rsa
             ssh-keyscan -H "$HOST_SSH_IP" >> ~/.ssh/known_hosts 2>/dev/null || true
-            ssh -o StrictHostKeyChecking=accept-new "${HOST_SSH_USER:-deploy}@$HOST_SSH_IP" "echo \"$GHCR_TOKEN\" | docker login ghcr.io -u \"$ACTOR\" --password-stdin && docker compose -f docker-compose.prod.yml pull backend-api vision-worker admin-console && docker compose -f docker-compose.prod.yml up -d --remove-orphans"
+            ssh -o StrictHostKeyChecking=accept-new "${HOST_SSH_USER:-deploy}@$HOST_SSH_IP" "echo \"$GHCR_TOKEN\" | docker login ghcr.io -u \"$ACTOR\" --password-stdin && export IMAGE_TAG=$RELEASE_SHA IMAGE_OWNER=${GITHUB_REPOSITORY_OWNER,,} && docker compose -f docker-compose.prod.yml pull backend-api vision-worker admin-console && docker compose -f docker-compose.prod.yml up -d --remove-orphans"
           else
             echo "HOST_SSH secrets not configured. Skipping SSH docker compose rollout."
           fi
@@ -349,7 +279,7 @@ jobs:
           echo "1. Container images pushed to ghcr.io/$REPO_OWNER"
           echo "2. Android APK compiled and archived in GitHub Artifacts"
           
-          if [ -z "$DEPLOY_WEBHOOK_URL" ] && [ -z "$HOST_SSH_IP" ]; then
+          if [ -z "$DEPLOY_WEBHOOK_URL" ] && { [ -z "$HOST_SSH_IP" ] || [ -z "$HOST_SSH_KEY" ]; }; then
             echo "### ⚠️ Deployment Rollout: SKIPPED (Unconfigured Remote Target)" >> $GITHUB_STEP_SUMMARY
             echo "Container images built and pushed to GHCR, and Android APK verified." >> $GITHUB_STEP_SUMMARY
             echo "However, neither DEPLOY_WEBHOOK_URL nor HOST_SSH_IP secrets exist in repository." >> $GITHUB_STEP_SUMMARY

@@ -45,13 +45,17 @@ def compute_roc_metrics(
     if len(genuine_scores) == 0 or len(impostor_scores) == 0:
         return {"error": "Insufficient comparison pairs"}
 
-    thresholds = np.linspace(-0.2, 0.9, 1101)
+    if not np.isfinite(genuine_scores).all() or not np.isfinite(impostor_scores).all():
+        raise ValueError("Non-finite similarity score")
+    # Evaluate every attainable empirical operating point, including reject-all.
+    scores = np.unique(np.concatenate((genuine_scores, impostor_scores))).astype(np.float64)
+    thresholds = np.append(scores, np.nextafter(scores[-1], np.inf))
     n_gen = len(genuine_scores)
     n_imp = len(impostor_scores)
 
     def _eval_curves(gen: np.ndarray, imp: np.ndarray):
-        tars = np.array([np.sum(gen >= tau) / len(gen) for tau in thresholds])
-        fars = np.array([np.sum(imp >= tau) / len(imp) for tau in thresholds])
+        tars = (len(gen) - np.searchsorted(np.sort(gen), thresholds)) / len(gen)
+        fars = (len(imp) - np.searchsorted(np.sort(imp), thresholds)) / len(imp)
         frr = 1.0 - tars
         eer_idx = np.argmin(np.abs(fars - frr))
         eer_val = float((fars[eer_idx] + frr[eer_idx]) / 2.0)
@@ -268,6 +272,9 @@ def benchmark_pipeline(
 
     metrics = compute_roc_metrics(gen_arr, imp_arr)
 
+    if "error" in metrics:
+        raise ValueError(metrics["error"])
+
     # Compute latency percentiles
     det_p50 = float(np.percentile(detection_latencies_ms, 50)) if detection_latencies_ms else 0.0
     det_p95 = float(np.percentile(detection_latencies_ms, 95)) if detection_latencies_ms else 0.0
@@ -281,12 +288,16 @@ def benchmark_pipeline(
         "benchmark_timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         "provenance": {
             "is_synthetic_simulation": is_synthetic,
-            "production_release_acceptable": not is_synthetic and len(student_dirs) > 0,
+            "production_release_acceptable": False,
+            "meets_v8_pair_count_minimum": (
+                not is_synthetic and len(gen_arr) >= 1500 and len(imp_arr) >= 50000
+            ),
             "dataset_path": str(dataset_dir),
             "notes": (
                 "Synthetic metric validation simulation only. NOT acceptable as institutional recognition evidence."
                 if is_synthetic else
-                f"Empirical evaluation against {len(student_dirs)} real classroom student directories."
+                f"Evaluated images from {len(student_dirs)} directories. Physical provenance, consent, "
+                "disjoint holdout and institutional approval require separate evidence."
             ),
         },
         "baseline_models": {

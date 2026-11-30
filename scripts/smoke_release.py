@@ -15,6 +15,7 @@ Executes an external smoke probe against a target deployment:
 import os
 import sys
 import argparse
+from urllib.parse import urlsplit
 import requests
 
 
@@ -25,13 +26,20 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
     print("=" * 60)
 
     clean_base = base_url.rstrip("/")
+    if is_production and urlsplit(clean_base).scheme != "https":
+        print("[FAIL] Production probes require an HTTPS origin.")
+        return False
     passed = True
 
     # 1. Liveness Probe
     try:
-        url = f"{clean_base}/health/liveness"
-        resp = requests.get(url, timeout=5)
-        if resp.status_code == 200 and resp.json().get("success"):
+        url = f"{clean_base}/api/v1/health/liveness"
+        resp = requests.get(url, timeout=5, allow_redirects=False)
+        payload = resp.json()
+        if is_production and not resp.headers.get("Strict-Transport-Security"):
+            print("[FAIL] Missing production HSTS header")
+            passed = False
+        if resp.status_code == 200 and payload.get("success") is True and payload.get("data", {}).get("status") == "ALIVE":
             print("[PASS] /health/liveness -> HTTP 200 (Alive)")
         else:
             print(f"[FAIL] /health/liveness -> HTTP {resp.status_code}: {resp.text}")
@@ -42,10 +50,19 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
 
     # 2. Readiness Probe
     try:
-        url = f"{clean_base}/health/readiness"
-        resp = requests.get(url, timeout=5)
-        if resp.status_code == 200:
-            data = resp.json().get("data", {})
+        url = f"{clean_base}/api/v1/health/readiness"
+        resp = requests.get(url, timeout=5, allow_redirects=False)
+        payload = resp.json()
+        data = payload.get("data", {})
+        production_ready = (
+            data.get("worker_heartbeat", {}).get("alive") is True
+            and data.get("model_registry", {}).get("detector_approved") is True
+            and data.get("model_registry", {}).get("recognizer_approved") is True
+        )
+        if (resp.status_code == 200 and payload.get("success") is True
+                and data.get("status") == "READY" and data.get("database") == "CONNECTED"
+                and data.get("models_runtime", {}).get("runtime_ready") is True
+                and (production_ready or not is_production)):
             print(f"[PASS] /health/readiness -> HTTP 200 (DB: {data.get('database')}, Models: {data.get('models_runtime', {}).get('runtime_ready')})")
         else:
             print(f"[FAIL] /health/readiness -> HTTP {resp.status_code}: {resp.text}")
@@ -57,7 +74,7 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
     # 3. Demo Route Unmount Verification (Blueprint R09)
     try:
         url = f"{clean_base}/api/v1/demo/models"
-        resp = requests.get(url, timeout=5)
+        resp = requests.get(url, timeout=5, allow_redirects=False)
         if is_production:
             if resp.status_code == 404:
                 print("[PASS] /api/v1/demo/models -> HTTP 404 (Safely unmounted in production)")
@@ -67,12 +84,13 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
         else:
             print(f"[INFO] /api/v1/demo/models -> HTTP {resp.status_code} (Active in non-production mode)")
     except Exception as exc:
-        print(f"[WARN] Demo route probe error: {exc}")
+        print(f"[FAIL] Demo route probe error: {exc}")
+        passed = False
 
     # 4. Metrics Probe
     try:
-        url = f"{clean_base}/health/metrics"
-        resp = requests.get(url, timeout=5)
+        url = f"{clean_base}/api/v1/health/metrics"
+        resp = requests.get(url, timeout=5, allow_redirects=False)
         if resp.status_code == 200 and "frs_uptime_seconds" in resp.text:
             print("[PASS] /health/metrics -> HTTP 200 (Prometheus metrics exposed)")
         else:
@@ -85,7 +103,7 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
     # 5. Auth Ingress Validation (Reject empty credentials)
     try:
         url = f"{clean_base}/api/v1/auth/login"
-        resp = requests.post(url, json={}, timeout=5)
+        resp = requests.post(url, json={}, timeout=5, allow_redirects=False)
         if resp.status_code in [400, 422]:
             print(f"[PASS] /api/v1/auth/login schema validation -> HTTP {resp.status_code} (Rejected empty credentials)")
         else:
