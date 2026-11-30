@@ -8,7 +8,7 @@ import hmac
 import math
 import json
 from typing import List, Optional
-from sqlalchemy import select, and_, or_, delete
+from sqlalchemy import select, and_, or_, delete, text
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.errors import BusinessRuleViolationError, PermissionDeniedError, ResourceNotFoundError
@@ -1262,11 +1262,68 @@ class AcademicService:
     # =========================================================================
 
     @staticmethod
+    def _validate_timetable_slot(db: Session, slot: TimetableSlot, offering: SubjectOffering) -> None:
+        from datetime import time
+
+        try:
+            start, end = (time.fromisoformat(value) for value in (slot.start_time, slot.end_time))
+            if any(value.tzinfo or value.second or value.microsecond for value in (start, end)) or start >= end:
+                raise ValueError
+        except ValueError:
+            raise BusinessRuleViolationError(
+                message="Enter a start and end time in HH:MM order.",
+                reason_code="INVALID_TIMETABLE_INTERVAL",
+            ) from None
+        slot.start_time, slot.end_time = (value.isoformat(timespec="minutes") for value in (start, end))
+        slot.room_code = slot.room_code.strip()
+        if not slot.room_code:
+            raise BusinessRuleViolationError(message="A classroom is required.", reason_code="INVALID_TIMETABLE_ROOM")
+        if not slot.is_active:
+            return
+
+        def cohorts(group_id, subject_offering):
+            if group_id is None:
+                return {subject_offering.primary_cohort_id}
+            return set(db.scalars(select(ClassGroupMemberCohort.cohort_id).where(
+                ClassGroupMemberCohort.group_id == group_id,
+            )))
+
+        if slot.class_group_id:
+            group = db.get(AuthorizedClassGroup, slot.class_group_id)
+            if group is None or group.offering_id != offering.id:
+                raise BusinessRuleViolationError(
+                    message="The joint class group must belong to the offering.",
+                    reason_code="CLASS_GROUP_MISMATCH",
+                )
+        candidate_cohorts = cohorts(slot.class_group_id, offering)
+        with db.no_autoflush:
+            conflicts = db.execute(select(TimetableSlot, SubjectOffering).join(
+                SubjectOffering, SubjectOffering.id == TimetableSlot.offering_id,
+            ).where(
+                TimetableSlot.is_active.is_(True),
+                TimetableSlot.day_of_week == slot.day_of_week,
+                SubjectOffering.term_id == offering.term_id,
+                TimetableSlot.id != slot.id if slot.id else True,
+            )).all()
+            for other, other_offering in conflicts:
+                if not (time.fromisoformat(other.start_time) < end and start < time.fromisoformat(other.end_time)):
+                    continue
+                if (other.faculty_id == slot.faculty_id
+                        or other.room_code.strip().casefold() == slot.room_code.casefold()
+                        or candidate_cohorts & cohorts(other.class_group_id, other_offering)):
+                    raise BusinessRuleViolationError(
+                        message="This time overlaps a timetable slot for the faculty, classroom, or cohort.",
+                        reason_code="TIMETABLE_CONFLICT",
+                    )
+
+    @staticmethod
     def create_timetable_slot(
         db: Session,
         data: TimetableSlotCreate,
         user: User,
     ) -> TimetableSlot:
+        if db.bind and db.bind.dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(16308, 1)"))
         offering = db.get(SubjectOffering, data.offering_id)
         if not offering:
             raise ResourceNotFoundError("SubjectOffering", data.offering_id)
@@ -1286,6 +1343,7 @@ class AcademicService:
             room_code=data.room_code,
             is_active=True,
         )
+        AcademicService._validate_timetable_slot(db, slot, offering)
         db.add(slot)
         db.commit()
         db.refresh(slot)
@@ -1318,6 +1376,8 @@ class AcademicService:
         data: TimetableSlotUpdate,
         user: User,
     ) -> TimetableSlot:
+        if db.bind and db.bind.dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(16308, 1)"))
         slot = db.get(TimetableSlot, slot_id)
         if not slot:
             raise ResourceNotFoundError("TimetableSlot", slot_id)
@@ -1338,6 +1398,10 @@ class AcademicService:
             slot.room_code = data.room_code
         if data.is_active is not None:
             slot.is_active = data.is_active
+        if offering is None:
+            raise ResourceNotFoundError("SubjectOffering", slot.offering_id)
+        with db.no_autoflush:
+            AcademicService._validate_timetable_slot(db, slot, offering)
         db.commit()
         db.refresh(slot)
         return slot

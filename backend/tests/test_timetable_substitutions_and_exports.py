@@ -216,3 +216,21 @@ def test_student_export_consent_corrections_export_and_health_disk(db_session: S
     res_metrics = client.get("/api/v1/health/metrics")
     assert res_metrics.status_code == 200
     assert "frs_storage_free_megabytes" in res_metrics.text
+
+
+def test_timetable_rejects_overlaps_and_allows_adjacent_slots(db_session, seed_data):
+    from app.core.errors import BusinessRuleViolationError
+
+    admin = seed_data["admin_user"]
+    slot = TimetableSlotCreate(
+        offering_id=seed_data["offering"].id, faculty_id=seed_data["faculty"].id,
+        day_of_week=0, start_time="09:00", end_time="10:00",
+    )
+    AcademicService.create_timetable_slot(db_session, slot, admin)
+    with pytest.raises(BusinessRuleViolationError, match="overlaps"):
+        AcademicService.create_timetable_slot(
+            db_session, slot.model_copy(update={"start_time": "09:30", "end_time": "10:30"}), admin,
+        )
+    AcademicService.create_timetable_slot(
+        db_session, slot.model_copy(update={"start_time": "10:00", "end_time": "11:00"}), admin,
+    )
