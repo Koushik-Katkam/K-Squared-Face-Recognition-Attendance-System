@@ -262,6 +262,25 @@ def test_post_commit_overrides_and_student_appeals(db_session: Session, seed_dat
     assert stats_map_after[students[1].id].attended_conducted_units == 1
     assert stats_map_after[students[1].id].attendance_percent == 100.0
 
+    from app.domain.enums import AppealStatus
+    from app.domain.models.attendance import AttendanceAppeal
+    from app.services.student_service import StudentService
+
+    appeal = AttendanceAppeal(
+        session_id=session.id, unit_id=u1.id, student_id=students[0].id,
+        reason="Request to review attendance", status=AppealStatus.PENDING,
+    )
+    db_session.add(appeal)
+    db_session.flush()
+    prior = CommitService.get_session_receipt(db_session, session.id, admin_user)
+    StudentService.review_appeal(
+        db_session, appeal.id, admin_user, True, "Reviewed supporting evidence", "corr-portal-appeal",
+    )
+    latest = CommitService.get_session_receipt(db_session, session.id, admin_user)
+    assert latest.parent_receipt_id == prior.id
+    assert latest.total_present_records == prior.total_present_records - 1
+    assert CommitService.verify_session_receipt(db_session, session.id, admin_user).is_valid
+
 
 def test_correction_authorization_and_invariants(db_session: Session, seed_data):
     """Verifies security & validation guards on attendance corrections."""

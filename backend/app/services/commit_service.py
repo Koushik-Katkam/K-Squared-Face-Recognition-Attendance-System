@@ -510,57 +510,9 @@ class CommitService:
         )
         db.flush()
 
-        # 7. Preserve existing CommitReceipt immutably and issue signed versioned correction receipt (NEW-58)
-        latest_receipt_stmt = (
-            select(CommitReceipt)
-            .where(CommitReceipt.session_id == session_id)
-            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
-            .limit(1)
-        )
-        latest_receipt = db.execute(latest_receipt_stmt).scalar_one_or_none()
-        if latest_receipt:
-            new_present = latest_receipt.total_present_records
-            new_absent = latest_receipt.total_absent_records
-            if previous_status == AttendanceStatus.PRESENT_CONFIRMED:
-                new_present = max(0, new_present - 1)
-            elif previous_status == AttendanceStatus.ABSENT_CONFIRMED:
-                new_absent = max(0, new_absent - 1)
-
-            if request.new_status == AttendanceStatus.PRESENT_CONFIRMED:
-                new_present += 1
-            elif request.new_status == AttendanceStatus.ABSENT_CONFIRMED:
-                new_absent += 1
-
-            next_version = (latest_receipt.receipt_version or 1) + 1
-            correction_key = f"correction-{uuid.uuid4()}"
-            correction_payload = CommitService.compute_receipt_payload(
-                session_id=session_id,
-                idempotency_key=correction_key,
-                user_id=user.id,
-                total_conducted=latest_receipt.total_conducted_units,
-                total_present=new_present,
-                total_absent=new_absent,
-                committed_at=now,
-                receipt_version=next_version,
-                parent_receipt_id=latest_receipt.id,
-            )
-            correction_receipt = CommitReceipt(
-                session_id=session_id,
-                idempotency_key=correction_key,
-                committed_by_user_id=user.id,
-                total_conducted_units=latest_receipt.total_conducted_units,
-                total_present_records=new_present,
-                total_absent_records=new_absent,
-                receipt_hash=CommitService.compute_receipt_signature(correction_payload),
-                receipt_version=next_version,
-                parent_receipt_id=latest_receipt.id,
-                model_version=latest_receipt.model_version,
-                calibration_threshold=latest_receipt.calibration_threshold,
-                committed_at=now,
-            )
-            db.add(correction_receipt)
-            db.flush()
-            audit_event.after_state = {**audit_event.after_state, "receipt_id": correction_receipt.id}
+        receipt_id = CommitService.issue_correction_receipt(db, session_id, user.id, now)
+        if receipt_id:
+            audit_event.after_state = {**audit_event.after_state, "receipt_id": receipt_id}
 
         db.add(audit_event)
         db.flush()
@@ -591,6 +543,57 @@ class CommitService:
             audit_event_id=audit_event.id,
             updated_at=now,
         )
+
+    @staticmethod
+    def issue_correction_receipt(db: Session, session_id: str, actor_id: str, now: datetime) -> str | None:
+        """Issue a signed successor after locking the session and updating its ledger."""
+        db.flush()
+        latest_receipt_stmt = (
+            select(CommitReceipt)
+            .where(CommitReceipt.session_id == session_id)
+            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
+            .limit(1)
+        )
+        latest_receipt = db.execute(latest_receipt_stmt).scalar_one_or_none()
+        if latest_receipt is None:
+            return None
+        counts = dict(db.execute(
+            select(AttendanceRecord.status, func.count(AttendanceRecord.id))
+            .where(AttendanceRecord.session_id == session_id)
+            .group_by(AttendanceRecord.status)
+        ).all())
+        new_present = counts.get(AttendanceStatus.PRESENT_CONFIRMED, 0)
+        new_absent = counts.get(AttendanceStatus.ABSENT_CONFIRMED, 0)
+        next_version = (latest_receipt.receipt_version or 1) + 1
+        correction_key = f"correction-{uuid.uuid4()}"
+        correction_payload = CommitService.compute_receipt_payload(
+            session_id=session_id,
+            idempotency_key=correction_key,
+            user_id=actor_id,
+            total_conducted=latest_receipt.total_conducted_units,
+            total_present=new_present,
+            total_absent=new_absent,
+            committed_at=now,
+            receipt_version=next_version,
+            parent_receipt_id=latest_receipt.id,
+        )
+        correction_receipt = CommitReceipt(
+            session_id=session_id,
+            idempotency_key=correction_key,
+            committed_by_user_id=actor_id,
+            total_conducted_units=latest_receipt.total_conducted_units,
+            total_present_records=new_present,
+            total_absent_records=new_absent,
+            receipt_hash=CommitService.compute_receipt_signature(correction_payload),
+            receipt_version=next_version,
+            parent_receipt_id=latest_receipt.id,
+            model_version=latest_receipt.model_version,
+            calibration_threshold=latest_receipt.calibration_threshold,
+            committed_at=now,
+        )
+        db.add(correction_receipt)
+        db.flush()
+        return correction_receipt.id
 
     @staticmethod
     def verify_session_receipt(
