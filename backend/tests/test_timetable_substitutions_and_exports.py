@@ -234,3 +234,39 @@ def test_timetable_rejects_overlaps_and_allows_adjacent_slots(db_session, seed_d
     AcademicService.create_timetable_slot(
         db_session, slot.model_copy(update={"start_time": "10:00", "end_time": "11:00"}), admin,
     )
+
+
+def test_semester_closure_and_reopening_are_audited(db_session, seed_data):
+    from sqlalchemy import select
+    from app.core.errors import BusinessRuleViolationError
+    from app.domain.enums import AuditAction
+    from app.domain.models.audit import AuditEvent
+    from app.schemas.academic import TermUpdate
+
+    offering = seed_data["offering"]
+    actor = seed_data["admin_user"]
+    with pytest.raises(PermissionDeniedError):
+        AcademicService.update_term(
+            db_session, offering.term_id, TermUpdate(is_active=False), actor, "term-test",
+        )
+    actor.role = UserRole.SUPER_ADMIN
+    with pytest.raises(BusinessRuleViolationError, match="reason is required"):
+        AcademicService.update_term(
+            db_session, offering.term_id, TermUpdate(is_active=False), actor, "term-test",
+        )
+    AcademicService.update_term(
+        db_session, offering.term_id,
+        TermUpdate(is_active=False, status_reason="Semester reconciliation complete"), actor, "term-test",
+    )
+    with pytest.raises(BusinessRuleViolationError, match="open semester"):
+        AcademicService.require_open_term(db_session, offering.id)
+    AcademicService.update_term(
+        db_session, offering.term_id,
+        TermUpdate(is_active=True, status_reason="Approved attendance correction"), actor, "term-test",
+    )
+    AcademicService.require_open_term(db_session, offering.id)
+    events = db_session.scalars(select(AuditEvent).where(
+        AuditEvent.action == AuditAction.TERM_STATUS_CHANGED,
+    )).all()
+    assert sorted(event.after_state["is_active"] for event in events) == [False, True]
+    assert all(event.actor_id == actor.id for event in events)

@@ -112,6 +112,7 @@ class AttendanceStatus(str, Enum):
 
 
 class AuditAction(str, Enum):
+    TERM_STATUS_CHANGED = "TERM_STATUS_CHANGED"
     SESSION_CREATED = "SESSION_CREATED"
     ROSTER_FROZEN = "ROSTER_FROZEN"
     FRAME_UPLOADED = "FRAME_UPLOADED"

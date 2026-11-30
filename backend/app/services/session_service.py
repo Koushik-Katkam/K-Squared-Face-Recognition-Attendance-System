@@ -40,6 +40,7 @@ class SessionService:
             class_group_id=data.class_group_id,
             check_date=session_date,
         )
+        AcademicService.require_open_term(db, data.offering_id)
         from app.domain.models.academic import TimetableException
         cancelled = db.execute(
             select(TimetableException).where(

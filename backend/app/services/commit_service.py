@@ -166,6 +166,8 @@ class CommitService:
             check_date=session.session_date,
         )
 
+        AcademicService.require_open_term(db, session.offering_id)
+
         # 3. State Machine Guardrail
         current_state_str = session.state.value if hasattr(session.state, "value") else str(session.state)
         finalized_val = SessionState.FINALIZED.value if hasattr(SessionState.FINALIZED, "value") else str(SessionState.FINALIZED)
@@ -412,6 +414,8 @@ class CommitService:
         if not session:
             raise ResourceNotFoundError(resource="AttendanceSession", identifier=session_id)
 
+        from app.services.academic_service import AcademicService
+
         # 1. Authorization Guard
         if user.role not in (UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER):
             faculty = db.execute(
@@ -422,7 +426,6 @@ class CommitService:
                     message="Only the conducting faculty member or an administrator may apply attendance corrections.",
                     reason_code="FACULTY_MISMATCH",
                 )
-            from app.services.academic_service import AcademicService
             AcademicService.verify_faculty_assignment(
                 db=db,
                 faculty_id=faculty.id,
@@ -430,6 +433,8 @@ class CommitService:
                 class_group_id=session.class_group_id,
                 check_date=session.session_date,
             )
+
+        AcademicService.require_open_term(db, session.offering_id)
 
         # 2. State Guard
         curr_state_val = session.state.value if hasattr(session.state, "value") else str(session.state)

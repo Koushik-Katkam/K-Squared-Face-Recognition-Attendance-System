@@ -796,18 +796,62 @@ class AcademicService:
         return ay
 
     @staticmethod
-    def update_term(db: Session, term_id: str, data: TermUpdate) -> Term:
-        term = db.get(Term, term_id)
+    def _lock_term(db: Session, term_id: str, *, exclusive: bool) -> None:
+        if db.get_bind().dialect.name == "postgresql":
+            statement = (
+                "SELECT pg_advisory_xact_lock(16308, hashtext(:term_id))" if exclusive
+                else "SELECT pg_advisory_xact_lock_shared(16308, hashtext(:term_id))"
+            )
+            db.execute(text(statement), {"term_id": term_id})
+
+    @staticmethod
+    def require_open_term(db: Session, offering_id: str) -> None:
+        term_id = db.scalar(select(SubjectOffering.term_id).where(SubjectOffering.id == offering_id))
+        if term_id is None:
+            raise ResourceNotFoundError("SubjectOffering", offering_id)
+        AcademicService._lock_term(db, term_id, exclusive=False)
+        if db.scalar(select(Term.is_active).where(Term.id == term_id)) is not True:
+            raise BusinessRuleViolationError(
+                message="Attendance changes require an open semester.",
+                reason_code="TERM_CLOSED",
+            )
+
+    @staticmethod
+    def update_term(
+        db: Session, term_id: str, data: TermUpdate, actor: User, correlation_id: str,
+    ) -> Term:
+        if actor.role != UserRole.SUPER_ADMIN:
+            raise PermissionDeniedError(message="Only a super admin may edit a semester.")
+        AcademicService._lock_term(db, term_id, exclusive=True)
+        term = db.get(Term, term_id, populate_existing=True)
         if not term:
             raise ResourceNotFoundError(resource="Term", identifier=term_id)
-        if data.term_type is not None:
-            term.term_type = data.term_type
-        if data.start_date is not None:
-            term.start_date = data.start_date
-        if data.end_date is not None:
-            term.end_date = data.end_date
-        if data.is_active is not None:
+        start_date = data.start_date or term.start_date
+        end_date = data.end_date or term.end_date
+        if start_date > end_date:
+            raise BusinessRuleViolationError(
+                message="The semester end date must be on or after its start date.",
+                reason_code="INVALID_TERM_DATES",
+            )
+        if data.is_active is not None and data.is_active != term.is_active:
+            reason = (data.status_reason or "").strip()
+            if len(reason) < 5:
+                raise BusinessRuleViolationError(
+                    message="A reason is required to close or reopen a semester.",
+                    reason_code="TERM_STATUS_REASON_REQUIRED",
+                )
+            db.add(AuditEvent(
+                actor_id=actor.id,
+                action=AuditAction.TERM_STATUS_CHANGED,
+                reason=reason,
+                before_state={"term_id": term.id, "is_active": term.is_active},
+                after_state={"term_id": term.id, "is_active": data.is_active},
+                correlation_id=correlation_id,
+            ))
             term.is_active = data.is_active
+        term.term_type = data.term_type or term.term_type
+        term.start_date = start_date
+        term.end_date = end_date
         db.flush()
         return term
 

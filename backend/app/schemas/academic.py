@@ -74,6 +74,7 @@ class TermCreate(BaseModel):
 
 
 class TermUpdate(BaseModel):
+    status_reason: Optional[str] = Field(None, min_length=5, max_length=255)
     term_type: Optional[AcademicTerm] = None
     start_date: Optional[date] = None
     end_date: Optional[date] = None

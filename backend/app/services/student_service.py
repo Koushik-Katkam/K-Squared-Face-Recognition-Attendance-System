@@ -403,6 +403,15 @@ class StudentService:
                     reason_code="DEPARTMENT_ACCESS_RESTRICTED",
                 )
 
+        if approved:
+            from app.services.academic_service import AcademicService
+            from app.domain.models.session import AttendanceSession
+
+            attendance_session = db.get(AttendanceSession, appeal.session_id)
+            if not attendance_session:
+                raise ResourceNotFoundError("AttendanceSession", appeal.session_id)
+            AcademicService.require_open_term(db, attendance_session.offering_id)
+
         appeal.status = AppealStatus.APPROVED if approved else AppealStatus.REJECTED
         appeal.review_notes = review_notes
         appeal.reviewed_by_user_id = reviewer.id

@@ -527,7 +527,7 @@ def update_term(
     admin_user=Depends(require_roles([UserRole.SUPER_ADMIN])),
     correlation_id: str = Depends(get_correlation_id),
 ):
-    term = AcademicService.update_term(db, term_id, data)
+    term = AcademicService.update_term(db, term_id, data, admin_user, correlation_id)
     return ResponseEnvelope(data=TermResponse.model_validate(term), correlation_id=correlation_id)
 
 
