@@ -4,8 +4,6 @@ Validates database persistence, vector dimensionality, L2 normalization,
 pairwise identity separability, and JSON cache integrity for all enrolled students.
 """
 
-import json
-from pathlib import Path
 import numpy as np
 import pytest
 from sqlalchemy import select
@@ -67,20 +65,21 @@ def test_finetuned_embeddings_strict_l2_normalization(finetuned_profiles):
         assert np.isclose(norm, 1.0, atol=1e-3), f"Vector for {roll} not unit normalized: ||v|| = {norm:.6f}"
 
 
-def test_finetuned_json_cache_integrity():
-    """Verify that test fixture finetuned_synthetic_embeddings.json exists and has valid synthetic entries."""
-    json_path = Path(__file__).resolve().parent / "fixtures" / "finetuned_synthetic_embeddings.json"
-    assert json_path.exists(), f"Missing fixture file: {json_path}"
-    with open(json_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    assert "profiles" in data
-    profiles = data["profiles"]
-    assert len(profiles) >= 49, f"Expected 49 entries in JSON cache profiles, found {len(profiles)}"
-    sample = profiles[0]
-    assert "roll_number" in sample
-    assert "full_name" in sample
-    assert "vector" in sample
-    assert len(sample["vector"]) == EXPECTED_DIM
+def test_synthetic_profile_vector_round_trip(db_session, seed_data):
+    """Check JSON persistence with a generated vector and a transaction-local student."""
+    vector = np.random.default_rng(42).normal(size=EXPECTED_DIM)
+    vector /= np.linalg.norm(vector)
+    profile = EnrollmentProfile(
+        student_id=seed_data["students"][0].id,
+        model_artifact_id=EXPECTED_ARTIFACT_ID,
+        embedding_namespace=EXPECTED_NAMESPACE,
+        embedding_dimension=EXPECTED_DIM,
+        vector_data=vector.tolist(),
+    )
+    db_session.add(profile)
+    db_session.flush()
+    db_session.refresh(profile)
+    np.testing.assert_allclose(profile.vector_data, vector)
 
 
 def test_finetuned_pairwise_separability(finetuned_profiles):

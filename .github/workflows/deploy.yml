@@ -1,9 +1,8 @@
 name: K² FRS CD Deployment Pipeline
 
 on:
-  workflow_run:
-    workflows: ["K² FRS CI Pipeline"]
-    types: [completed]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -14,22 +13,22 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RELEASE_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  RELEASE_SHA: ${{ github.sha }}
 
 jobs:
   release-gate:
     name: Verify CI and security for release commit
     if: >-
       (github.event_name == 'workflow_dispatch' &&
-       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.event == 'push' &&
-       github.event.workflow_run.head_branch == 'main' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+       (github.ref == 'refs/heads/main' || (github.ref_protected && startsWith(github.ref, 'refs/tags/v')))) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
       actions: read
+      contents: read
+      checks: read
+      statuses: read
     steps:
       - name: Require successful main push workflows for the exact source commit
         env:
@@ -37,7 +36,12 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           for workflow in ci.yml security.yml; do
-            run_id=$(gh api "repos/$REPO/actions/workflows/$workflow/runs?head_sha=$RELEASE_SHA&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].id // empty')
+            # The push also schedules CI and security; registration can lag this job.
+            for attempt in {1..12}; do
+              run_id=$(gh api "repos/$REPO/actions/workflows/$workflow/runs?head_sha=$RELEASE_SHA&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].id // empty')
+              if [ -n "$run_id" ]; then break; fi
+              sleep 5
+            done
             if [ -z "$run_id" ]; then
               echo "::error::Missing $workflow run for $RELEASE_SHA"
               exit 1
@@ -51,6 +55,18 @@ jobs:
               esac
             done
           done
+
+      - name: Checkout verified source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.RELEASE_SHA }}
+          persist-credentials: false
+
+      - name: Enforce required checks including configured SonarCloud and Socket contexts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ADDITIONAL_REQUIRED_CHECKS: ${{ vars.RELEASE_REQUIRED_CHECKS }}
+        run: python3 scripts/verify_release_checks.py
 
   # ============================================================================
   # 1. Publish Container Images to GitHub Container Registry (GHCR)
@@ -81,10 +97,12 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Compute Lowercase Image Namespace
+        id: image
         env:
           REPO_OWNER: ${{ github.repository_owner }}
         run: |
-          echo "IMAGE_OWNER=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+          [[ "$REPO_OWNER" =~ ^[a-zA-Z0-9-]+$ ]]
+          echo "owner=${REPO_OWNER,,}" >> "$GITHUB_OUTPUT"
 
       - name: Setup Python
         uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
@@ -102,8 +120,8 @@ jobs:
           file: ./backend/Dockerfile
           push: true
           tags: |
-            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-backend-api:latest
-            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-backend-api:${{ env.RELEASE_SHA }}
+            ghcr.io/${{ steps.image.outputs.owner }}/k-squared-backend-api:latest
+            ghcr.io/${{ steps.image.outputs.owner }}/k-squared-backend-api:${{ env.RELEASE_SHA }}
 
       # Build & Push Vision Worker
       - name: Build & Push Vision Worker Image
@@ -113,8 +131,8 @@ jobs:
           file: ./backend/Dockerfile.worker
           push: true
           tags: |
-            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-vision-worker:latest
-            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-vision-worker:${{ env.RELEASE_SHA }}
+            ghcr.io/${{ steps.image.outputs.owner }}/k-squared-vision-worker:latest
+            ghcr.io/${{ steps.image.outputs.owner }}/k-squared-vision-worker:${{ env.RELEASE_SHA }}
 
       # Build & Push Admin Console
       - name: Build & Push Admin Console Web Image
@@ -124,8 +142,8 @@ jobs:
           file: ./apps/admin_console/Dockerfile
           push: true
           tags: |
-            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-admin-console:latest
-            ghcr.io/${{ env.IMAGE_OWNER }}/k-squared-admin-console:${{ env.RELEASE_SHA }}
+            ghcr.io/${{ steps.image.outputs.owner }}/k-squared-admin-console:latest
+            ghcr.io/${{ steps.image.outputs.owner }}/k-squared-admin-console:${{ env.RELEASE_SHA }}
 
   # ============================================================================
   # 2. Build Android APK Release Artifact
@@ -135,7 +153,7 @@ jobs:
     needs: release-gate
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     timeout-minutes: 20
     defaults:
       run:
@@ -170,7 +188,6 @@ jobs:
           : "${KEY_ALIAS:?Missing key alias}" "${KEY_PASSWORD:?Missing key password}"
           install -m 600 /dev/null "$RUNNER_TEMP/upload-keystore.jks"
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload-keystore.jks"
-          echo "KEYSTORE_PATH=$RUNNER_TEMP/upload-keystore.jks" >> "$GITHUB_ENV"
 
       - name: Install Dependencies
         run: flutter pub get
@@ -178,13 +195,14 @@ jobs:
       - name: Build Release APK
         env:
           PROD_API_URL: ${{ secrets.PROD_API_URL || 'https://api.frs.kucet.ac.in/api/v1' }}
+          KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
           CLASS_PACK_PUBLIC_KEY_B64: ${{ secrets.CLASS_PACK_PUBLIC_KEY_B64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           : "${CLASS_PACK_PUBLIC_KEY_B64:?Missing class pack verification key}"
-          flutter build apk --release --android-skip-build-dependency-validation \
+          flutter build apk --release \
             --dart-define="API_URL=$PROD_API_URL" \
             --dart-define="CLASS_PACK_PUBLIC_KEY_B64=$CLASS_PACK_PUBLIC_KEY_B64"
 
@@ -206,18 +224,21 @@ jobs:
           path: apps/teacher_mobile/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 14
 
-      - name: Publish Official Release APK to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-apk:
+    name: Publish verified APK to tagged release
+    needs: build-android
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish signed artifact from this run
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG_NAME="${GITHUB_REF#refs/tags/}"
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            echo "Publishing official institutional APK to GitHub Release $TAG_NAME..."
-            gh release upload "$TAG_NAME" build/app/outputs/flutter-apk/app-release.apk#frs-teacher-app-$TAG_NAME.apk --clobber
-          else
-            echo "Release $TAG_NAME does not exist. Skipping GitHub release asset upload."
-          fi
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name frs-teacher-app-official-release
+          gh release upload "$GITHUB_REF_NAME" "app-release.apk#frs-teacher-app-$GITHUB_REF_NAME.apk" --repo "$GITHUB_REPOSITORY" --clobber
 
   # ============================================================================
   # 3. Deploy Live Stack to Target Host / Cloud Infrastructure
