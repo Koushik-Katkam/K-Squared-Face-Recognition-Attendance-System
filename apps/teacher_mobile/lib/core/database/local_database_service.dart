@@ -469,9 +469,18 @@ class LocalDatabaseService {
   }
 
   /// Removes a downloaded class pack from the local database.
-  Future<void> removePack(String packId) async {
+  Future<void> removePack(String packId, {String? expectedOwner}) async {
+    final owner = expectedOwner ?? _activeAccountId;
+    if (owner == null || owner != _activeAccountId) {
+      throw StateError('The active account changed before the class pack could be removed.');
+    }
     final database = db;
     await database.transaction((txn) async {
+      final matching = await txn.query(
+        'class_packs', columns: ['id'], where: 'id = ? AND owner_account_id = ?',
+        whereArgs: [packId, owner], limit: 1,
+      );
+      if (matching.isEmpty) return;
       await txn.delete('student_embeddings', where: 'pack_id = ?', whereArgs: [packId]);
       await txn.delete('enrolled_students', where: 'pack_id = ?', whereArgs: [packId]);
       await txn.update(
@@ -480,8 +489,8 @@ class LocalDatabaseService {
           'is_downloaded': 0,
           'downloaded_at': null,
         },
-        where: 'id = ?',
-        whereArgs: [packId],
+        where: 'id = ? AND owner_account_id = ?',
+        whereArgs: [packId, owner],
       );
     });
   }

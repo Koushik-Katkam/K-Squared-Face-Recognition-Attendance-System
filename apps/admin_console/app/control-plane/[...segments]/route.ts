@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { NextRequest, NextResponse } from "next/server";
 
 const SESSION_COOKIE = "frs_web_session";
@@ -45,6 +46,11 @@ async function proxy(request: NextRequest, context: { params: Promise<{ segments
   for (const name of ["content-type", "accept", "last-event-id", "range"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
+  }
+  // Caddy overwrites this header and the production Next.js port is loopback-only.
+  const clientIp = request.headers.get("x-real-ip");
+  if (process.env.FRS_WEB_TRUST_PROXY === "true" && clientIp && isIP(clientIp)) {
+    headers.set("x-forwarded-for", clientIp);
   }
   const token = request.cookies.get(SESSION_COOKIE)?.value;
   const usesStreamTicket = path === "events/stream" && target.searchParams.has("ticket");

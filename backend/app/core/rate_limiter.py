@@ -7,6 +7,7 @@ Conforms to Checklist Section 6, 11, and 31.
 
 import time
 from collections import defaultdict
+from threading import Lock
 from typing import Dict, List, Tuple
 from fastapi import Request, status
 from fastapi.responses import JSONResponse
@@ -24,7 +25,8 @@ class SlidingWindowRateLimiter:
         self.burst_limit = burst_limit
         # Storage: ip -> list of float timestamps
         self._history: Dict[str, List[float]] = defaultdict(list)
-        self._last_cleanup = time.time()
+        self._last_cleanup = time.monotonic()
+        self._lock = Lock()
 
     def _cleanup_old_entries(self, now: float):
         """Purge entries older than 60 seconds every 30 seconds."""
@@ -41,7 +43,11 @@ class SlidingWindowRateLimiter:
         Check if an IP has exceeded rate thresholds.
         Returns: (is_limited: bool, retry_after_seconds: int)
         """
-        now = time.time()
+        with self._lock:
+            return self._record_attempt(ip)
+
+    def _record_attempt(self, ip: str) -> Tuple[bool, int]:
+        now = time.monotonic()
         self._cleanup_old_entries(now)
 
         window_start = now - 60.0
@@ -66,10 +72,6 @@ class SlidingWindowRateLimiter:
         return False, 0
 
 
-# Global instance
-rate_limiter = SlidingWindowRateLimiter(requests_per_minute=240, burst_limit=50)
-
-
 async def rate_limiting_middleware(request: Request, call_next):
     # Exempt internal health and documentation routes
     path = request.url.path
@@ -84,14 +86,16 @@ async def rate_limiting_middleware(request: Request, call_next):
         return await call_next(request)
 
     client_ip = request.client.host if request.client else "127.0.0.1"
-    limited, retry_after = rate_limiter.is_rate_limited(client_ip)
+    limited, retry_after = request.app.state.api_rate_limiter.is_rate_limited(client_ip)
+    if not limited and request.method == "POST" and path.rstrip("/").endswith(("/auth/login", "/auth/firebase")):
+        limited, retry_after = request.app.state.login_ip_limiter.is_rate_limited(client_ip)
 
     if limited:
         corr_id = getattr(request.state, "correlation_id", "rate-limit")
         envelope = ErrorEnvelope(
             error=ErrorDetail(
                 code="TOO_MANY_REQUESTS",
-                message=f"Rate limit exceeded. Too many requests from client {client_ip}.",
+                message="Too many requests. Retry after the indicated interval.",
                 reason_code="RATE_LIMIT_EXCEEDED",
                 details={"retry_after_seconds": retry_after},
             ),

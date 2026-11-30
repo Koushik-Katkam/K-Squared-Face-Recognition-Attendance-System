@@ -2,8 +2,8 @@
 K² FRS — Authentication & User Contracts.
 """
 
-from typing import Optional
-from pydantic import BaseModel, ConfigDict, EmailStr
+from typing import Annotated, Optional
+from pydantic import BaseModel, ConfigDict, EmailStr, StringConstraints
 from app.domain.enums import UserRole
 
 
@@ -63,3 +63,7 @@ class FacultyProfileResponse(BaseModel):
     employee_id: str
     full_name: str
     department_id: str
+
+
+class RevokeUserSessionsRequest(BaseModel):
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=255)]

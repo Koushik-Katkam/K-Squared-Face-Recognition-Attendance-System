@@ -62,6 +62,7 @@ class Settings(BaseSettings):
         description="Cryptographic secret key for signing JWT tokens",
     )
     ALGORITHM: str = "HS256"
+    JWT_AUDIENCE: str = "frs-control-plane"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 
     # Persistence Store (Authoritative PostgreSQL in production; SQLite in dev/test)
@@ -72,6 +73,8 @@ class Settings(BaseSettings):
     DATABASE_POOL_SIZE: int = 20
     DATABASE_MAX_OVERFLOW: int = 10
     DATABASE_TIMEOUT_SECONDS: int = 30
+    DATABASE_CONNECT_TIMEOUT_SECONDS: int = Field(default=5, ge=1)
+    DATABASE_STATEMENT_TIMEOUT_MS: int = Field(default=60_000, ge=0)
     DATABASE_POOL_RECYCLE: int = 1800
     DATABASE_POOL_PRE_PING: bool = True
 

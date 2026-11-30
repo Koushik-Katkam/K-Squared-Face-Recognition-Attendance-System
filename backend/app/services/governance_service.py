@@ -20,7 +20,7 @@ from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubm
 from app.domain.models.session import AttendanceSession
 from app.domain.models.capture import CaptureBatch, Frame
 from app.domain.models.audit import AuditEvent
-from app.services.consent_service import consenting_students, record_consent
+from app.services.consent_service import consenting_students, lock_consent_revisions, record_consent
 from app.schemas.governance import (
     PurgeRequest,
     PurgeResponse,
@@ -355,14 +355,11 @@ class GovernanceService:
                     reason_code="STUDENT_OWNERSHIP_REQUIRED",
                 )
 
-            if user.student_id is None:
-                user.student_id = student.id
-                db.flush()
-
         if user.role in (UserRole.ADMIN, UserRole.FACULTY) and (
             not user.department_id or student.cohort.department_id != user.department_id
         ):
             raise PermissionDeniedError(message="Consent is outside your department.", reason_code="DEPARTMENT_ACCESS_RESTRICTED")
+        lock_consent_revisions(db, {student.id}, exclusive=True)
         db.execute(select(Student.id).where(Student.id == student.id).with_for_update()).scalar_one()
         profiles_stmt = select(EnrollmentProfile).where(
             EnrollmentProfile.student_id == request.student_id

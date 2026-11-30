@@ -1,5 +1,5 @@
 """Authoritative individual consent history for classroom recognition."""
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.domain.models.student import BiometricConsentRevision as Consent, Student
@@ -26,7 +26,20 @@ def consenting_students():
     ).with_only_columns(Consent.student_id)
 
 
+def lock_consent_revisions(db: Session, student_ids: set[str], *, exclusive: bool) -> None:
+    """Serialize publishing recognition evidence against consent changes."""
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    statement = (
+        "SELECT pg_advisory_xact_lock(16309, hashtext(:student_id))" if exclusive
+        else "SELECT pg_advisory_xact_lock_shared(16309, hashtext(:student_id))"
+    )
+    for student_id in sorted(student_ids):
+        db.execute(text(statement), {"student_id": student_id})
+
+
 def record_consent(db: Session, student_id: str, granted: bool, actor_id: str, source: str):
+    lock_consent_revisions(db, {student_id}, exclusive=True)
     # Serialize grants and withdrawals under the same stable student row, including the first revision.
     db.execute(select(Student.id).where(Student.id == student_id).with_for_update()).scalar_one()
     previous = db.scalar(select(func.max(Consent.revision)).where(Consent.student_id == student_id))

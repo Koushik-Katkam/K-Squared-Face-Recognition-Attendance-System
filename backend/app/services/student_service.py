@@ -41,15 +41,12 @@ class StudentService:
             ).scalar_one_or_none()
 
         # 2. Institutional email exact match
-        if not student and user.email:
+        if not user.student_id and user.email:
             student = db.execute(
                 select(Student)
                 .options(selectinload(Student.cohort))
                 .where(Student.institutional_email == user.email)
             ).scalar_one_or_none()
-            if student and not user.student_id:
-                user.student_id = student.id
-                db.flush()
 
         if not student:
             raise ResourceNotFoundError(

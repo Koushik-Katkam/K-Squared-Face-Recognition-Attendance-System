@@ -171,6 +171,7 @@ services:
     environment:
       NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
       BACKEND_INTERNAL_URL: http://backend-api:8000
+      FRS_WEB_TRUST_PROXY: "true"
       NODE_ENV: production
       PORT: 3000
     ports:

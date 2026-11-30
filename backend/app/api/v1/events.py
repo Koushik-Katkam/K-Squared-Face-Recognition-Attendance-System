@@ -68,6 +68,9 @@ def _resolve_sse_user(
             reason_code="SSE_TICKET_REQUIRED",
         )
 
+    if not require_sse_ticket and payload.get("purpose") != "access":
+        raise AuthenticationError("An API access token is required.", reason_code="INVALID_TOKEN_PURPOSE")
+
     user_id = payload.get("user_id") or payload.get("sub")
     email = payload.get("email")
 

@@ -2,9 +2,13 @@
 K² FRS — Authentication Endpoints.
 """
 
-from fastapi import APIRouter, Depends, status
+import hashlib
+import hmac
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 from app.api.dependencies import get_current_user, get_correlation_id, require_roles
+from app.core.config import settings
 from app.core.database import get_db
 from app.domain.enums import UserRole
 from app.domain.models.academic import User
@@ -15,6 +19,7 @@ from app.schemas.auth import (
     FirebaseLoginRequest,
     UserStatusUpdateRequest,
     ChangePasswordRequest,
+    RevokeUserSessionsRequest,
 )
 from app.schemas.common import ResponseEnvelope
 from app.services.auth_service import AuthService
@@ -25,10 +30,21 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 @router.post("/login", response_model=ResponseEnvelope[TokenResponse])
 def login(
     creds: LoginRequest,
+    request: Request,
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """Issues scoped JWT token for faculty or administrator."""
+    account_key = hmac.new(
+        settings.SECRET_KEY.encode(), creds.email.casefold().encode(), hashlib.sha256,
+    ).hexdigest()
+    limited, retry_after = request.app.state.login_account_limiter.is_rate_limited(account_key)
+    if limited:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many sign-in attempts. Try again shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
     token = AuthService.authenticate_user(db, creds)
     return ResponseEnvelope(data=token, correlation_id=correlation_id)
 
@@ -102,5 +118,18 @@ def update_user_status(
         is_active=req.is_active,
         actor=current_user,
         reason=req.reason,
+        correlation_id=correlation_id,
     )
     return ResponseEnvelope(data=UserResponse.model_validate(updated), correlation_id=correlation_id)
+
+
+@router.post("/users/{user_id}/revoke-sessions", response_model=ResponseEnvelope[dict])
+def revoke_user_sessions(
+    user_id: str,
+    req: RevokeUserSessionsRequest,
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    AuthService.revoke_account_sessions(db, user_id, current_user, req.reason, correlation_id)
+    return ResponseEnvelope(data={"user_id": user_id, "revoked": True}, correlation_id=correlation_id)

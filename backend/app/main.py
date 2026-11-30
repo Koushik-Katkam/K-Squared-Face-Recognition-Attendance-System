@@ -21,7 +21,7 @@ from app.core.config import settings
 from app.core.database import engine, Base, SessionLocal
 from app.core.errors import AppBaseException
 from app.core.logging import setup_logging
-from app.core.rate_limiter import rate_limiting_middleware
+from app.core.rate_limiter import SlidingWindowRateLimiter, rate_limiting_middleware
 from app.schemas.common import ErrorEnvelope, ErrorDetail
 from app.services.event_broadcaster import broadcaster
 
@@ -129,6 +129,9 @@ def create_application() -> FastAPI:
         return response
 
     # 3. Rate Limiting Middleware (Checklist Section 6 & 11)
+    app.state.api_rate_limiter = SlidingWindowRateLimiter(requests_per_minute=240, burst_limit=50)
+    app.state.login_ip_limiter = SlidingWindowRateLimiter(requests_per_minute=30, burst_limit=10)
+    app.state.login_account_limiter = SlidingWindowRateLimiter(requests_per_minute=8, burst_limit=4)
     app.middleware("http")(rate_limiting_middleware)
 
     # 4. Ingress Payload Size & Media Type Guardrail Middleware (Checklist Controls 28-N006 & 28-B031)
@@ -257,7 +260,10 @@ def create_application() -> FastAPI:
             ),
             correlation_id=corr_id,
         )
-        return _create_error_response(request, exc.status_code, envelope)
+        response = _create_error_response(request, exc.status_code, envelope)
+        if exc.headers:
+            response.headers.update(exc.headers)
+        return response
 
     @app.exception_handler(ValueError)
     async def value_error_handler(request: Request, exc: ValueError):
@@ -281,7 +287,10 @@ def create_application() -> FastAPI:
                 code="VALIDATION_ERROR",
                 message="Request body or query parameters failed schema validation.",
                 reason_code="SCHEMA_VALIDATION_FAILED",
-                details={"errors": exc.errors()},
+                details={"errors": [
+                    {field: error[field] for field in ("loc", "msg", "type") if field in error}
+                    for error in exc.errors()
+                ]},
             ),
             correlation_id=corr_id,
         )

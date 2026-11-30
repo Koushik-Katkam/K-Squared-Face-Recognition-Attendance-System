@@ -46,9 +46,9 @@ def get_current_user(
             reason_code="SESSION_TOKEN_REQUIRED",
         )
 
-    if payload.get("purpose") == "sse_ticket":
+    if payload.get("purpose") != "access":
         raise AuthenticationError(
-            "Single-purpose SSE tickets cannot be used as general API Bearer tokens.",
+            "This token is not an API access token.",
             reason_code="INVALID_TOKEN_PURPOSE",
         )
 
@@ -106,7 +106,7 @@ def get_optional_current_user(
         payload = decode_access_token(auth.credentials)
         if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
             return None
-        if payload.get("purpose") == "sse_ticket":
+        if payload.get("purpose") != "access":
             return None
 
         user_id = payload.get("user_id") or payload.get("sub")

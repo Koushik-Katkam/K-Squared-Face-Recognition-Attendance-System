@@ -5,6 +5,7 @@ Supports PostgreSQL (Production) and SQLite (Development & Deterministic Testing
 
 from typing import Generator, Optional
 from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
 from app.core.config import settings
 
@@ -18,7 +19,8 @@ class Base(DeclarativeBase):
 def build_engine(database_url: str, **custom_kwargs):
     """Builds a SQLAlchemy engine with dialect-specific pooling configuration."""
     kwargs = {"echo": settings.DEBUG}
-    if "sqlite" in database_url:
+    url = make_url(database_url)
+    if url.get_backend_name() == "sqlite":
         kwargs["connect_args"] = {"check_same_thread": False}
         if database_url in ("sqlite://", "sqlite:///:memory:"):
             from sqlalchemy.pool import StaticPool
@@ -29,6 +31,13 @@ def build_engine(database_url: str, **custom_kwargs):
         kwargs["pool_timeout"] = settings.DATABASE_TIMEOUT_SECONDS
         kwargs["pool_recycle"] = settings.DATABASE_POOL_RECYCLE
         kwargs["pool_pre_ping"] = settings.DATABASE_POOL_PRE_PING
+    if url.get_driver_name() in {"psycopg2", "psycopg"}:
+        connect_args = dict(custom_kwargs.pop("connect_args", {}))
+        connect_args.setdefault("connect_timeout", settings.DATABASE_CONNECT_TIMEOUT_SECONDS)
+        options = connect_args.get("options", url.query.get("options", ""))
+        timeout = settings.DATABASE_STATEMENT_TIMEOUT_MS
+        connect_args["options"] = f"{options} -c statement_timeout={timeout}".strip()
+        kwargs["connect_args"] = connect_args
     kwargs.update(custom_kwargs)
     return create_engine(database_url, **kwargs)
 

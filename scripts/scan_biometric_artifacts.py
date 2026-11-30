@@ -1,5 +1,6 @@
 """Check Git tree contents for biometric artifacts without logging student data."""
 
+import argparse
 import hashlib
 import json
 from pathlib import PurePosixPath
@@ -35,30 +36,55 @@ def contains_template(node):
     return False
 
 
-def main(revision):
+def scan_tree(revision, blob_results, reported):
     entries = subprocess.check_output(["git", "ls-tree", "-rlz", revision]).split(b"\0")
-    hits = 0
     for entry in filter(None, entries):
         metadata, path_bytes = entry.split(b"\t", 1)
         _, kind, oid, size = metadata.split()
         path = path_bytes.decode("utf-8", "surrogateescape")
         suspect = forbidden_path(path)
         if not suspect and kind == b"blob" and path.lower().endswith(".json"):
-            # Large JSON data needs explicit review before shipping.
-            if int(size) > 16 * 1024 * 1024:
-                suspect = True
-            else:
-                raw = subprocess.check_output(["git", "cat-file", "blob", oid])
-                try:
-                    suspect = contains_template(json.loads(raw))
-                except (ValueError, UnicodeDecodeError):
-                    suspect = True
-        if suspect:
-            hits += 1
-            print("Review file with path SHA-256", hashlib.sha256(path_bytes).hexdigest())
-    print(f"Biometric artifact candidates requiring review: {hits}")
-    return int(hits > 0)
+            if oid not in blob_results:
+                # Large JSON data needs explicit review before shipping.
+                if int(size) > 16 * 1024 * 1024:
+                    blob_results[oid] = True
+                else:
+                    raw = subprocess.check_output(["git", "cat-file", "blob", oid])
+                    try:
+                        blob_results[oid] = contains_template(json.loads(raw))
+                    except (ValueError, UnicodeDecodeError, RecursionError):
+                        blob_results[oid] = True
+            suspect = blob_results[oid]
+        if suspect and (path_bytes, oid) not in reported:
+            reported.add((path_bytes, oid))
+            print("Review path SHA-256", hashlib.sha256(path_bytes).hexdigest(),
+                  "tree reference", revision)
+
+
+def main(revision, *, history=False):
+    revisions = [revision]
+    if history:
+        revisions = subprocess.check_output(
+            ["git", "rev-list", "--end-of-options", revision], text=True,
+        ).splitlines()
+        shallow = subprocess.check_output(
+            ["git", "rev-parse", "--is-shallow-repository"], text=True,
+        ).strip() == "true"
+        if shallow:
+            print("History is shallow. Coverage ends at the local checkout boundary.")
+    blob_results = {}
+    reported = set()
+    for item in revisions:
+        scan_tree(item, blob_results, reported)
+    print(f"Scanned {len(revisions)} tree(s); biometric artifact candidates: {len(reported)}")
+    return int(bool(reported))
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "HEAD"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("revision", nargs="?", default="HEAD")
+    parser.add_argument("--history", action="store_true", help="Scan all locally reachable ancestors.")
+    args = parser.parse_args()
+    if args.revision.startswith("-"):
+        parser.error("revision cannot begin with a hyphen")
+    sys.exit(main(args.revision, history=args.history))

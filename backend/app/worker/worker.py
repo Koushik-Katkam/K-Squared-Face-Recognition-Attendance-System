@@ -138,7 +138,7 @@ class VisionWorker:
         pad_thresh = policy.pad_threshold if policy else 0.85
 
         # Fetch enrolled profile vectors for eligible students (BIO-01: strict namespace & dimension invariant)
-        from app.services.consent_service import consenting_students
+        from app.services.consent_service import consenting_students, lock_consent_revisions
         profiles_stmt = select(EnrollmentProfile).where(
             EnrollmentProfile.student_id.in_(consenting_students()),
             EnrollmentProfile.model_artifact_id == self.recognizer.model_hash,
@@ -148,7 +148,10 @@ class VisionWorker:
             EnrollmentProfile.embedding_namespace == self.recognizer.namespace,
         )
         profiles = list(db.execute(profiles_stmt).scalars().all())
-        roster_gallery: Dict[str, List[float]] = {p.student_id: p.vector_data for p in profiles}
+        profile_by_student = {profile.student_id: profile for profile in profiles}
+        roster_gallery: Dict[str, List[float]] = {
+            student_id: profile.vector_data for student_id, profile in profile_by_student.items()
+        }
 
         # 2. Open frame image from Cloudinary or shared storage
         try:
@@ -391,6 +394,27 @@ class VisionWorker:
 
         # 10. Re-verify active worker lease fence before persisting evidence or updating frame/session state (NEW-57)
         QueueService.assert_active_lease(db, job.id, self.worker_id, lease_token=lease_token)
+
+        # A consent revision may have changed while the model was running.
+        candidate_ids = {face.candidate_student_id for face in evidence if face.candidate_student_id}
+        if candidate_ids:
+            lock_consent_revisions(db, candidate_ids, exclusive=False)
+            consulted_profiles = {
+                profile_by_student[student_id].id for student_id in candidate_ids
+                if student_id in profile_by_student
+            }
+            still_granted = set(db.scalars(
+                profiles_stmt.with_only_columns(EnrollmentProfile.student_id)
+                .where(EnrollmentProfile.id.in_(consulted_profiles))
+            ))
+            for face in evidence:
+                if face.candidate_student_id and face.candidate_student_id not in still_granted:
+                    face.candidate_student_id = None
+                    face.similarity_score = None
+                    face.score_margin = None
+                    if face.evidence_state in (EvidenceState.CANDIDATE, EvidenceState.REVIEW):
+                        face.evidence_state = EvidenceState.UNKNOWN
+                        face.reason_code = "BIOMETRIC_CONSENT_WITHDRAWN"
 
         db.add_all(evidence)
 

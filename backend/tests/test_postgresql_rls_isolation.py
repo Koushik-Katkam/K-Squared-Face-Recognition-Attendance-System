@@ -3,8 +3,8 @@
 from datetime import date
 import os
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine, select, text
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.database import Base
 import app.domain.models  # noqa: F401
@@ -214,12 +214,26 @@ def test_k2_app_role_authentication_bootstrap():
                 )
             )
 
-        with engine.connect() as conn:
-            conn.execute(text("SET ROLE k2_app"))
-            # Must succeed without infinite recursion or RLS violations
-            user_count = conn.execute(text("SELECT count(*) FROM public.users")).scalar()
-            assert isinstance(user_count, int)
-            conn.execute(text("RESET ROLE"))
+        with Session(engine) as db:
+            for suffix in ("first", "second"):
+                email = f"rls-scope-{suffix}@example.org"
+                if not db.scalar(select(User.id).where(User.email == email)):
+                    db.add(User(email=email, hashed_password="unused", role=UserRole.FACULTY))
+            db.commit()
+
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL ROLE k2_app"))
+            assert conn.scalar(text("SELECT count(*) FROM public.users")) == 0
+            conn.execute(text("SELECT set_config('app.login_email', :email, true)"),
+                         {"email": "rls-scope-first@example.org"})
+            assert conn.scalars(text("SELECT email FROM public.users")).all() == ["rls-scope-first@example.org"]
+            from sqlalchemy.exc import ProgrammingError
+            with pytest.raises(ProgrammingError), conn.begin_nested():
+                conn.execute(text("UPDATE public.users SET role = 'SUPER_ADMIN'"))
+
+        with engine.begin() as conn:
+            conn.execute(text("SET LOCAL ROLE k2_app"))
+            assert conn.scalar(text("SELECT count(*) FROM public.users")) == 0
     finally:
         engine.dispose()
 

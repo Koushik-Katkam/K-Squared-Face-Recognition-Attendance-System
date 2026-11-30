@@ -237,6 +237,7 @@ class ClassPackManager extends ChangeNotifier {
 
   /// Fetches assigned course offerings dynamically from backend and merges with local storage.
   Future<void> fetchAssignedPacks(FrsApiService apiService) async {
+    final owner = _localDb.activeAccountId;
     _packs = [];
     _isLoading = true;
     _error = null;
@@ -247,12 +248,12 @@ class ClassPackManager extends ChangeNotifier {
       try {
         await _localDb.init();
         final localRows = await _localDb.db.query(
-          'class_packs', where: 'owner_account_id = ?', whereArgs: [_localDb.activeAccountId]);
+          'class_packs', where: 'owner_account_id = ?', whereArgs: [owner]);
         for (final r in localRows) {
           final pid = r['id'] as String;
           final expiresAt = r['expires_at'] != null ? DateTime.tryParse(r['expires_at'] as String) : null;
           if (isPackExpired(expiresAt)) {
-            await _localDb.removePack(pid);
+            await _localDb.removePack(pid, expectedOwner: owner);
             continue;
           }
           localDownloadStatus[pid] = {
@@ -266,6 +267,10 @@ class ClassPackManager extends ChangeNotifier {
       }
 
       final offerings = await apiService.getAssignedOfferings();
+      if (_localDb.activeAccountId != owner ||
+          (owner != null && apiService.currentUserId != owner)) {
+        throw StateError('The active account changed while refreshing class packs.');
+      }
       final fetchedPacks = <ClassDataPack>[];
 
       for (final off in offerings) {
@@ -278,6 +283,14 @@ class ClassPackManager extends ChangeNotifier {
         fetchedPacks.add(pack);
       }
 
+      // A successful server response is authoritative for this account's
+      // offering list. A failed or offline request retains unexpired packs.
+      if (owner != null) {
+        final assignedIds = fetchedPacks.map((pack) => pack.id).toSet();
+        for (final packId in localDownloadStatus.keys.where((id) => !assignedIds.contains(id))) {
+          await _localDb.removePack(packId, expectedOwner: owner);
+        }
+      }
       _packs = fetchedPacks;
       _isLoading = false;
       notifyListeners();

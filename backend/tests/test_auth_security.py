@@ -288,3 +288,67 @@ def test_role_downgrade_suspension_and_admin_guard(test_client: TestClient, db_s
     assert susp.status_code == 200
     assert test_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {student_tok}"}).status_code == 401
 
+
+
+def test_refresh_rotates_and_rejects_replayed_token(test_client, seed_data):
+    actor = seed_data["faculty_user"]
+    token = create_access_token(actor.id, actor.role.value, {"token_version": actor.token_version})
+    old = {"Authorization": f"Bearer {token}"}
+    response = test_client.post("/api/v1/auth/refresh", headers=old)
+    assert response.status_code == 200
+    replacement = response.json()["data"]["access_token"]
+    assert replacement != token
+    assert test_client.post("/api/v1/auth/refresh", headers=old).status_code == 401
+    assert test_client.get("/api/v1/auth/me", headers=old).status_code == 401
+    assert test_client.get(
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {replacement}"},
+    ).status_code == 200
+
+
+def test_admin_can_revoke_account_sessions_with_an_audit_record(test_client, db_session, seed_data):
+    from sqlalchemy import select
+    from app.domain.enums import AuditAction
+    from app.domain.models.audit import AuditEvent
+
+    faculty = seed_data["faculty_user"]
+    admin = seed_data["admin_user"]
+    faculty_token = create_access_token(faculty.id, faculty.role.value)
+    admin_token = create_access_token(admin.id, admin.role.value)
+    endpoint = f"/api/v1/auth/users/{faculty.id}/revoke-sessions"
+    reason = "Reported lost device"
+    assert test_client.post(endpoint, json={"reason": reason}, headers={
+        "Authorization": f"Bearer {faculty_token}",
+    }).status_code == 403
+    assert test_client.post(endpoint, json={"reason": reason}, headers={
+        "Authorization": f"Bearer {admin_token}",
+    }).status_code == 200
+    assert test_client.get("/api/v1/auth/me", headers={
+        "Authorization": f"Bearer {faculty_token}",
+    }).status_code == 401
+    event = db_session.scalar(select(AuditEvent).where(AuditEvent.action == AuditAction.USER_SESSIONS_REVOKED))
+    assert event.actor_id == admin.id and event.reason == reason
+    assert event.after_state["user_id"] == faculty.id
+
+
+def test_sign_in_rate_limit_is_applied_to_the_requested_account(test_client):
+    from app.core.rate_limiter import SlidingWindowRateLimiter
+
+    test_client.app.state.login_account_limiter = SlidingWindowRateLimiter(requests_per_minute=1)
+    payload = {"email": "unknown@example.org", "password": "IncorrectFixturePassword"}
+    first = test_client.post("/api/v1/auth/login", json=payload)
+    assert first.status_code == 401
+    throttled = test_client.post("/api/v1/auth/login", json=payload)
+    assert throttled.status_code == 429
+    assert int(throttled.headers["retry-after"]) > 0
+    assert test_client.post("/api/v1/auth/login", json={
+        **payload, "email": "different@example.org",
+    }).status_code == 401
+
+
+def test_login_validation_does_not_echo_credentials(test_client):
+    secret = "fixture-secret-value"
+    response = test_client.post(
+        "/api/v1/auth/login", json={"email": "admin@example.org", "password": {"secret": secret}},
+    )
+    assert response.status_code == 422
+    assert secret not in response.text

@@ -519,7 +519,7 @@ def test_student_withdrawal_and_worker_purge_under_runtime_roles(pg_migrated_db_
     from sqlalchemy.orm import Session
     from app.core.config import settings
     from app.core.database import get_db, set_rls_session_context
-    from app.core.security import create_access_token
+    from app.core.security import hash_password
     from app.domain.models.student import BiometricDeletionRecord, EnrollmentProfile, EnrollmentSubmission
     from app.domain.models.model_registry import ModelArtifact
     from app.main import create_application
@@ -537,7 +537,7 @@ def test_student_withdrawal_and_worker_purge_under_runtime_roles(pg_migrated_db_
         with Session(owner) as db:
             _, _, _, student, _ = _create_minimal_session_and_frames(db, frame_count=0)
             student_id = student.id
-            actor = User(email=f"{student_id}@example.invalid", hashed_password="unused",
+            actor = User(email=f"{student_id}@example.org", hashed_password=hash_password("RoleFixturePassword2026!"),
                          role=UserRole.STUDENT, student_id=student.id)
             model = ModelArtifact(name="fixture", task="RECOGNITION", source_uri="fixture",
                                   source_revision="test", sha256_hash=uuid.uuid4().hex * 2,
@@ -554,7 +554,7 @@ def test_student_withdrawal_and_worker_purge_under_runtime_roles(pg_migrated_db_
             db.add_all([profile, portrait])
             db.commit()
             portrait_id, profile_id = portrait.id, profile.id
-            token = create_access_token(actor.email, "STUDENT", {"user_id": actor.id})
+            email = actor.email
 
         def runtime_db():
             with Session(app_engine) as session:
@@ -563,7 +563,15 @@ def test_student_withdrawal_and_worker_purge_under_runtime_roles(pg_migrated_db_
 
         app = create_application()
         app.dependency_overrides[get_db] = runtime_db
-        response = TestClient(app).post("/api/v1/governance/consent", json={
+        client = TestClient(app)
+        initial = client.post("/api/v1/auth/login", json={"email": email, "password": "RoleFixturePassword2026!"})
+        assert initial.status_code == 200, initial.text
+        original_auth = {"Authorization": f"Bearer {initial.json()['data']['access_token']}"}
+        refreshed = client.post("/api/v1/auth/refresh", headers=original_auth)
+        assert refreshed.status_code == 200, refreshed.text
+        assert client.post("/api/v1/auth/refresh", headers=original_auth).status_code == 401
+        token = refreshed.json()["data"]["access_token"]
+        response = client.post("/api/v1/governance/consent", json={
             "student_id": student_id, "consent_active": False, "reason": "Withdrawing for fixture test",
         }, headers={"Authorization": f"Bearer {token}"})
         assert response.status_code == 200, response.text
