@@ -270,3 +270,32 @@ def test_semester_closure_and_reopening_are_audited(db_session, seed_data):
     )).all()
     assert sorted(event.after_state["is_active"] for event in events) == [False, True]
     assert all(event.actor_id == actor.id for event in events)
+
+
+def test_rescheduled_slot_appears_in_replacement_window(db_session, seed_data):
+    from app.core.errors import BusinessRuleViolationError
+
+    scheduled = date.today()
+    replacement = scheduled + timedelta(days=8)
+    faculty = seed_data["faculty"]
+    admin = seed_data["admin_user"]
+    offering = seed_data["offering"]
+    slot = AcademicService.create_timetable_slot(db_session, TimetableSlotCreate(
+        offering_id=offering.id, faculty_id=faculty.id, day_of_week=scheduled.weekday(),
+        start_time="09:00", end_time="10:00",
+    ), admin)
+    exception = TimetableExceptionCreate(
+        offering_id=offering.id, slot_id=slot.id, exception_date=scheduled,
+        exception_type="RESCHEDULED", reason="Classroom maintenance",
+    )
+    with pytest.raises(BusinessRuleViolationError, match="replacement date"):
+        AcademicService.create_timetable_exception(db_session, exception, admin)
+    AcademicService.create_timetable_exception(db_session, exception.model_copy(update={
+        "rescheduled_date": replacement, "rescheduled_start_time": "11:00",
+        "rescheduled_end_time": "12:00", "rescheduled_room_code": " LH-202 ",
+    }), admin)
+    assert AcademicService.get_faculty_schedule(db_session, faculty.id, scheduled, days=1) == []
+    entries = AcademicService.get_faculty_schedule(db_session, faculty.id, replacement, days=1)
+    assert [(entry.schedule_status, entry.start_time, entry.room_code) for entry in entries] == [
+        ("RESCHEDULED", "11:00", "LH-202"),
+    ]

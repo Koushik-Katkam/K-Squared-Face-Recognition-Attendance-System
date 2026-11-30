@@ -2,7 +2,7 @@
 K² FRS — Academic Administration & Eligibility Service.
 """
 
-from datetime import date, datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta, time
 import hashlib
 import hmac
 import math
@@ -1307,8 +1307,6 @@ class AcademicService:
 
     @staticmethod
     def _validate_timetable_slot(db: Session, slot: TimetableSlot, offering: SubjectOffering) -> None:
-        from datetime import time
-
         try:
             start, end = (time.fromisoformat(value) for value in (slot.start_time, slot.end_time))
             if any(value.tzinfo or value.second or value.microsecond for value in (start, end)) or start >= end:
@@ -1470,6 +1468,13 @@ class AcademicService:
                 message="Substitute faculty must differ from original faculty.",
                 reason_code="INVALID_SUBSTITUTION",
             )
+        if data.slot_id:
+            slot = db.get(TimetableSlot, data.slot_id)
+            if not slot or not slot.is_active or slot.offering_id != offering.id or slot.faculty_id != data.original_faculty_id:
+                raise BusinessRuleViolationError(
+                    message="The active timetable slot must belong to the offering and original faculty.",
+                    reason_code="SUBSTITUTION_SLOT_MISMATCH",
+                )
         sub = FacultySubstitution(
             offering_id=data.offering_id,
             slot_id=data.slot_id,
@@ -1521,6 +1526,31 @@ class AcademicService:
                 message="Department administrators may only manage timetable exceptions within their assigned department.",
                 reason_code="DEPARTMENT_ACCESS_RESTRICTED",
             )
+        if data.slot_id:
+            slot = db.get(TimetableSlot, data.slot_id)
+            if not slot or not slot.is_active or slot.offering_id != offering.id:
+                raise BusinessRuleViolationError(
+                    message="The active timetable slot must belong to the offering.",
+                    reason_code="EXCEPTION_SLOT_MISMATCH",
+                )
+        if data.exception_type == "RESCHEDULED":
+            try:
+                start = time.fromisoformat(data.rescheduled_start_time or "")
+                end = time.fromisoformat(data.rescheduled_end_time or "")
+                if (not data.rescheduled_date or not (data.rescheduled_room_code or "").strip()
+                        or any(value.tzinfo or value.second or value.microsecond for value in (start, end))
+                        or start >= end):
+                    raise ValueError
+            except ValueError:
+                raise BusinessRuleViolationError(
+                    message="A replacement date, classroom and valid start/end times are required.",
+                    reason_code="INVALID_REPLACEMENT_SCHEDULE",
+                ) from None
+            data = data.model_copy(update={
+                "rescheduled_start_time": start.isoformat(timespec="minutes"),
+                "rescheduled_end_time": end.isoformat(timespec="minutes"),
+                "rescheduled_room_code": data.rescheduled_room_code.strip(),
+            })
         exc = TimetableException(
             offering_id=data.offering_id,
             slot_id=data.slot_id,
@@ -1633,17 +1663,20 @@ class AcademicService:
             db.execute(
                 select(TimetableException).where(
                     TimetableException.offering_id.in_(offering_ids),
-                    TimetableException.exception_date >= anchor,
-                    TimetableException.exception_date <= end_window,
+                    or_(
+                        TimetableException.exception_date.between(anchor, end_window),
+                        TimetableException.rescheduled_date.between(anchor, end_window),
+                    ),
                 )
             ).scalars().all()
         )
-        exc_by_key = {(e.offering_id, e.exception_date): e for e in exceptions}
-        sub_out_by_key = {(s.offering_id, s.substitution_date): s for s in subs_out}
+        exc_by_key = {(e.offering_id, e.exception_date, e.slot_id): e for e in exceptions}
+        sub_out_by_key = {(s.offering_id, s.substitution_date, s.slot_id): s for s in subs_out}
 
         entries: List[FacultyScheduleEntry] = []
-        for offset in range(max(1, days)):
-            cur_date = anchor + timedelta(days=offset)
+        dates = {anchor + timedelta(days=offset) for offset in range(max(1, days))}
+        dates.update(exc.exception_date for exc in exceptions if exc.rescheduled_date)
+        for cur_date in sorted(dates):
             dow = cur_date.weekday()
             for slot in own_slots:
                 if slot.day_of_week != dow:
@@ -1652,8 +1685,8 @@ class AcademicService:
                 sub = subjects.get(off.subject_id) if off else None
                 if not off or not sub:
                     continue
-                exc = exc_by_key.get((off.id, cur_date))
-                sub_out = sub_out_by_key.get((off.id, cur_date))
+                exc = exc_by_key.get((off.id, cur_date, slot.id)) or exc_by_key.get((off.id, cur_date, None))
+                sub_out = sub_out_by_key.get((off.id, cur_date, slot.id)) or sub_out_by_key.get((off.id, cur_date, None))
                 status_label = "SCHEDULED"
                 sched_date = cur_date
                 start_t = slot.start_time
@@ -1714,5 +1747,6 @@ class AcademicService:
                     )
                 )
 
+        entries = [entry for entry in entries if anchor <= entry.scheduled_date <= end_window]
         entries.sort(key=lambda e: (e.scheduled_date, e.start_time))
         return entries

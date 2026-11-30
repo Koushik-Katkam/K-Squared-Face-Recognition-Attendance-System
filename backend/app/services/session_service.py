@@ -4,7 +4,7 @@ K² FRS — Session Lifecycle & Conducted Unit Management Service.
 
 from datetime import date
 from typing import List, Optional
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import selectinload, Session
 from app.core.errors import ResourceNotFoundError, StateTransitionError
 from app.domain.enums import SessionState, UnitStatus
@@ -42,21 +42,26 @@ class SessionService:
         )
         AcademicService.require_open_term(db, data.offering_id)
         from app.domain.models.academic import TimetableException
-        cancelled = db.execute(
+        exception = db.scalar(
             select(TimetableException).where(
-                and_(
-                    TimetableException.offering_id == data.offering_id,
-                    TimetableException.exception_date == session_date,
+                TimetableException.offering_id == data.offering_id,
+                TimetableException.exception_date == session_date,
+                or_(
                     TimetableException.exception_type == "CANCELLED",
-                )
-            )
-        ).scalar_one_or_none()
-        if cancelled:
+                    and_(
+                        TimetableException.exception_type == "RESCHEDULED",
+                        TimetableException.slot_id.is_(None),
+                        TimetableException.rescheduled_date != session_date,
+                    ),
+                ),
+            ).order_by(TimetableException.exception_type, TimetableException.id).limit(1)
+        )
+        if exception:
             raise StateTransitionError(
-                message=f"Class session for offering {data.offering_id} on {session_date.isoformat()} is marked CANCELLED ({cancelled.reason}).",
-                current_state="CANCELLED",
+                message=f"The class on {session_date.isoformat()} was {exception.exception_type.lower()}.",
+                current_state=exception.exception_type,
                 attempted_state="ROSTER_FROZEN",
-                reason_code="CLASS_CANCELLED_ON_DATE",
+                reason_code=f"CLASS_{exception.exception_type}_ON_DATE",
             )
 
         # 2. Create session entity

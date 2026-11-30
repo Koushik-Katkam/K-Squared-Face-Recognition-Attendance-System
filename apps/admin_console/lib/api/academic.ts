@@ -319,8 +319,9 @@ export async function createTimetableException(payload: {
   rescheduled_room_code?: string;
   reason: string;
 }): Promise<any> {
-  return fetchFromApi("/academic/timetable-exceptions", {
+  return requestApiOrThrow("/academic/timetable-exceptions", {
     method: "POST",
+    fallbackError: "Could not save the schedule change",
     body: JSON.stringify(payload),
   });
 }

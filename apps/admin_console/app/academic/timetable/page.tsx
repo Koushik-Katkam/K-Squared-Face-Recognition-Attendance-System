@@ -41,6 +41,10 @@ export default function TimetableManagementPage() {
   const [excOfferingId, setExcOfferingId] = useState("");
   const [excDate, setExcDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [excType, setExcType] = useState<"CANCELLED" | "RESCHEDULED">("CANCELLED");
+  const [replacementDate, setReplacementDate] = useState("");
+  const [replacementStart, setReplacementStart] = useState("");
+  const [replacementEnd, setReplacementEnd] = useState("");
+  const [replacementRoom, setReplacementRoom] = useState("");
   const [excReason, setExcReason] = useState("");
 
   const loadAll = async () => {
@@ -82,45 +86,63 @@ export default function TimetableManagementPage() {
   const handleCreateSlot = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!slotOfferingId || !slotFacultyId) return;
-    await createTimetableSlot({
-      offering_id: slotOfferingId,
-      faculty_id: slotFacultyId,
-      day_of_week: slotDay,
-      start_time: slotStart,
-      end_time: slotEnd,
-      room_code: slotRoom,
-    });
-    setFeedback("Weekly timetable slot saved.");
-    await loadAll();
+    try {
+      await createTimetableSlot({
+        offering_id: slotOfferingId,
+        faculty_id: slotFacultyId,
+        day_of_week: slotDay,
+        start_time: slotStart,
+        end_time: slotEnd,
+        room_code: slotRoom,
+      });
+      setFeedback("Weekly timetable slot saved.");
+      await loadAll();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : "Could not save the schedule change.");
+    }
   };
 
   const handleCreateSub = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!subOfferingId || !subOrigFacultyId || !subDelegateFacultyId || !subReason.trim()) return;
-    await createFacultySubstitution({
-      offering_id: subOfferingId,
-      original_faculty_id: subOrigFacultyId,
-      substitute_faculty_id: subDelegateFacultyId,
-      substitution_date: subDate,
-      reason: subReason.trim(),
-    });
-    setSubReason("");
-    setFeedback("Faculty substitution approved.");
-    await loadAll();
+    try {
+      await createFacultySubstitution({
+        offering_id: subOfferingId,
+        original_faculty_id: subOrigFacultyId,
+        substitute_faculty_id: subDelegateFacultyId,
+        substitution_date: subDate,
+        reason: subReason.trim(),
+      });
+      setSubReason("");
+      setFeedback("Faculty substitution approved.");
+      await loadAll();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : "Could not save the schedule change.");
+    }
   };
 
   const handleCreateExc = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!excOfferingId || !excReason.trim()) return;
-    await createTimetableException({
-      offering_id: excOfferingId,
-      exception_date: excDate,
-      exception_type: excType,
-      reason: excReason.trim(),
-    });
-    setExcReason("");
-    setFeedback(`Class exception (${excType}) recorded.`);
-    await loadAll();
+    try {
+      await createTimetableException({
+        offering_id: excOfferingId,
+        exception_date: excDate,
+        exception_type: excType,
+        reason: excReason.trim(),
+        ...(excType === "RESCHEDULED" && {
+          rescheduled_date: replacementDate,
+          rescheduled_start_time: replacementStart,
+          rescheduled_end_time: replacementEnd,
+          rescheduled_room_code: replacementRoom.trim(),
+        }),
+      });
+      setExcReason("");
+      setFeedback(`Class exception (${excType}) recorded.`);
+      await loadAll();
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : "Could not save the schedule change.");
+    }
   };
 
   return (
@@ -222,6 +244,15 @@ export default function TimetableManagementPage() {
             <option value="CANCELLED">CANCELLED</option>
             <option value="RESCHEDULED">RESCHEDULED</option>
           </select>
+          {excType === "RESCHEDULED" && (
+            <fieldset className="space-y-2 text-sm">
+              <legend>Replacement schedule</legend>
+              <label className="block">Date <input type="date" required value={replacementDate} onChange={(e) => setReplacementDate(e.target.value)} /></label>
+              <label className="block">Starts <input type="time" required value={replacementStart} onChange={(e) => setReplacementStart(e.target.value)} /></label>
+              <label className="block">Ends <input type="time" required value={replacementEnd} onChange={(e) => setReplacementEnd(e.target.value)} /></label>
+              <label className="block">Classroom <input required maxLength={50} value={replacementRoom} onChange={(e) => setReplacementRoom(e.target.value)} /></label>
+            </fieldset>
+          )}
           <input value={excReason} onChange={(e) => setExcReason(e.target.value)} placeholder="Exception justification..." required className="w-full px-3 py-2 text-xs border rounded-lg" />
           <button type="submit" className="w-full py-2 rounded-lg text-xs font-semibold bg-amber-700 text-white">
             Save Class Exception
