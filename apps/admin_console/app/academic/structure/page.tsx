@@ -1,6 +1,7 @@
 import React from "react";
 import { Building2, Calendar, Layers, ShieldCheck, Database, Plus } from "lucide-react";
 import { getDepartments, getCohorts, getTerms, DepartmentItem, CohortItem, TermItem } from "@/lib/api";
+import OperationalTerms from "./OperationalTerms";
 import AcademicStructureActions from "./AcademicStructureActions";
 
 export const dynamic = "force-dynamic";
@@ -170,27 +171,7 @@ export default async function AcademicStructurePage() {
             </h2>
             <span className="text-xs text-slate-500">Academic Calendar</span>
           </div>
-          <div className="divide-y divide-slate-100">
-            {terms.length > 0 ? (
-              terms.map((term) => (
-                <div key={term.id} className="p-4 flex items-center justify-between hover:bg-slate-50/50">
-                  <div>
-                    <div className="font-semibold text-slate-800 text-sm">{term.name}</div>
-                    <div className="text-xs text-slate-500 mt-0.5 font-mono">
-                      {term.start_date} to {term.end_date}
-                    </div>
-                  </div>
-                  <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold border ${term.is_active ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-slate-100 text-slate-600 border-slate-300"}`}>
-                    {term.is_active ? "Current Active" : "Scheduled"}
-                  </span>
-                </div>
-              ))
-            ) : (
-              <div className="p-6 text-center text-xs text-slate-500">
-                No operational terms registered in database.
-              </div>
-            )}
-          </div>
+          <OperationalTerms initialTerms={terms} />
         </div>
       </div>
 

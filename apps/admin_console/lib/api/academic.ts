@@ -324,3 +324,11 @@ export async function createTimetableException(payload: {
     body: JSON.stringify(payload),
   });
 }
+
+export async function setTermStatus(termId: string, active: boolean, reason: string): Promise<TermItem> {
+  return requestApiOrThrow<TermItem>(`/academic/terms/${encodeURIComponent(termId)}`, {
+    method: "PUT",
+    body: JSON.stringify({ is_active: active, status_reason: reason }),
+    fallbackError: "Could not update semester status",
+  });
+}
