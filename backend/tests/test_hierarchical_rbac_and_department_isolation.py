@@ -1,7 +1,7 @@
 """
 K² FRS — 5-Tier Hierarchical RBAC & Department Isolation Test Suite.
 Validates the institutional access control hierarchy:
-DEVELOPER > SUPER_ADMIN > ADMIN > SUB_ADMIN (FACULTY) > STUDENT
+Campus and department administrators, faculty, students and technical operators
 
 Enforces strict department-boundary invariants:
 An administrator for CSE must NOT access, create, or review ECE or other departments' records.
@@ -242,17 +242,23 @@ def test_department_admin_isolation_on_students(db_session: Session, rbac_fixtur
     assert valid_create.status_code == 201
 
 
-def test_developer_role_has_root_authority(db_session: Session, rbac_fixture: dict):
-    """Developer possesses system-wide authority across all departments."""
+def test_developer_role_is_limited_to_account_and_system_health(db_session: Session, rbac_fixture: dict):
     client = make_client(db_session, rbac_fixture["developer_user"])
 
-    res = client.get("/api/v1/academic/departments")
-    assert res.status_code == 200
-
-    students_res = client.get("/api/v1/academic/students")
-    assert students_res.status_code == 200
-    rolls = [s["roll_number"] for s in students_res.json()["data"]]
-    assert "CSE001" in rolls and "ECE001" in rolls
+    assert client.get("/api/v1/auth/me").status_code == 200
+    assert client.get("/api/v1/auth/sessions").status_code == 200
+    assert client.get("/api/v1/health/liveness").status_code == 200
+    for path in (
+        "/academic/departments", "/academic/students", "/audit/events", "/governance/status",
+        "/enrollment/submissions", "/health/queue/dead-letter", "/student/me",
+    ):
+        result = client.get("/api/v1" + path)
+        assert result.status_code == 403, result.text
+        assert result.json()["error"]["reason_code"] == "ROLE_NOT_AUTHORIZED"
+    ticket = client.post("/api/v1/events/ticket", json={"channels": ["global:admin"]})
+    assert ticket.status_code == 403
+    stream = client.get("/api/v1/events/stream?channels=global:admin&limit=0")
+    assert stream.status_code == 403
 
 
 def test_unassigned_admin_fails_closed(db_session: Session, rbac_fixture: dict):
@@ -521,8 +527,7 @@ def test_logout_session_revocation(db_session: Session, rbac_fixture: dict):
 
 def test_complete_role_permission_matrix(db_session: Session, rbac_fixture: dict):
     """
-    Comprehensive institutional permission matrix test across all 5 tiers:
-    DEVELOPER > SUPER_ADMIN > ADMIN > SUB_ADMIN/FACULTY > STUDENT (> UNAUTHENTICATED).
+    Verify the institutional permission matrix, including technical operator isolation.
     """
     app = create_application()
     app.dependency_overrides[get_db] = lambda: db_session
@@ -563,14 +568,14 @@ def test_complete_role_permission_matrix(db_session: Session, rbac_fixture: dict
             "GET",
             "/api/v1/audit/events",
             None,
-            {"UNAUTH": 401, "STUDENT": 403, "SUB_ADMIN": 403, "ADMIN_CSE": 200, "SUPER_ADMIN": 200, "DEVELOPER": 200},
+            {"UNAUTH": 401, "STUDENT": 403, "SUB_ADMIN": 403, "ADMIN_CSE": 200, "SUPER_ADMIN": 200, "DEVELOPER": 403},
         ),
         # Governance summary status
         (
             "GET",
             "/api/v1/governance/status",
             None,
-            {"UNAUTH": 401, "STUDENT": 403, "SUB_ADMIN": 200, "ADMIN_CSE": 200, "SUPER_ADMIN": 200, "DEVELOPER": 200},
+            {"UNAUTH": 401, "STUDENT": 403, "SUB_ADMIN": 200, "ADMIN_CSE": 200, "SUPER_ADMIN": 200, "DEVELOPER": 403},
         ),
         # Student personal profile (strictly student role)
         (
@@ -584,7 +589,7 @@ def test_complete_role_permission_matrix(db_session: Session, rbac_fixture: dict
             "GET",
             f"/api/v1/academic/cohorts?department_id={rbac_fixture['cse_dept'].id}",
             None,
-            {"UNAUTH": 401, "STUDENT": 200, "ADMIN_ECE": 403, "ADMIN_CSE": 200, "SUPER_ADMIN": 200, "DEVELOPER": 200},
+            {"UNAUTH": 401, "STUDENT": 200, "ADMIN_ECE": 403, "ADMIN_CSE": 200, "SUPER_ADMIN": 200, "DEVELOPER": 403},
         ),
     ]
 
@@ -965,12 +970,14 @@ def test_admin_without_department_or_cross_department_appeals_and_corrections_bl
     assert exc_cross_corr.value.reason_code == "DEPARTMENT_ACCESS_RESTRICTED"
 
 
-def test_demo_unauthenticated_isolation(db_session: Session, seed_data):
-    """Unauthenticated public callers query real enrolled students with privacy-sanitized fields (Zero-Fake Policy)."""
+def test_demo_unauthenticated_isolation(db_session: Session, seed_data, monkeypatch):
+    """The demo workflow never loads an institutional gallery."""
     import io
+    from app.core.config import settings
     from app.domain.models.student import EnrollmentProfile, EnrollmentSubmission
     from app.domain.enums import EnrollmentSubmissionStatus
 
+    monkeypatch.setattr(settings, "DEMO_SYNTHETIC_GALLERY", False)
     student = seed_data["students"][0]
     profile = EnrollmentProfile(
         student_id=student.id,
@@ -1001,11 +1008,10 @@ def test_demo_unauthenticated_isolation(db_session: Session, seed_data):
     app.dependency_overrides[get_db] = lambda: db_session
     client = TestClient(app)
 
-    # 1. Enrolled students list unauthenticated returns 200 with privacy-masked anonymous records
+    # Institutional template records never appear in the demo gallery.
     res_roster = client.get("/api/v1/demo/enrolled-students")
     assert res_roster.status_code == 200
-    assert res_roster.json()["data"][0]["student_id"].startswith("anon_")
-    assert res_roster.json()["data"][0]["photo_url"] is None
+    assert res_roster.json()["data"] == []
 
     # 2. Analyze demo photo unauthenticated succeeds with privacy masking
     import numpy as np
@@ -1030,7 +1036,7 @@ def test_demo_unauthenticated_isolation(db_session: Session, seed_data):
     res_auth_roster = client.get("/api/v1/demo/enrolled-students", headers=headers)
     assert res_auth_roster.status_code == 200
     roster_data = res_auth_roster.json()["data"]
-    assert len(roster_data) > 0
+    assert roster_data == []
 
     files_auth = {"file": ("test.jpg", io.BytesIO(img_bytes), "image/jpeg")}
     res_auth_analyze = client.post("/api/v1/demo/analyze", headers=headers, files=files_auth)

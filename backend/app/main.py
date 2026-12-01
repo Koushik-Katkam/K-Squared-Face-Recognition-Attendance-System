@@ -18,7 +18,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from app.api.v1.api_router import api_router
 from app.core.config import settings
-from app.core.database import engine, Base, SessionLocal
+from app.core.database import engine, Base, SessionLocal, set_rls_session_context
 from app.core.errors import AppBaseException
 from app.core.logging import setup_logging
 from app.core.rate_limiter import SlidingWindowRateLimiter, rate_limiting_middleware
@@ -32,6 +32,7 @@ def run_outbox_relay_iteration(batch_size: int = 50) -> int:
     """Dispatches pending outbox events once using a short-lived DB session."""
     db = SessionLocal()
     try:
+        set_rls_session_context(db, role="OUTBOX_RELAY")
         dispatched = broadcaster.dispatch_pending_outbox_events(db, batch_size=batch_size)
         if dispatched > 0:
             db.commit()

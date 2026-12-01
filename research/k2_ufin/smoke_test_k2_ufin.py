@@ -105,6 +105,7 @@ def run_smoke_test():
 
     # 7. ONNX Runtime Inference
     import onnxruntime as ort
+    ort.disable_telemetry_events()
 
     session = ort.InferenceSession(str(onnx_file), providers=["CPUExecutionProvider"])
     test_batch = np.random.randn(6, 3, 112, 112).astype(np.float32)

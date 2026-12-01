@@ -8,13 +8,19 @@ from pydantic import BaseModel, ConfigDict, EmailStr, StringConstraints
 from app.domain.enums import UserRole
 
 
+OneTimeCode = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
+NewPassword = Annotated[str, StringConstraints(min_length=15, max_length=1024)]
+
+
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+    one_time_code: Optional[OneTimeCode] = None
 
 
 class FirebaseLoginRequest(BaseModel):
     id_token: str
+    one_time_code: Optional[OneTimeCode] = None
     remember: bool = True
 
 
@@ -30,7 +36,7 @@ class TokenResponse(BaseModel):
 
 class UserCreate(BaseModel):
     email: EmailStr
-    password: str
+    password: NewPassword
     role: UserRole = UserRole.FACULTY
     department_id: Optional[str] = None
 
@@ -53,7 +59,7 @@ class UserStatusUpdateRequest(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str
-    new_password: str
+    new_password: NewPassword
 
 
 class FacultyProfileResponse(BaseModel):
@@ -99,4 +105,32 @@ class AccountGrantResponse(BaseModel):
 
 class RedeemAccountGrantRequest(BaseModel):
     code: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Za-z0-9_-]{43}$")]
-    new_password: Annotated[str, StringConstraints(min_length=15, max_length=1024)]
+    new_password: NewPassword
+
+
+class MfaStatus(BaseModel):
+    available: bool
+    enrolled: bool
+    required: bool
+
+
+class MfaSetupRequest(BaseModel):
+    current_password: Annotated[str, StringConstraints(min_length=1, max_length=1024)]
+
+
+class MfaSetupResponse(BaseModel):
+    setup_key: str
+    authenticator_uri: str
+    expires_at: datetime
+
+
+class MfaConfirmationRequest(BaseModel):
+    code: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[0-9]{6}$")]
+
+
+class MfaRecoveryReplacementRequest(MfaSetupRequest, MfaConfirmationRequest):
+    pass
+
+
+class MfaRecoveryCodesResponse(BaseModel):
+    recovery_codes: list[str]

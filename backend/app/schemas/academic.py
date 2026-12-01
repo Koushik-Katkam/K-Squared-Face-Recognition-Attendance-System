@@ -252,7 +252,7 @@ class TimetableExceptionResponse(BaseModel):
 
 
 class FacultyScheduleEntry(BaseModel):
-    slot_id: str
+    slot_id: Optional[str] = None
     offering_id: str
     subject_code: str
     subject_name: str

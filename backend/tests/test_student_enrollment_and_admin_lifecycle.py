@@ -71,15 +71,28 @@ def faculty_headers(db_session: Session, seed_data):
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_public_enrollment_submission_missing_consent(client: TestClient):
+@pytest.fixture
+def student_account(db_session, seed_data):
+    student = seed_data["students"][0]
+    student.institutional_email = "fixture@example.com"
+    actor = User(email=student.institutional_email, hashed_password="unused",
+                 role=UserRole.STUDENT, student_id=student.id)
+    db_session.add(actor)
+    db_session.commit()
+    return actor, student
+
+
+def test_public_enrollment_submission_missing_consent(client: TestClient, student_account):
     """Enrollment submission without explicit biometric consent must be rejected."""
     photo_bytes = create_synthetic_face_image()
+    actor, student = student_account
     response = client.post(
         "/api/v1/enrollment/submit",
+        headers={"Authorization": f"Bearer {create_access_token(actor.id, actor.role.value)}"},
         data={
-            "roll_number": "22016A0501",
+            "roll_number": student.roll_number,
             "full_name": "Test Student",
-            "institutional_email": "test01@kucet.ac.in",
+            "institutional_email": actor.email,
             "department": "CSE",
             "academic_year": "2022-2026",
             "consent_acknowledged": "false",
@@ -90,15 +103,17 @@ def test_public_enrollment_submission_missing_consent(client: TestClient):
     assert "consent" in response.text.lower()
 
 
-def test_public_enrollment_submission_corrupted_image(client: TestClient):
+def test_public_enrollment_submission_corrupted_image(client: TestClient, student_account):
     """Uploading non-image corrupted bytes must fail decoding validation."""
     corrupted_bytes = b"NOT_A_REAL_JPEG_IMAGE_DATA_HEADER"
+    actor, student = student_account
     response = client.post(
         "/api/v1/enrollment/submit",
+        headers={"Authorization": f"Bearer {create_access_token(actor.id, actor.role.value)}"},
         data={
-            "roll_number": "22016A0502",
+            "roll_number": student.roll_number,
             "full_name": "Test Student 2",
-            "institutional_email": "test02@kucet.ac.in",
+            "institutional_email": actor.email,
             "department": "CSE",
             "academic_year": "2022-2026",
             "consent_acknowledged": "true",
@@ -109,15 +124,17 @@ def test_public_enrollment_submission_corrupted_image(client: TestClient):
     assert "not a valid decoded image" in response.text.lower()
 
 
-def test_public_enrollment_submission_no_face_detected(client: TestClient):
+def test_public_enrollment_submission_no_face_detected(client: TestClient, student_account):
     """A blank image without a human face must fail face detection validation."""
     blank_bytes = create_synthetic_face_image(draw_face=False)
+    actor, student = student_account
     response = client.post(
         "/api/v1/enrollment/submit",
+        headers={"Authorization": f"Bearer {create_access_token(actor.id, actor.role.value)}"},
         data={
-            "roll_number": "22016A0503",
+            "roll_number": student.roll_number,
             "full_name": "Test Student 3",
-            "institutional_email": "test03@kucet.ac.in",
+            "institutional_email": actor.email,
             "department": "CSE",
             "academic_year": "2022-2026",
             "consent_acknowledged": "true",
@@ -229,13 +246,14 @@ def test_enrollment_service_lifecycle_approve_and_reject(db_session: Session, se
     assert "not verifiable" in rejected.rejection_reason
 
 
-def test_enrollment_resubmission_updates_pending(db_session: Session, seed_data):
+def test_enrollment_resubmission_updates_pending(db_session: Session, seed_data, student_account):
     """Verify that re-submitting for a pending roll number updates details rather than throwing 409."""
     from unittest.mock import patch
     from app.core.errors import ConflictError
     from app.worker.adapters.detector_adapter import DetectorAdapter
 
-    roll = "22016A0888"
+    actor, student = student_account
+    roll = student.roll_number
     sub_initial = EnrollmentSubmission(
         roll_number=roll,
         full_name="Initial Name",
@@ -256,7 +274,7 @@ def test_enrollment_resubmission_updates_pending(db_session: Session, seed_data)
     updated_create = EnrollmentSubmissionCreate(
         roll_number=roll,
         full_name="Updated Name",
-        institutional_email="updated@kucet.ac.in",
+        institutional_email=actor.email,
         department="CSE",
         academic_year="2022-2026",
         consent_acknowledged=True,
@@ -268,10 +286,10 @@ def test_enrollment_resubmission_updates_pending(db_session: Session, seed_data)
                 db=db_session,
                 data=updated_create,
                 file_bytes=photo_bytes,
-                mime_type="image/jpeg",
+                mime_type="image/jpeg", actor=actor,
             )
             assert res.id == sub_initial.id
-            assert res.full_name == "Updated Name"
+            assert res.full_name == student.full_name
             assert res.status == EnrollmentSubmissionStatus.PENDING_REVIEW
 
     # If approved, re-submitting must throw ConflictError (409)
@@ -283,7 +301,7 @@ def test_enrollment_resubmission_updates_pending(db_session: Session, seed_data)
             db=db_session,
             data=updated_create,
             file_bytes=photo_bytes,
-            mime_type="image/jpeg",
+            mime_type="image/jpeg", actor=actor,
         )
     assert "already been approved" in str(exc_info.value.message)
 
@@ -330,17 +348,10 @@ def test_enrollment_photo_access_control(client: TestClient, db_session: Session
     )
     assert stud_resp.status_code == 403
 
-    # Keep the authorized redirect test independent of external DNS.
-    import socket
-    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port: [
-        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
-    ])
-
-    # 3. Admin role -> 307 redirect
-    admin_resp = client.get(
-        f"/api/v1/enrollment/submissions/{sub.id}/photo",
-        headers=admin_headers,
-        follow_redirects=False,
-    )
-    assert admin_resp.status_code == 307
+    from app.services.storage_service import CloudinaryStorageService
+    monkeypatch.setattr(CloudinaryStorageService, "load_image_bytes", lambda _: b"fixture-bytes")
+    admin_resp = client.get(f"/api/v1/enrollment/submissions/{sub.id}/photo", headers=admin_headers)
+    assert admin_resp.status_code == 200 and admin_resp.content == b"fixture-bytes"
+    assert "no-store" in admin_resp.headers["Cache-Control"]
+    assert "Location" not in admin_resp.headers
 

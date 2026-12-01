@@ -9,8 +9,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.database import SessionLocal
-from app.domain.models.student import Student, EnrollmentProfile
+from app.domain.models.student import EnrollmentProfile
 
 EXPECTED_NAMESPACE = "kucet_frs_sface_finetuned_v2"
 EXPECTED_DIM = 128
@@ -18,36 +17,26 @@ EXPECTED_ARTIFACT_ID = "e1bf5e2fd83ac6384d562680297451823145f83025aa0e6f2fb91991
 
 
 @pytest.fixture(scope="module")
-def db():
-    session = SessionLocal()
-    yield session
-    session.close()
+def finetuned_profiles(authorized_gallery_db: Session):
+    from app.services.consent_service import consenting_students
 
-
-@pytest.fixture(scope="module")
-def finetuned_profiles(db: Session):
-    try:
-        stmt = (
-            select(EnrollmentProfile, Student.roll_number, Student.full_name)
-            .join(Student, EnrollmentProfile.student_id == Student.id)
-            .where(
-                EnrollmentProfile.embedding_namespace == EXPECTED_NAMESPACE,
-                EnrollmentProfile.is_active == True,
-            )
+    results = authorized_gallery_db.scalars(
+        select(EnrollmentProfile)
+        .where(
+            EnrollmentProfile.embedding_namespace == EXPECTED_NAMESPACE,
+            EnrollmentProfile.is_active.is_(True),
+            EnrollmentProfile.student_id.in_(consenting_students()),
         )
-        results = db.execute(stmt).all()
-    except Exception as exc:
-        pytest.skip(f"Database connection unavailable: {exc}")
-
-    if not results or len(results) < 49:
-        pytest.skip("Requires full seeded PostgreSQL database with 49 Fine-Tuned profiles")
+    ).all()
+    if len(results) < 49:
+        pytest.fail("The authorized test gallery lacks the required consented profiles for this model.", pytrace=False)
     return results
 
 
 def test_finetuned_profiles_stored_in_database(finetuned_profiles):
     """Verify that all 49 fine-tuned profiles exist and are active in PostgreSQL."""
     assert len(finetuned_profiles) >= 49, f"Expected 49 profiles, got {len(finetuned_profiles)}"
-    for profile, roll, name in finetuned_profiles:
+    for roll, profile in enumerate(finetuned_profiles, start=1):
         assert profile.embedding_namespace == EXPECTED_NAMESPACE
         assert profile.embedding_dimension == EXPECTED_DIM
         assert profile.model_artifact_id == EXPECTED_ARTIFACT_ID
@@ -57,7 +46,7 @@ def test_finetuned_profiles_stored_in_database(finetuned_profiles):
 
 def test_finetuned_embeddings_strict_l2_normalization(finetuned_profiles):
     """Verify that every 128-D vector is strictly unit L2 normalized without NaNs or Infs."""
-    for profile, roll, _ in finetuned_profiles:
+    for roll, profile in enumerate(finetuned_profiles, start=1):
         vec = np.array(profile.vector_data, dtype=np.float32)
         assert not np.isnan(vec).any(), f"NaN values detected in vector for {roll}"
         assert not np.isinf(vec).any(), f"Inf values detected in vector for {roll}"
@@ -84,7 +73,7 @@ def test_synthetic_profile_vector_round_trip(db_session, seed_data):
 
 def test_finetuned_pairwise_separability(finetuned_profiles):
     """Verify that distinct student pairs are non-collinear and have well-distributed similarities."""
-    vectors = [np.array(p[0].vector_data, dtype=np.float32) for p in finetuned_profiles]
+    vectors = [np.array(p.vector_data, dtype=np.float32) for p in finetuned_profiles]
     matrix = np.stack(vectors, axis=0)  # (N, 128)
     sim_matrix = np.dot(matrix, matrix.T)
 

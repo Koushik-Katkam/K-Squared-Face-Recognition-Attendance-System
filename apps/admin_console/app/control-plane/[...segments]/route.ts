@@ -99,7 +99,10 @@ async function proxy(request: NextRequest, context: { params: Promise<{ segments
   }
 
   const responseHeaders = new Headers({ "cache-control": "no-store" });
-  for (const name of ["content-type", "content-disposition", "content-range", "location", "retry-after"]) {
+  for (const name of [
+    "content-type", "content-disposition", "content-range", "location", "retry-after",
+    "x-export-sha256", "x-export-generated-at",
+  ]) {
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
   }

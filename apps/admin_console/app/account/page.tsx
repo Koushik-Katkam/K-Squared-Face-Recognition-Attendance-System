@@ -2,10 +2,11 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import {
-  findManagedAccount, getAccountSessions, getDepartments, getStoredUser, issueAccountCode,
+  changeAccountPassword, findManagedAccount, getAccountSessions, getDepartments, getStoredUser, issueAccountCode,
   logoutApi, revokeAccountSession,
   type AccountCode, type AccountSession, type DepartmentItem, type ManagedAccount,
 } from "@/lib/api";
+import AuthenticatorSettings from "./AuthenticatorSettings";
 
 const inputClass = "mt-1 block w-full rounded border border-slate-300 px-3 py-2";
 const buttonClass = "rounded border border-slate-300 px-3 py-2 text-sm disabled:opacity-50";
@@ -20,6 +21,7 @@ export default function AccountPage() {
   const [pending, setPending] = useState(true);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+  const [passwordChanged, setPasswordChanged] = useState(false);
   const managed = role === "ADMIN" || role === "SUPER_ADMIN";
 
   async function run(action: () => Promise<void>) {
@@ -86,10 +88,57 @@ export default function AccountPage() {
     });
   }
 
+  function changePassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const input = new FormData(form);
+    const password = String(input.get("new_password") ?? "");
+    if (password !== input.get("confirm_password")) {
+      setError("The new passwords must match.");
+      return;
+    }
+    void run(async () => {
+      await changeAccountPassword(String(input.get("current_password") ?? ""), password);
+      form.reset();
+      await logoutApi();
+      setPasswordChanged(true);
+    });
+  }
+
+  if (passwordChanged) {
+    return (
+      <div className="mx-auto max-w-4xl space-y-3">
+        <h1 className="text-2xl font-bold">Password updated</h1>
+        <a className="underline" href={role === "STUDENT" ? "/student/login" : "/login"}>Sign in with your new password</a>
+      </div>
+    );
+  }
+
   return (
     <div className="mx-auto max-w-4xl space-y-6">
       <h1 className="text-2xl font-bold">Account security</h1>
+      {(managed || role === "DEVELOPER") && <AuthenticatorSettings />}
       {error && <p role="alert" className="rounded border border-red-200 bg-red-50 p-3 text-red-800">{error}</p>}
+      {role && (
+        <details className="rounded border border-slate-200 p-4">
+          <summary className="cursor-pointer font-semibold">Change password</summary>
+          <form onSubmit={changePassword} className="mt-3 max-w-md space-y-3 text-sm">
+            <label className="block">Current password
+              <input name="current_password" className={inputClass} type="password" required autoComplete="current-password" />
+            </label>
+            <label className="block">New password
+              <input name="new_password" className={inputClass} type="password" required autoComplete="new-password"
+                minLength={15} maxLength={1024} />
+            </label>
+            <label className="block">Re-enter new password
+              <input name="confirm_password" className={inputClass} type="password" required autoComplete="new-password"
+                minLength={15} maxLength={1024} />
+            </label>
+            <p>Use at least 15 characters. Changing your password ends all current sign-ins.</p>
+            <button className={buttonClass} disabled={pending}>Update password</button>
+          </form>
+        </details>
+      )}
       {managed && (
         <div className="grid gap-4 md:grid-cols-2">
           <section className="space-y-3 rounded-lg border p-4">

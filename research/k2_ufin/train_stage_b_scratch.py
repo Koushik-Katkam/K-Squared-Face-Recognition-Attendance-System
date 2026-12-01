@@ -14,6 +14,8 @@ Safeguards:
 
 import argparse
 import csv
+import hashlib
+import json
 import math
 import os
 from pathlib import Path
@@ -31,6 +33,7 @@ import torchvision.transforms as transforms
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from k2_ufin_stage_b import K2UFINStageB, relational_distillation_loss
+from dataset_manifest import NearDuplicateIndex, compute_dhash64
 
 
 class ArcFaceLoss(nn.Module):
@@ -70,10 +73,21 @@ class ArcFaceLoss(nn.Module):
 class ONNXTeacherModel:
     """Authentic teacher ONNX inference wrapper for knowledge distillation."""
 
-    def __init__(self, model_path: str, device: torch.device | str = "cpu"):
+    SFACE_SHA256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+
+    def __init__(self, model_path: str, device: torch.device | str = "cpu", expected_hash=None,
+                 input_range="rgb255"):
         if not os.path.isfile(model_path):
             raise FileNotFoundError(f"Teacher ONNX model weights not found: {model_path}")
+        with open(model_path, "rb") as stream:
+            self.sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        if self.sha256 != (expected_hash or self.SFACE_SHA256):
+            raise ValueError("Teacher ONNX digest differs from expected SHA-256")
+        if input_range not in ("rgb255", "normalized") or (self.sha256 == self.SFACE_SHA256 and input_range != "rgb255"):
+            raise ValueError("Invalid teacher preprocessing contract")
+        self.input_range = input_range
         import onnxruntime as ort
+        ort.disable_telemetry_events()
 
         self.model_path = model_path
         self.device = device
@@ -85,12 +99,15 @@ class ONNXTeacherModel:
         )
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
+        opts.intra_op_num_threads = max(1, torch.get_num_threads())
         self.session = ort.InferenceSession(model_path, opts, providers=providers)
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
     def __call__(self, images_tensor: torch.Tensor) -> torch.Tensor:
         img_np = images_tensor.detach().cpu().numpy().astype(np.float32)
+        if self.input_range == "rgb255":
+            img_np = (img_np + 1.0) * 127.5
         batch_size = img_np.shape[0]
         if batch_size == 1:
             outputs = self.session.run([self.output_name], {self.input_name: img_np})[0]
@@ -155,10 +172,16 @@ def _load_annotations_manifest(safe_root: Path) -> Dict[str, Tuple[Optional[floa
             rel = (row.get("rel_path") or "").strip().replace("\\", "/")
             if not rel or ".." in Path(rel).parts:
                 continue
-            q_raw = row.get("quality_score", "").strip()
-            p_raw = row.get("is_spoof", "").strip()
+            if rel in annotations:
+                raise ValueError("Duplicate annotation for the same image")
+            q_raw = (row.get("quality_score") or "").strip()
+            p_raw = (row.get("is_spoof") or "").strip()
             q_val = float(q_raw) if q_raw != "" else None
             p_val = int(p_raw) if p_raw != "" else None
+            if q_val is not None and not (0 <= q_val <= 1):
+                raise ValueError("Quality label must be finite and in [0,1]")
+            if p_val is not None and p_val not in (0, 1):
+                raise ValueError("PAD label must be 0 or 1")
             annotations[rel] = (q_val, p_val)
     return annotations
 
@@ -323,20 +346,28 @@ def train_stage_b(
     teacher_model_path: Optional[str] = None,
     output_dir: Path = Path("research/k2_ufin/checkpoints"),
     synthetic_smoke_test: bool = False,
+    teacher_sha256: Optional[str] = None,
+    teacher_input_range: str = "rgb255",
+    embedding_dim: int = 128,
+    seed: int = 42,
+    resume: bool = False,
 ) -> Path:
+    if embedding_dim not in (128, 256, 512) or batch_size < 2 or epochs < 1:
+        raise ValueError("Choose 128, 256 or 512 dimensions, batch size >=2 and positive epochs")
+    torch.manual_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # 1. Fail closed when --distill is enabled without valid ONNX teacher weights (NEW-42)
     teacher_model: Optional[ONNXTeacherModel] = None
     if enable_distill:
         t_path = teacher_model_path or "backend/models/face_recognition_sface_2021dec.onnx"
-        if not os.path.exists(t_path) and os.path.exists("models/face_recognition_sface_2021dec.onnx"):
+        if teacher_model_path is None and not os.path.exists(t_path) and os.path.exists("models/face_recognition_sface_2021dec.onnx"):
             t_path = "models/face_recognition_sface_2021dec.onnx"
         if not os.path.isfile(t_path):
             raise FileNotFoundError(
                 f"Teacher ONNX model missing at '{t_path}'. Refusing random-tensor distillation fallback."
             )
-        teacher_model = ONNXTeacherModel(t_path, device=device)
+        teacher_model = ONNXTeacherModel(t_path, device=device, expected_hash=teacher_sha256, input_range=teacher_input_range)
 
     # 2. Enforce explicit separation between real training and synthetic smoke testing (NEW-41)
     if synthetic_smoke_test:
@@ -356,8 +387,35 @@ def train_stage_b(
         num_classes = len(train_dataset.identity_to_idx)  # type: ignore[attr-defined]
         ckpt_filename = "k2_ufin_stage_b_final.pt"
 
-    model = K2UFINStageB(embedding_dim=128).to(device)
-    arcface_head = ArcFaceLoss(num_classes=num_classes, embedding_dim=128, initial_margin=m_start).to(device)
+    if len(train_dataset) < 2:
+        raise ValueError("At least two training samples are required for batch normalization")
+    data_signature = "synthetic-smoke-v1"
+    if not synthetic_smoke_test:
+        digest = hashlib.sha256()
+        seen = set()
+        training_images = NearDuplicateIndex()
+        for split, ds in (("train", train_dataset), ("validation", val_dataset)):
+            for filename, *labels in ds.samples:
+                with open(filename, "rb") as stream:
+                    signature = hashlib.file_digest(stream, "sha256").hexdigest()
+                if signature in seen:
+                    raise ValueError("Duplicate image content across training dataset")
+                seen.add(signature)
+                perceptual = compute_dhash64(Path(filename))
+                if split == "train":
+                    training_images.add(perceptual)
+                elif next(training_images.matches(perceptual), None) is not None:
+                    raise ValueError("Possible train/validation near duplicate; adjudicate the dataset")
+                digest.update(json.dumps([split, Path(filename).relative_to(Path(data_dir).resolve()).as_posix(),
+                                          labels, signature]).encode())
+        data_signature = digest.hexdigest()
+    config = dict(data_signature=data_signature, synthetic=synthetic_smoke_test, epochs=epochs, seed=seed,
+                  embedding_dim=embedding_dim, batch_size=batch_size, warmup_epochs=warmup_epochs,
+                  margin_start=m_start, margin_end=m_end, learning_rate=learning_rate, device=str(device),
+                  teacher_sha256=teacher_model.sha256 if teacher_model else None,
+                  teacher_input_range=teacher_input_range, torch_version=str(torch.__version__))
+    model = K2UFINStageB(embedding_dim=embedding_dim).to(device)
+    arcface_head = ArcFaceLoss(num_classes=num_classes, embedding_dim=embedding_dim, initial_margin=m_start).to(device)
 
     pad_criterion = nn.CrossEntropyLoss()
     quality_criterion = nn.MSELoss()
@@ -369,12 +427,39 @@ def train_stage_b(
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-5)
 
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    # Fold a singleton tail into the preceding batch instead of passing one example to BatchNorm1d.
+    def epoch_loader(epoch):
+        order = torch.randperm(len(train_dataset), generator=torch.Generator().manual_seed(seed+epoch)).tolist()
+        batches = [order[i:i+batch_size] for i in range(0, len(order), batch_size)]
+        if len(batches[-1]) == 1:
+            batches[-2].extend(batches.pop())
+        return DataLoader(train_dataset, batch_sampler=batches)
+
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False) if len(val_dataset) > 0 else None
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    for epoch in range(1, epochs + 1):
+    checkpoint_path = output_dir / ckpt_filename
+    start_epoch = 0
+    if resume:
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if checkpoint.get("config") != config:
+            raise ValueError("Checkpoint differs from requested training configuration or dataset")
+        model.load_state_dict(checkpoint["model_state_dict"])
+        arcface_head.load_state_dict(checkpoint["arcface_state_dict"])
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+        torch.set_rng_state(checkpoint["cpu_rng"])
+        if device.type == "cuda":
+            torch.cuda.set_rng_state_all(checkpoint["cuda_rng"])
+        start_epoch = checkpoint["epoch"]
+    elif checkpoint_path.exists():
+        raise FileExistsError("Use --resume or a fresh output directory")
+    if start_epoch == epochs:
+        return checkpoint_path
+
+    for epoch in range(start_epoch + 1, epochs + 1):
+        train_loader = epoch_loader(epoch)
         t0 = time.perf_counter()
         current_margin = get_margin_for_epoch(epoch, warmup_epochs, m_start, m_end)
         arcface_head.set_margin(current_margin)
@@ -442,16 +527,18 @@ def train_stage_b(
             f"Train Acc: {train_acc:.1f}% | Val Acc: {val_acc_str} | Time: {time.perf_counter() - t0:.2f}s"
         )
 
-    checkpoint_path = output_dir / ckpt_filename
-    torch.save({
-        "epoch": epochs,
-        "is_synthetic_smoke_test": synthetic_smoke_test,
-        "dataset_dir": str(data_dir) if data_dir else None,
-        "model_state_dict": model.state_dict(),
-        "arcface_state_dict": arcface_head.state_dict(),
-        "margin": m_end,
-        "embedding_dim": 128,
-    }, checkpoint_path)
+        temporary = checkpoint_path.with_suffix(".tmp")
+        torch.save({
+            "epoch": epoch, "config": config, "is_synthetic_smoke_test": synthetic_smoke_test,
+            "model_state_dict": model.state_dict(), "arcface_state_dict": arcface_head.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(), "scheduler_state_dict": scheduler.state_dict(),
+            "cpu_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
+            "margin": current_margin, "embedding_dim": embedding_dim, "production_approved": False,
+            "training_loss": total_loss/max(1, len(train_loader)), "train_correct": correct_identities,
+            "train_count": total_identities, "validation_correct": val_correct if val_loader else None,
+            "validation_count": val_total if val_loader else 0,
+        }, temporary)
+        os.replace(temporary, checkpoint_path)
     print(f"\n[Checkpoint Saved] -> {checkpoint_path}")
     return checkpoint_path
 
@@ -466,9 +553,17 @@ if __name__ == "__main__":
     parser.add_argument("--data-dir", type=str, default=None)
     parser.add_argument("--teacher-model", type=str, default=None)
     parser.add_argument("--synthetic-smoke-test", action="store_true", help="Explicit CI synthetic pipeline smoke test")
+    parser.add_argument("--output", type=Path, default=Path("research/k2_ufin/checkpoints"))
+    parser.add_argument("--embedding-dim", type=int, choices=[128, 256, 512], default=128)
+    parser.add_argument("--teacher-sha256")
+    parser.add_argument("--teacher-input-range", choices=["rgb255", "normalized"], default="rgb255")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     train_stage_b(
+        output_dir=args.output, seed=args.seed, resume=args.resume, embedding_dim=args.embedding_dim,
+        teacher_sha256=args.teacher_sha256, teacher_input_range=args.teacher_input_range,
         epochs=args.epochs,
         batch_size=args.batch_size,
         learning_rate=args.lr,

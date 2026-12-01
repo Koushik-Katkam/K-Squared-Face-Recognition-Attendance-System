@@ -1,4 +1,4 @@
-"""Check Git tree contents for biometric artifacts without logging student data."""
+"""Check Git trees and APK contents for biometric artifacts without logging student data."""
 
 import argparse
 import hashlib
@@ -6,6 +6,10 @@ import json
 from pathlib import PurePosixPath
 import subprocess
 import sys
+import zipfile
+
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_ARCHIVE_JSON_BYTES = 64 * 1024 * 1024
 
 
 def forbidden_path(path):
@@ -36,6 +40,13 @@ def contains_template(node):
     return False
 
 
+def suspicious_json(raw):
+    try:
+        return contains_template(json.loads(raw))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return True
+
+
 def scan_tree(revision, blob_results, reported):
     entries = subprocess.check_output(["git", "ls-tree", "-rlz", revision]).split(b"\0")
     for entry in filter(None, entries):
@@ -46,19 +57,45 @@ def scan_tree(revision, blob_results, reported):
         if not suspect and kind == b"blob" and path.lower().endswith(".json"):
             if oid not in blob_results:
                 # Large JSON data needs explicit review before shipping.
-                if int(size) > 16 * 1024 * 1024:
+                if int(size) > MAX_JSON_BYTES:
                     blob_results[oid] = True
                 else:
                     raw = subprocess.check_output(["git", "cat-file", "blob", oid])
-                    try:
-                        blob_results[oid] = contains_template(json.loads(raw))
-                    except (ValueError, UnicodeDecodeError, RecursionError):
-                        blob_results[oid] = True
+                    blob_results[oid] = suspicious_json(raw)
             suspect = blob_results[oid]
         if suspect and (path_bytes, oid) not in reported:
             reported.add((path_bytes, oid))
             print("Review path SHA-256", hashlib.sha256(path_bytes).hexdigest(),
                   "tree reference", revision)
+
+
+def scan_archive(archive):
+    """Check original member names and bounded JSON contents without extracting the archive."""
+    candidates = 0
+    inspected_json_bytes = 0
+    try:
+        with zipfile.ZipFile(archive) as artifact:
+            for entry in artifact.infolist():
+                if entry.is_dir():
+                    continue
+                name = PurePosixPath(entry.filename.lower().replace("\\", "/"))
+                suspect = forbidden_path(name.as_posix()) or name.suffix in {".db", ".sqlite", ".sqlite3"}
+                if not suspect and name.suffix == ".json":
+                    inspected_json_bytes += entry.file_size
+                    if entry.file_size > MAX_JSON_BYTES or inspected_json_bytes > MAX_ARCHIVE_JSON_BYTES:
+                        suspect = True
+                    else:
+                        with artifact.open(entry) as stream:
+                            raw = stream.read(MAX_JSON_BYTES + 1)
+                        suspect = len(raw) > MAX_JSON_BYTES or suspicious_json(raw)
+                if suspect:
+                    candidates += 1
+                    print("Review archive member SHA-256", hashlib.sha256(entry.filename.encode("utf-8")).hexdigest())
+    except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        print("Could not complete archive inspection.", file=sys.stderr)
+        return 1
+    print(f"Archive biometric artifact candidates: {candidates}")
+    return int(bool(candidates))
 
 
 def main(revision, *, history=False):
@@ -84,7 +121,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("revision", nargs="?", default="HEAD")
     parser.add_argument("--history", action="store_true", help="Scan all locally reachable ancestors.")
+    parser.add_argument("--archive", help="Inspect a local APK or ZIP instead of a Git tree.")
     args = parser.parse_args()
     if args.revision.startswith("-"):
         parser.error("revision cannot begin with a hyphen")
+    if args.archive:
+        if args.revision != "HEAD" or args.history:
+            parser.error("archive inspection accepts only a local archive path")
+        sys.exit(scan_archive(args.archive))
     sys.exit(main(args.revision, history=args.history))

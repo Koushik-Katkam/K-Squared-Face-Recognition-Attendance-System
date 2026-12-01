@@ -18,6 +18,7 @@ from app.core.security import decode_access_token
 from app.domain.enums import UserRole
 from app.domain.models.academic import User, Faculty
 from app.services.auth_session_service import validate_session
+from app.services.mfa_service import enforce_session_policy
 
 logger = logging.getLogger(__name__)
 security_scheme = HTTPBearer(auto_error=False)
@@ -28,7 +29,7 @@ def get_correlation_id(x_correlation_id: Optional[str] = Header(None)) -> str:
     return x_correlation_id or f"req-{uuid.uuid4().hex[:12]}"
 
 
-def get_current_user(
+def get_current_account(
     auth: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
     db: Session = Depends(get_db),
 ) -> User:
@@ -90,11 +91,26 @@ def get_current_user(
         user_id=str(user.id),
         role=user_role_val,
         department_id=str(user.department_id or ""),
-        bypass_rls=(user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN)),
+        bypass_rls=user.role == UserRole.SUPER_ADMIN,
     )
 
-    db.info["auth_session"] = validate_session(db, user, payload)
+    session = validate_session(db, user, payload)
+    enforce_session_policy(user, session)
+    db.info["auth_session"] = session
     return user
+
+
+def require_institutional_access(user: User) -> User:
+    if user.role == UserRole.DEVELOPER:
+        raise PermissionDeniedError(
+            "Technical operator accounts are limited to account security and system health.",
+            reason_code="ROLE_NOT_AUTHORIZED",
+        )
+    return user
+
+
+def get_current_user(user: User = Depends(get_current_account)) -> User:
+    return require_institutional_access(user)
 
 
 def get_optional_current_user(
@@ -105,7 +121,7 @@ def get_optional_current_user(
     if not auth:
         return None
     try:
-        return get_current_user(auth, db)
+        return get_current_account(auth, db)
     except (AuthenticationError, SQLAlchemyError, ValueError) as exc:
         logger.debug("Optional bearer auth rejected: %s", exc)
         db.rollback()
@@ -115,16 +131,13 @@ def get_optional_current_user(
 
 
 def require_roles(allowed_roles: List[UserRole]):
-    """Role-based authorization dependency guard with 5-tier hierarchical inheritance."""
+    """Allow listed institutional roles and their scoped inheritance."""
     def role_checker(current_user: User = Depends(get_current_user)) -> User:
         user_role = current_user.role
         is_authorized = user_role in allowed_roles
 
-        # DEVELOPER possesses unrestricted system-wide authority across all tiers
-        if user_role == UserRole.DEVELOPER:
-            is_authorized = True
         # SUPER_ADMIN possesses campus-wide institutional authority and satisfies ADMIN, SUB_ADMIN, FACULTY requirements
-        elif user_role == UserRole.SUPER_ADMIN:
+        if user_role == UserRole.SUPER_ADMIN:
             if any(r in (UserRole.ADMIN, UserRole.SUB_ADMIN, UserRole.FACULTY) for r in allowed_roles):
                 is_authorized = True
         # SUB_ADMIN inherits FACULTY privileges, but FACULTY cannot act as SUB_ADMIN
@@ -143,12 +156,13 @@ def require_roles(allowed_roles: List[UserRole]):
 def check_department_access(current_user: User, department_id: Optional[str]) -> None:
     """
     Enforces strict department scoping:
-    - DEVELOPER and SUPER_ADMIN have campus-wide access across all departments.
+    - SUPER_ADMIN has campus-wide access across all departments.
     - ADMIN, SUB_ADMIN, and FACULTY are strictly restricted to their assigned department.
       If their department_id is missing/None, or target department_id is missing/None,
       they fail closed and cannot access any department.
     """
-    if current_user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN):
+    require_institutional_access(current_user)
+    if current_user.role == UserRole.SUPER_ADMIN:
         return
 
     if not department_id:

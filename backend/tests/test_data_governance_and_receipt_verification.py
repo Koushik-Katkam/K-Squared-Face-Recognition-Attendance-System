@@ -412,7 +412,7 @@ def test_governance_hierarchical_permissions_and_student_self_consent(db_session
     db_session.add_all([super_admin, dev_user, student_user, intruder_student])
     db_session.flush()
 
-    # 1. Purge permission check: SUPER_ADMIN and DEVELOPER allowed
+    # 1. Purge permission check: SUPER_ADMIN allowed; developer denied
     # (will return empty purge response when no finalized frames exist, but must NOT raise PermissionDeniedError)
     resp_super = GovernanceService.purge_raw_frames(
         db=db_session,
@@ -422,13 +422,11 @@ def test_governance_hierarchical_permissions_and_student_self_consent(db_session
     )
     assert resp_super is not None
 
-    resp_dev = GovernanceService.purge_raw_frames(
-        db=db_session,
-        request=PurgeRequest(retention_days=30),
-        user=dev_user,
-        correlation_id="corr-dev-purge",
-    )
-    assert resp_dev is not None
+    with pytest.raises(PermissionDeniedError):
+        GovernanceService.purge_raw_frames(
+            db=db_session, request=PurgeRequest(retention_days=30),
+            user=dev_user, correlation_id="corr-dev-purge",
+        )
 
     # Student cannot purge raw frames
     with pytest.raises(PermissionDeniedError) as exc_purge:

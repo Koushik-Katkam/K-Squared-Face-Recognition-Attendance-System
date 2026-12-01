@@ -30,6 +30,8 @@ class StudentProfileResponse(BaseModel):
     institutional_email: Optional[str] = None
     cohort_name: str
     department_name: str
+    department_code: str
+    academic_year: str
     lifecycle_status: str = "ACTIVE"
 
 
@@ -93,6 +95,8 @@ def get_my_profile(
         institutional_email=student.institutional_email,
         cohort_name=student.cohort.name if student.cohort else "Assigned Cohort",
         department_name=student.cohort.department.name if student.cohort and student.cohort.department else "Department",
+        department_code=student.cohort.department.code,
+        academic_year=f"{student.cohort.admission_year}-{student.cohort.graduation_year}",
         lifecycle_status=life_status,
     )
     return ResponseEnvelope(data=data, correlation_id=correlation_id)

@@ -297,8 +297,7 @@ class StudentService:
             correlation_id=correlation_id,
         )
         db.add(audit)
-        db.commit()
-        db.refresh(appeal)
+        db.flush()
 
         dept_id = student.cohort.department_id if (student and student.cohort) else None
         event_payload = {
@@ -325,6 +324,8 @@ class StudentService:
                 db=db,
             )
 
+        db.commit()
+        db.refresh(appeal)
         return appeal
 
     @staticmethod
@@ -455,8 +456,7 @@ class StudentService:
             correlation_id=correlation_id,
         )
         db.add(audit)
-        db.commit()
-        db.refresh(appeal)
+        db.flush()
 
         dept_id = reviewer.department_id
         event_payload = {
@@ -485,6 +485,8 @@ class StudentService:
                 db=db,
             )
 
+        db.commit()
+        db.refresh(appeal)
         return appeal
 
     @staticmethod
@@ -523,8 +525,7 @@ class StudentService:
             correlation_id=correlation_id,
         )
         db.add(audit)
-        db.commit()
-        db.refresh(correction)
+        db.flush()
 
         dept_id = student.cohort.department_id if (student and student.cohort) else None
         event_payload = {
@@ -552,6 +553,8 @@ class StudentService:
                 db=db,
             )
 
+        db.commit()
+        db.refresh(correction)
         return correction
 
     @staticmethod
@@ -643,8 +646,7 @@ class StudentService:
             correlation_id=correlation_id,
         )
         db.add(audit)
-        db.commit()
-        db.refresh(correction)
+        db.flush()
 
         dept_id = reviewer.department_id
         event_payload = {
@@ -672,4 +674,6 @@ class StudentService:
                 db=db,
             )
 
+        db.commit()
+        db.refresh(correction)
         return correction

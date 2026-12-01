@@ -14,6 +14,8 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+ort.disable_telemetry_events()
+
 REFERENCE_5_PTS = np.array(
     [
         [38.2946, 51.6963],

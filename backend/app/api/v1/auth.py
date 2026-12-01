@@ -10,13 +10,19 @@ from pydantic import EmailStr
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
-from app.api.dependencies import get_current_user, get_correlation_id, require_roles
+from app.api.dependencies import get_current_account, get_correlation_id, require_roles
 from app.core.config import settings
 from app.core.database import get_db
 from app.domain.enums import UserRole
 from app.domain.models.academic import User
 from app.schemas.auth import (
     LoginRequest,
+    MfaConfirmationRequest,
+    MfaRecoveryCodesResponse,
+    MfaRecoveryReplacementRequest,
+    MfaSetupRequest,
+    MfaSetupResponse,
+    MfaStatus,
     TokenResponse,
     UserResponse,
     FirebaseLoginRequest,
@@ -30,7 +36,7 @@ from app.schemas.auth import (
     RevokeUserSessionsRequest,
 )
 from app.schemas.common import ResponseEnvelope
-from app.services import account_grant_service, auth_session_service
+from app.services import account_grant_service, auth_session_service, mfa_service
 from app.services.auth_service import AuthService
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -54,7 +60,7 @@ def login(
             detail="Too many sign-in attempts. Try again shortly.",
             headers={"Retry-After": str(retry_after)},
         )
-    token = AuthService.authenticate_user(db, creds)
+    token = AuthService.authenticate_user(db, creds, correlation_id)
     return ResponseEnvelope(data=token, correlation_id=correlation_id)
 
 
@@ -65,13 +71,13 @@ def firebase_login(
     correlation_id: str = Depends(get_correlation_id),
 ):
     """Exchanges a verified Firebase ID token for a scoped institutional JWT token."""
-    token = AuthService.authenticate_firebase_token(db, creds)
+    token = AuthService.authenticate_firebase_token(db, creds, correlation_id)
     return ResponseEnvelope(data=token, correlation_id=correlation_id)
 
 
 @router.get("/me", response_model=ResponseEnvelope[UserResponse])
 def get_me(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_account),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """Returns currently authenticated user profile."""
@@ -80,7 +86,7 @@ def get_me(
 
 @router.post("/refresh", response_model=ResponseEnvelope[TokenResponse])
 def refresh_token(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_account),
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
@@ -91,7 +97,7 @@ def refresh_token(
 
 @router.post("/logout", response_model=ResponseEnvelope[dict])
 def logout(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_account),
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
@@ -103,12 +109,12 @@ def logout(
 @router.post("/change-password", response_model=ResponseEnvelope[dict])
 def change_password(
     req: ChangePasswordRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_account),
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """Changes password for the current user and revokes all older active sessions."""
-    AuthService.change_password(db, current_user, req.current_password, req.new_password)
+    AuthService.change_password(db, current_user, req.current_password, req.new_password, correlation_id)
     return ResponseEnvelope(data={"message": "Password updated successfully. Prior sessions revoked."}, correlation_id=correlation_id)
 
 
@@ -158,7 +164,7 @@ def _session_inventory(db: Session, account: User) -> list[AuthSessionResponse]:
 
 @router.get("/sessions", response_model=ResponseEnvelope[list[AuthSessionResponse]])
 def list_current_account_sessions(
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_account),
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
@@ -168,7 +174,7 @@ def list_current_account_sessions(
 @router.delete("/sessions/{session_id}", response_model=ResponseEnvelope[dict])
 def revoke_current_account_session(
     session_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_account),
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
@@ -252,3 +258,52 @@ def redeem_account_code(
 ):
     account_grant_service.redeem(db, req.code, req.new_password, correlation_id)
     return ResponseEnvelope(data={"password_updated": True}, correlation_id=correlation_id)
+
+
+@router.get("/mfa/status", response_model=ResponseEnvelope[MfaStatus])
+def mfa_status(
+    current_user: User = Depends(get_current_account),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    return ResponseEnvelope(
+        data=MfaStatus.model_validate(mfa_service.status(db, current_user)), correlation_id=correlation_id,
+    )
+
+
+@router.post("/mfa/setup", response_model=ResponseEnvelope[MfaSetupResponse])
+def begin_mfa_setup(
+    req: MfaSetupRequest,
+    current_user: User = Depends(get_current_account),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    result = ResponseEnvelope(
+        data=MfaSetupResponse.model_validate(mfa_service.begin_enrollment(db, current_user, req.current_password)),
+        correlation_id=correlation_id,
+    )
+    return JSONResponse(content=result.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+
+
+@router.post("/mfa/confirm", response_model=ResponseEnvelope[MfaRecoveryCodesResponse])
+def confirm_mfa_setup(
+    req: MfaConfirmationRequest,
+    current_user: User = Depends(get_current_account),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    codes = mfa_service.confirm_enrollment(db, current_user, req.code, correlation_id)
+    result = ResponseEnvelope(data=MfaRecoveryCodesResponse(recovery_codes=codes), correlation_id=correlation_id)
+    return JSONResponse(content=result.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+
+
+@router.post("/mfa/recovery-codes", response_model=ResponseEnvelope[MfaRecoveryCodesResponse])
+def replace_mfa_recovery_codes(
+    req: MfaRecoveryReplacementRequest,
+    current_user: User = Depends(get_current_account),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    codes = mfa_service.replace_recovery_codes(db, current_user, req.current_password, req.code, correlation_id)
+    result = ResponseEnvelope(data=MfaRecoveryCodesResponse(recovery_codes=codes), correlation_id=correlation_id)
+    return JSONResponse(content=result.model_dump(mode="json"), headers={"Cache-Control": "no-store"})

@@ -2,6 +2,7 @@
 K² FRS — Phase 0 Configuration Boundary & Contract Parity Tests.
 """
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.config import Settings
+from app.main import create_application
 
 
 def test_production_and_staging_reject_insecure_secret_key():
@@ -41,3 +43,10 @@ def test_contract_parity_checker_passes():
         check=False,
     )
     assert res.returncode == 0, f"Contract parity check failed:\n{res.stdout}\n{res.stderr}"
+
+
+def test_canonical_openapi_matches_fastapi_schema():
+    repo_root = Path(__file__).resolve().parents[2]
+    canonical = json.loads((repo_root / "packages" / "contracts" / "openapi.json").read_text(encoding="utf-8"))
+    generated = json.loads(json.dumps(create_application().openapi()))
+    assert canonical == generated

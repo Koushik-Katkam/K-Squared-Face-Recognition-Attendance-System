@@ -9,6 +9,7 @@ import hashlib
 import logging
 import math
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
 from PIL import Image
@@ -17,6 +18,14 @@ import cv2
 from app.worker.contracts import EmbeddingResult, RetrievalCandidate, QualityResult
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PreparedRoster:
+    """Read-only normalized templates scoped to a single job's consent-checked roster."""
+    student_ids: tuple[str, ...]
+    matrix: np.ndarray
+    valid: np.ndarray
 
 
 class RecognizerAdapter:
@@ -118,6 +127,7 @@ class RecognizerAdapter:
 
         try:
             import onnxruntime as ort
+            ort.disable_telemetry_events()
             sess_opts = ort.SessionOptions()
             sess_opts.log_severity_level = 3
             self._ort_session = ort.InferenceSession(
@@ -271,6 +281,21 @@ class RecognizerAdapter:
         """Clears cached normalized gallery matrices after enrollment or consent mutations."""
         cls._GALLERY_CACHE.clear()
 
+    @staticmethod
+    def prepare_roster(enrolled_profiles: Dict[str, List[float]]) -> PreparedRoster:
+        ids = tuple(enrolled_profiles)
+        if not ids:
+            return PreparedRoster(ids, np.empty((0, 0), np.float32), np.empty(0, bool))
+        matrix = np.array(list(enrolled_profiles.values()), dtype=np.float32)
+        if matrix.ndim != 2 or matrix.shape[1] == 0:
+            raise ValueError("Invalid roster embedding dimensions")
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        valid = np.isfinite(norms[:, 0]) & (norms[:, 0] > 0)
+        matrix[~valid] = 0
+        matrix /= np.where(valid[:, None], norms, 1.0)
+        matrix.flags.writeable = valid.flags.writeable = False
+        return PreparedRoster(ids, matrix, valid)
+
     @classmethod
     def _get_cached_normalized_gallery(
         cls, enrolled_profiles: Dict[str, List[float]]
@@ -300,7 +325,7 @@ class RecognizerAdapter:
             return cached
 
         norms = np.linalg.norm(gallery_mat, axis=1, keepdims=True)
-        valid_mask = norms.ravel() > 0.0
+        valid_mask = np.isfinite(norms.ravel()) & (norms.ravel() > 0.0)
         safe_norms = np.where(norms > 0.0, norms, 1.0)
         normalized_mat = gallery_mat / safe_norms
 
@@ -312,7 +337,7 @@ class RecognizerAdapter:
     def search_exact_roster(
         self,
         query_vector: List[float],
-        enrolled_profiles: Dict[str, List[float]],  # student_id -> vector
+        enrolled_profiles: Dict[str, List[float]] | PreparedRoster,
         match_threshold: float = 0.363,
         margin_threshold: float = 0.10,
     ) -> RetrievalCandidate:
@@ -320,31 +345,29 @@ class RecognizerAdapter:
         Vectorized exact 1:N cosine retrieval across the enrolled roster gallery.
         Reuses cached L2-normalized gallery matrix across faces and evaluates top-1/top-2 margin.
         """
-        if not enrolled_profiles:
+        if isinstance(enrolled_profiles, PreparedRoster):
+            student_ids = enrolled_profiles.student_ids
+            normalized_mat, valid_mask = enrolled_profiles.matrix, enrolled_profiles.valid
+        else:
+            student_ids, normalized_mat, valid_mask = self._get_cached_normalized_gallery(enrolled_profiles)
+        if not student_ids or not valid_mask.any():
             return RetrievalCandidate(
-                student_id="",
-                similarity_score=0.0,
-                margin_to_second=0.0,
-                is_matched=False,
-                reason_code="GALLERY_EMPTY_NO_ENROLLED_PROFILES",
+                student_id="", similarity_score=0.0, margin_to_second=0.0,
+                is_matched=False, reason_code="GALLERY_EMPTY_NO_ENROLLED_PROFILES",
             )
 
         q = np.asarray(query_vector, dtype=np.float32)
         q_norm = float(np.linalg.norm(q))
-        if math.isclose(q_norm, 0.0, abs_tol=1e-9):
-            first_id = next(iter(enrolled_profiles.keys()))
+        if q.shape != (normalized_mat.shape[1],) or not math.isfinite(q_norm) or q_norm < 1e-9:
             return RetrievalCandidate(
-                student_id=first_id,
-                similarity_score=0.0,
-                margin_to_second=0.0,
-                is_matched=False,
-                reason_code="BELOW_MATCH_THRESHOLD",
+                student_id="", similarity_score=0.0, margin_to_second=0.0,
+                is_matched=False, reason_code="BELOW_MATCH_THRESHOLD",
             )
-        q_unit = q / q_norm
-
-        student_ids, normalized_mat, valid_mask = self._get_cached_normalized_gallery(enrolled_profiles)
-        sims = normalized_mat @ q_unit
-        sims = np.where(valid_mask, sims, 0.0)
+        sims = normalized_mat @ (q / q_norm)
+        sims = np.where(valid_mask, sims, -np.inf)
+        if not valid_mask.all():
+            student_ids = [sid for sid, usable in zip(student_ids, valid_mask) if usable]
+            sims = sims[valid_mask]
 
         n = len(student_ids)
         if n == 1:

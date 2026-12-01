@@ -15,29 +15,18 @@ import {
   FileCheck2,
   Building2,
   RefreshCw,
-  Lock,
-  Mail,
   AlertCircle,
   Eye,
 } from "lucide-react";
 import {
   getStoredUser,
-  login,
   getAdminDashboardMetrics,
   AdminDashboardMetrics,
-  StoredAuthUser,
 } from "@/lib/api";
 
 export default function AdminDashboardPage() {
   const router = useRouter();
-  const [user, setUser] = useState<StoredAuthUser | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
-
-  // Login form state (if not authenticated)
-  const [loginEmail, setLoginEmail] = useState("");
-  const [loginPassword, setLoginPassword] = useState("");
-  const [loginLoading, setLoginLoading] = useState(false);
-  const [loginError, setLoginError] = useState<string | null>(null);
 
   // Live dashboard data
   const [metrics, setMetrics] = useState<AdminDashboardMetrics | null>(null);
@@ -45,14 +34,14 @@ export default function AdminDashboardPage() {
   const [metricsError, setMetricsError] = useState<string | null>(null);
 
   useEffect(() => {
-    const u = getStoredUser();
-    setUser(u);
-    setCheckingAuth(false);
-
-    if (u) {
-      void loadLiveMetrics();
+    const user = getStoredUser();
+    if (!user || user.role === "DEVELOPER") {
+      router.replace(user ? "/system/readiness" : "/login");
+      return;
     }
-  }, []);
+    setCheckingAuth(false);
+    void loadLiveMetrics();
+  }, [router]);
 
   const loadLiveMetrics = async () => {
     setLoadingMetrics(true);
@@ -72,133 +61,12 @@ export default function AdminDashboardPage() {
     }
   };
 
-  const handleAdminLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!loginEmail.trim() || !loginPassword.trim()) {
-      setLoginError("Please enter your administrator email and password.");
-      return;
-    }
-
-    setLoginLoading(true);
-    setLoginError(null);
-
-    try {
-      const res = await login(loginEmail.trim(), loginPassword, true);
-      if (res) {
-        setUser({
-          user_id: res.user_id,
-          email: res.email,
-          role: res.role,
-        });
-        loadLiveMetrics();
-      } else {
-        setLoginError("Invalid administrator credentials or insufficient permissions.");
-      }
-    } catch {
-      setLoginError("Unable to connect to FastAPI control plane. Ensure backend service is running.");
-    } finally {
-      setLoginLoading(false);
-    }
-  };
-
   if (checkingAuth) {
     return (
       <div className="flex items-center justify-center min-h-[50vh]">
         <div className="flex items-center space-x-2 text-slate-500 text-sm">
           <RefreshCw className="w-4 h-4 animate-spin text-institutional-navy" />
           <span>Verifying administrative authorization...</span>
-        </div>
-      </div>
-    );
-  }
-
-  // Not authenticated: render real administrator login interface
-  if (!user) {
-    return (
-      <div className="max-w-md mx-auto py-12 px-4">
-        <div className="bg-white p-8 rounded-2xl border border-slate-200 shadow-xl space-y-6">
-          <div className="text-center">
-            <div className="mx-auto w-12 h-12 rounded-xl bg-institutional-navy flex items-center justify-center text-white font-serif font-bold text-xl shadow-md">
-              K²
-            </div>
-            <h1 className="mt-4 font-serif text-2xl font-bold tracking-tight text-institutional-navy">
-              Administrator Authentication
-            </h1>
-            <p className="mt-1 text-xs text-slate-500">
-              Kakatiya University College of Engineering & Technology
-            </p>
-            <div className="mt-2 inline-flex items-center space-x-1.5 px-3 py-1 rounded-full text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200">
-              <ShieldCheck className="w-3.5 h-3.5 text-institutional-blue" />
-              <span>Server-Side Role & Resource Authorization</span>
-            </div>
-          </div>
-
-          {loginError && (
-            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-start space-x-2">
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-              <span>{loginError}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleAdminLogin} className="space-y-4">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
-                Institutional Admin Email
-              </label>
-              <div className="relative">
-                <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
-                <input
-                  type="email"
-                  required
-                  value={loginEmail}
-                  onChange={(e) => setLoginEmail(e.target.value)}
-                  placeholder="admin@kucet.ac.in"
-                  className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-institutional-navy focus:bg-white transition-all"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
-                Password
-              </label>
-              <div className="relative">
-                <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
-                <input
-                  type="password"
-                  required
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  placeholder="••••••••••••"
-                  className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-institutional-navy focus:bg-white transition-all"
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={loginLoading}
-              className="w-full py-2.5 px-4 bg-institutional-navy text-white rounded-xl text-sm font-semibold hover:bg-institutional-navy/90 disabled:opacity-50 transition-all shadow-md cursor-pointer flex items-center justify-center space-x-2"
-            >
-              {loginLoading ? (
-                <>
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>Authenticating...</span>
-                </>
-              ) : (
-                <span>Access Protected Console</span>
-              )}
-            </button>
-          </form>
-
-          <div className="pt-2 text-center">
-            <Link
-              href="/"
-              className="text-xs text-institutional-blue hover:text-institutional-navy font-medium underline"
-            >
-              Return to Public Student Enrollment Portal
-            </Link>
-          </div>
         </div>
       </div>
     );

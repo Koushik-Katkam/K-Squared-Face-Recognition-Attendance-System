@@ -10,7 +10,9 @@ from app.domain.enums import SessionState, UnitStatus
 
 class SessionCreateRequest(BaseModel):
     offering_id: str
+    slot_id: Optional[str] = None
     class_group_id: Optional[str] = None
+    client_request_id: Optional[str] = Field(None, min_length=16, max_length=128)
     planned_units: int = Field(default=1, ge=1, le=4, description="Instructional units conducted (1-4)")
     session_date: Optional[date] = None
 
@@ -49,10 +51,12 @@ class SessionResponse(BaseModel):
 
     id: str
     offering_id: str
+    slot_id: Optional[str] = None
     class_group_id: Optional[str] = None
     faculty_id: str
     session_date: date
     state: SessionState
+    manual_review: bool = False
     policy_version_id: str
     planned_units: int
     model_version: Optional[str] = None

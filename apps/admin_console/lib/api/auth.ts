@@ -1,6 +1,12 @@
-import { getApiBase, requestApiOrThrow, setStoredUser } from "./client";
+import { extractErrorMessage, getApiBase, requestApiOrThrow, setStoredUser } from "./client";
 import { purgeAdminSession } from "../session";
 import type { LoginResponse } from "./types";
+
+export class AuthenticatorSignInError extends Error {
+  constructor(message: string, readonly requestCode: boolean) {
+    super(message);
+  }
+}
 
 async function authenticateWithEndpoint(
   endpoint: string,
@@ -13,7 +19,16 @@ async function authenticateWithEndpoint(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const errorBody = await res.json().catch(() => null);
+      const reason = errorBody?.error?.reason_code;
+      const requestCode = reason === "MFA_CODE_REQUIRED" || reason === "MFA_CODE_INVALID";
+      if (requestCode || reason === "MFA_ENROLLMENT_REQUIRED" || reason === "MFA_CREDENTIAL_UNAVAILABLE") {
+        const fallback = requestCode ? "Enter an authenticator or recovery code." : "Contact your institution for authenticator access.";
+        throw new AuthenticatorSignInError(extractErrorMessage(errorBody, fallback), requestCode);
+      }
+      return null;
+    }
 
     const json = await res.json();
     const data = json && typeof json === "object" && "data" in json ? json.data : json;
@@ -32,6 +47,7 @@ async function authenticateWithEndpoint(
     }
     return null;
   } catch (error) {
+    if (error instanceof AuthenticatorSignInError) throw error;
     console.warn(`Authentication failure (${endpoint}):`, error);
     return null;
   }
@@ -40,16 +56,22 @@ async function authenticateWithEndpoint(
 export async function login(
   email: string,
   password: string,
-  remember: boolean = false
+  remember: boolean = false,
+  oneTimeCode?: string,
 ): Promise<LoginResponse | null> {
-  return authenticateWithEndpoint("/auth/login", { email, password }, remember);
+  return authenticateWithEndpoint("/auth/login", {
+    email, password, ...(oneTimeCode?.trim() && { one_time_code: oneTimeCode.trim() }),
+  }, remember);
 }
 
 export async function loginWithFirebase(
   firebaseIdToken: string,
-  remember: boolean = false
+  remember: boolean = false,
+  oneTimeCode?: string,
 ): Promise<LoginResponse | null> {
-  return authenticateWithEndpoint("/auth/firebase", { id_token: firebaseIdToken }, remember);
+  return authenticateWithEndpoint("/auth/firebase", {
+    id_token: firebaseIdToken, ...(oneTimeCode?.trim() && { one_time_code: oneTimeCode.trim() }),
+  }, remember);
 }
 
 export async function refreshApiToken(): Promise<boolean> {
@@ -126,5 +148,48 @@ export function redeemAccountCode(input: FormData) {
   return requestApiOrThrow("/auth/account-code/redeem", {
     method: "POST", body: JSON.stringify(Object.fromEntries(input)),
     fallbackError: "Could not redeem the code",
+  });
+}
+
+export function changeAccountPassword(currentPassword: string, newPassword: string) {
+  return requestApiOrThrow("/auth/change-password", {
+    method: "POST",
+    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    fallbackError: "Could not change the password",
+  });
+}
+
+export interface AuthenticatorStatus {
+  available: boolean;
+  enrolled: boolean;
+  required: boolean;
+}
+
+export interface AuthenticatorSetup {
+  setup_key: string;
+  expires_at: string;
+}
+
+interface AuthenticatorRecoveryCodes {
+  recovery_codes: string[];
+}
+
+export function getAuthenticatorStatus(): Promise<AuthenticatorStatus> {
+  return requestApiOrThrow("/auth/mfa/status", { fallbackError: "Could not load authenticator settings" });
+}
+
+export function startAuthenticatorSetup(input: FormData): Promise<AuthenticatorSetup> {
+  return requestApiOrThrow("/auth/mfa/setup", {
+    method: "POST", body: JSON.stringify(Object.fromEntries(input)),
+    fallbackError: "Could not start authenticator setup",
+  });
+}
+
+export function saveAuthenticatorCodes(
+  action: "confirm" | "recovery-codes", input: FormData,
+): Promise<AuthenticatorRecoveryCodes> {
+  return requestApiOrThrow(`/auth/mfa/${action}`, {
+    method: "POST", body: JSON.stringify(Object.fromEntries(input)),
+    fallbackError: "Could not save authenticator recovery codes",
   });
 }

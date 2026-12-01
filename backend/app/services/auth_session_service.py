@@ -13,11 +13,11 @@ from app.domain.models.audit import AuditEvent
 from app.domain.models.auth_session import AuthSession
 
 
-def create_session(db: Session, user: User) -> AuthSession:
+def create_session(db: Session, user: User, mfa_verified_at: datetime | None = None) -> AuthSession:
     now = datetime.now(timezone.utc)
     session = AuthSession(
         user_id=user.id, account_version=user.token_version,
-        created_at=now, last_refreshed_at=now,
+        created_at=now, last_refreshed_at=now, mfa_verified_at=mfa_verified_at,
         expires_at=now + timedelta(hours=settings.AUTH_SESSION_MAX_HOURS),
     )
     db.add(session)

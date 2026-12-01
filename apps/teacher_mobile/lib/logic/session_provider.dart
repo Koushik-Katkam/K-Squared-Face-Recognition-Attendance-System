@@ -1,4 +1,5 @@
-import 'dart:io' as io;
+import 'package:crypto/crypto.dart';
+import '../core/database/session_draft_store.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import '../core/network/api_service.dart';
@@ -66,6 +67,7 @@ class SessionWorkflowState {
   }
 }
 
+final sessionDraftStoreProvider = Provider<SessionDraftStore>((ref) => SessionDraftStore());
 final apiProvider = Provider<FrsApiService>((ref) => FrsApiService());
 final journalKeyProvider = Provider<JournalKeyProvider>((ref) => SecureStorageJournalKeyProvider());
 final offlineSyncJournalProvider = ChangeNotifierProvider<OfflineSyncJournal>((ref) {
@@ -84,48 +86,96 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
     return const SessionWorkflowState();
   }
 
-  Future<void> selectOffering(Map<String, dynamic> offering) async {
-    const uuid = Uuid();
-    final draftSessionId = 'DRAFT-LOCAL-${uuid.v4().substring(0, 8).toUpperCase()}';
-    final newBatchId = 'BAT-${uuid.v4().substring(0, 8).toUpperCase()}';
+  static const maxFrames = 12;
+  static const maxFrameBytes = 15 * 1024 * 1024;
+  bool _captureBusy = false;
+  bool _pauseUpload = false;
+  Future<void> _pendingWrite = Future.value();
 
-    // Explicitly mark pending offline draft until authoritative backend registers the session
-    state = state.copyWith(
-      sessionId: draftSessionId,
-      batchId: newBatchId,
-      isServerRegistered: false,
-      selectedOffering: offering,
-      state: SessionState.draft,
-      errorMessage: null,
-    );
+  Future<void> _save(SessionWorkflowState next, {List<int>? image, String? imageId}) {
+    final owner = _api.currentUserId;
+    if (owner == null || owner.isEmpty) throw StateError('Sign in before saving attendance.');
+    final store = ref.read(sessionDraftStoreProvider);
+    final document = <String, dynamic>{
+      'session_id': next.sessionId, 'batch_id': next.batchId,
+      'registered': next.isServerRegistered, 'offering': next.selectedOffering,
+      'units': next.conductedUnitsCount, 'state': next.state.name, 'frames': next.capturedFrames,
+      'candidates': next.candidates.map((c) => c.toJson()).toList(),
+      'unknowns': next.unassignedObservations.map((f) => f.toJson()).toList(),
+    };
+    final write = _pendingWrite.then((_) => store.save(owner, document, image: image, imageId: imageId));
+    _pendingWrite = write.catchError((Object _) {});
+    return write;
+  }
 
-    final offeringId = (offering['id'] ?? offering['offeringId']) as String? ?? 'OFF-CS401-2026';
+  Future<void> _saveReview() async {
+    if (state.sessionId.isEmpty) return;
     try {
-      final serverId = await _api.createSession(
-        offeringId: offeringId,
-        plannedUnits: state.conductedUnitsCount,
-      );
-      if (serverId != null && serverId.isNotEmpty) {
-        state = state.copyWith(
-          sessionId: serverId,
-          isServerRegistered: true,
-          state: SessionState.rosterFrozen,
-          errorMessage: null,
-        );
-      } else {
-        state = state.copyWith(
-          isServerRegistered: false,
-          state: SessionState.draft,
-          errorMessage: 'Pending offline draft: authoritative server did not return a registered session ID.',
-        );
-      }
+      await _save(state);
     } catch (e) {
-      state = state.copyWith(
-        isServerRegistered: false,
-        state: SessionState.draft,
-        errorMessage: 'Pending offline draft (${e.toString().replaceFirst('Exception: ', '')}). Reconnect before online photo upload.',
-      );
+      state = state.copyWith(errorMessage: 'Draft changes could not be saved: $e');
     }
+  }
+
+  Future<void> restoreDraft() async {
+    final owner = _api.currentUserId;
+    if (owner == null || state.sessionId.isNotEmpty) return;
+    try {
+      final d = await ref.read(sessionDraftStoreProvider).read(owner);
+      if (d == null || state.sessionId.isNotEmpty || _api.currentUserId != owner) return;
+      final phase = SessionState.values.byName(d['state'] as String);
+      state = SessionWorkflowState(
+        sessionId: d['session_id'] as String, batchId: d['batch_id'] as String,
+        isServerRegistered: d['registered'] == true, selectedOffering: d['offering'] as Map<String, dynamic>,
+        conductedUnitsCount: d['units'] as int,
+        capturedFrames: (d['frames'] as List).cast<Map<String, dynamic>>(),
+        candidates: (d['candidates'] as List).cast<Map<String, dynamic>>().map(CandidateProposalItem.fromJson).toList(),
+        unassignedObservations: (d['unknowns'] as List).cast<Map<String, dynamic>>().map(UnassignedFaceObservation.fromJson).toList(),
+        state: phase == SessionState.processing ? SessionState.capturing : phase,
+      );
+    } catch (e) {
+      state = state.copyWith(errorMessage: 'Saved attendance draft could not be opened: $e');
+      rethrow;
+    }
+  }
+
+  Future<void> selectOffering(Map<String, dynamic> offering, {bool register = true}) async {
+    final offeringId = offering['offering_id'] ?? offering['id'] ?? offering['offeringId'];
+    if (offeringId is! String || offeringId.isEmpty) throw StateError('A course offering is required.');
+    await restoreDraft();
+    if (state.sessionId.isNotEmpty && state.state != SessionState.finalized) {
+      throw StateError('Resume or discard the current attendance draft before starting another.');
+    }
+    final draft = SessionWorkflowState(
+      sessionId: 'DRAFT-LOCAL-${const Uuid().v4()}', batchId: 'BAT-${const Uuid().v4().substring(0, 8)}',
+      selectedOffering: {...offering, 'id': offeringId,
+        'scheduled_date': offering['scheduled_date'] ?? DateTime.now().toIso8601String().split('T').first,
+        'client_request_id': const Uuid().v4()},
+    );
+    await _save(draft);
+    state = draft;
+    if (!register) return;
+    try {
+      await _registerSession();
+    } catch (e) {
+      state = state.copyWith(errorMessage: 'Pending offline draft: $e');
+    }
+  }
+
+  Future<void> _registerSession() async {
+    final offering = state.selectedOffering!;
+    final batch = state.batchId;
+    final owner = _api.currentUserId;
+    final serverId = await _api.createSession(
+      offeringId: offering['id'] as String, plannedUnits: state.conductedUnitsCount,
+      slotId: offering['slot_id'] as String?, sessionDate: offering['scheduled_date'] as String?,
+      clientRequestId: offering['client_request_id'] as String?,
+    );
+    if (serverId == null || serverId.isEmpty) throw StateError('Server registration did not return a session.');
+    if (state.batchId != batch || owner != _api.currentUserId) throw StateError('Session changed during registration.');
+    final next = state.copyWith(sessionId: serverId, isServerRegistered: true, state: SessionState.rosterFrozen);
+    await _save(next);
+    state = next;
   }
 
   Future<HardwareReadinessResult> checkHardwareReadiness({DeviceHardwareChecker? checker}) async {
@@ -138,43 +188,60 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
   }
 
   void setConductedUnits(int count) {
-    if (count < 1 || count > 4) return;
+    if (count < 1 || count > 4 || state.isServerRegistered) return;
     state = state.copyWith(conductedUnitsCount: count);
+    _saveReview();
   }
 
-  void addCapturedFrame({
-    required String frameId,
-    required String hash,
-    String? path,
-    List<int>? bytes,
-  }) {
-    final updated = List<Map<String, dynamic>>.from(state.capturedFrames)
-      ..add({
-        'frameId': frameId,
-        'hash': hash,
-        'path': path,
-        'bytes': bytes,
-        'time': DateTime.now().toIso8601String(),
-      });
-    state = state.copyWith(
-      capturedFrames: updated,
-      state: SessionState.capturing,
-      errorMessage: null,
-    );
-  }
-
-  void removeFrame(int index) {
-    final updated = List<Map<String, dynamic>>.from(state.capturedFrames)..removeAt(index);
-    state = state.copyWith(capturedFrames: updated);
-  }
-
-  /// P0-A: Sequential multipart upload of actual image bytes followed by live proposal polling.
-  Future<void> submitBatchForProcessing() async {
-    if (state.capturedFrames.isEmpty && _api.liveDemoMode) {
-      state = state.copyWith(errorMessage: 'Please capture at least one classroom photograph.');
-      return;
+  Future<void> addCapturedFrame({
+    required String frameId, required String hash, String? path, List<int>? bytes,
+  }) async {
+    if (_captureBusy || state.state == SessionState.processing) throw StateError('Capture is busy.');
+    if (state.selectedOffering?['manual_mode'] == true) throw StateError('This session uses manual roll call.');
+    if (state.selectedOffering == null || bytes == null || bytes.isEmpty) throw StateError('Select a class and capture a nonempty photo.');
+    if (bytes.length > maxFrameBytes || state.capturedFrames.length >= maxFrames) {
+      throw StateError('Each session supports up to $maxFrames photos of at most 15 MB each.');
     }
+    final digest = sha256.convert(bytes).toString();
+    if (digest != hash) throw StateError('Photo integrity check failed.');
+    if (state.capturedFrames.any((f) => f['hash'] == hash)) throw StateError('This photo was already added.');
+    _captureBusy = true;
+    try {
+      final nextIndex = state.capturedFrames.fold<int>(0, (v, f) => (f['index'] as int) >= v ? (f['index'] as int) + 1 : v);
+      final next = state.copyWith(capturedFrames: [...state.capturedFrames, {
+        'frameId': frameId, 'hash': hash, 'index': nextIndex, 'uploaded': false,
+      }], state: SessionState.capturing);
+      await _save(next, image: bytes, imageId: frameId);
+      state = next;
+    } finally {
+      _captureBusy = false;
+    }
+  }
 
+  Future<List<int>> framePreview(String frameId) =>
+      ref.read(sessionDraftStoreProvider).image(_api.currentUserId!, frameId);
+
+  Future<void> removeFrame(int index) async {
+    if (_captureBusy || state.state == SessionState.processing || state.capturedFrames[index]['attempted'] == true) {
+      throw StateError('An upload in progress or awaiting acknowledgement must be retried.');
+    }
+    _captureBusy = true;
+    try {
+      final updated = [...state.capturedFrames]..removeAt(index);
+      final next = state.copyWith(capturedFrames: updated);
+      await _save(next);
+      state = next;
+    } finally {
+      _captureBusy = false;
+    }
+  }
+
+  void pauseUpload() => _pauseUpload = true;
+
+  Future<void> submitBatchForProcessing() async {
+    if (_captureBusy || state.state == SessionState.processing) throw StateError('Upload is already running.');
+    if (state.capturedFrames.isEmpty) throw StateError('Capture at least one photograph.');
+    _pauseUpload = false;
     state = state.copyWith(
       state: SessionState.processing,
       uploadProgress: state.capturedFrames.isNotEmpty
@@ -185,54 +252,39 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
 
     try {
       if (!state.isServerRegistered || state.sessionId.startsWith('DRAFT-LOCAL-')) {
-        final offeringId = (state.selectedOffering?['id'] ?? state.selectedOffering?['offeringId']) as String?;
-        if (offeringId == null || offeringId.isEmpty) {
-          throw Exception('Pending offline draft: select an offering with server connectivity first.');
-        }
-        final serverId = await _api.createSession(
-          offeringId: offeringId,
-          plannedUnits: state.conductedUnitsCount,
-        );
-        if (serverId == null || serverId.isEmpty) {
-          throw Exception('Pending offline draft: server session registration required before uploading frames.');
-        }
-        state = state.copyWith(
-          sessionId: serverId,
-          isServerRegistered: true,
-        );
+        await _registerSession();
+        state = state.copyWith(state: SessionState.processing);
       }
 
-      // 1. Upload every frame's real image bytes
+      final owner = _api.currentUserId!;
       for (int i = 0; i < state.capturedFrames.length; i++) {
         final frame = state.capturedFrames[i];
-        state = state.copyWith(
-          uploadProgress: 'Uploading classroom photo ${i + 1} of ${state.capturedFrames.length}...',
-        );
-
-        List<int>? bytes = frame['bytes'] as List<int>?;
-        if (bytes == null && frame['path'] != null) {
-          final file = io.File(frame['path'] as String);
-          if (await file.exists()) {
-            bytes = await file.readAsBytes();
-          }
-        }
-
-        if (bytes == null || bytes.isEmpty) {
-          throw Exception('Could not read image bytes for frame ${frame['frameId']}.');
-        }
-
+        if (frame['uploaded'] == true) continue;
+        if (_pauseUpload) throw StateError('Upload paused. Resume when ready.');
+        final bytes = await ref.read(sessionDraftStoreProvider).image(owner, frame['frameId'] as String);
+        if (sha256.convert(bytes).toString() != frame['hash']) throw StateError('Stored photo failed its integrity check.');
+        final frames = [...state.capturedFrames];
+        frames[i] = {...frame, 'attempted': true};
+        final next = state.copyWith(capturedFrames: frames, uploadProgress: 'Uploading photo ${i + 1} of ${frames.length}…');
+        await _save(next);
+        state = next;
         final success = await _api.uploadFrame(
-          sessionId: state.sessionId,
-          batchId: state.batchId,
-          frameIndex: i,
-          imageBytes: bytes,
-          filename: 'frame_$i.jpg',
+          sessionId: state.sessionId, batchId: state.batchId, frameIndex: frame['index'] as int,
+          imageBytes: bytes, filename: 'frame_${frame['index']}.jpg',
+          onBytesSent: (sent, total) {
+            if (_api.currentUserId == owner && state.state == SessionState.processing) {
+              state = state.copyWith(uploadProgress: 'Sending photo ${i + 1} · ${sent ~/ 1024}/${(total + 1023) ~/ 1024} KiB');
+            }
+          },
         );
-
-        if (!success) {
-          throw Exception('Upload failed for photo ${i + 1} (${frame['frameId']}). Server rejected or unreachable.');
-        }
+        if (!success || owner != _api.currentUserId) throw StateError('Upload did not receive an acknowledgement.');
+        final confirmed = [...frames];
+        confirmed[i] = {...frames[i], 'uploaded': true};
+        final acknowledged = state.copyWith(capturedFrames: confirmed);
+        await _save(acknowledged);
+        state = acknowledged;
       }
+      if (_pauseUpload) throw StateError('Upload paused. Resume when ready.');
 
       // 2. Poll proposal for live worker reconciliation
       state = state.copyWith(
@@ -246,30 +298,22 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
       );
 
       final List<dynamic> rawCandidates = proposalData['candidates'] ?? [];
-      final candidates = rawCandidates.map((item) {
-        final c = CandidateProposalItem.fromJson(item as Map<String, dynamic>);
-        if (c.unitAttendance.isEmpty && c.proposalStatus != null) {
-          final defaultUnits = <int, AttendanceStatus>{};
-          for (int u = 1; u <= state.conductedUnitsCount; u++) {
-            defaultUnits[u] = c.proposalStatus!;
-          }
-          return c.copyWith(unitAttendance: defaultUnits);
-        }
-        return c;
-      }).toList();
+      final candidates = rawCandidates.cast<Map<String, dynamic>>().map(CandidateProposalItem.fromJson).toList();
 
       final List<dynamic> rawUnknowns = proposalData['unknown_faces'] ?? [];
       final unknowns = rawUnknowns
           .map((item) => UnassignedFaceObservation.fromJson(item as Map<String, dynamic>))
           .toList();
 
-      state = state.copyWith(
+      final reviewed = state.copyWith(
         state: SessionState.inReview,
         candidates: candidates,
         unassignedObservations: unknowns,
         uploadProgress: null,
         errorMessage: null,
       );
+      await _save(reviewed);
+      state = reviewed;
     } catch (e) {
       state = state.copyWith(
         state: SessionState.capturing,
@@ -277,6 +321,33 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
         errorMessage: e.toString().replaceFirst('Exception: ', ''),
       );
       rethrow;
+    }
+  }
+
+  Future<void> startManualRollCall() async {
+    if (_captureBusy || state.state == SessionState.processing || state.capturedFrames.isNotEmpty) {
+      throw StateError('Manual roll call requires a session without photos.');
+    }
+    _captureBusy = true;
+    try {
+      if (!state.isServerRegistered) await _registerSession();
+      final session = state.sessionId;
+      final owner = _api.currentUserId;
+      final preparing = state.copyWith(
+        selectedOffering: {...state.selectedOffering!, 'manual_mode': true},
+      );
+      await _save(preparing);
+      state = preparing;
+      final proposal = await _api.startManualReview(session);
+      if (owner != _api.currentUserId || session != state.sessionId) throw StateError('Session changed.');
+      final roster = (proposal['candidates'] as List).cast<Map<String, dynamic>>()
+          .map(CandidateProposalItem.fromJson).toList();
+      if (roster.isEmpty) throw StateError('The server returned an empty frozen roster.');
+      final next = state.copyWith(state: SessionState.inReview, candidates: roster);
+      await _save(next);
+      state = next;
+    } finally {
+      _captureBusy = false;
     }
   }
 
@@ -291,6 +362,7 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
     }).toList();
 
     state = state.copyWith(candidates: updatedCandidates);
+    _saveReview();
   }
 
   void resolveCandidateState(String studentId, AttendanceStatus status) {
@@ -314,6 +386,7 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
     }).toList();
 
     state = state.copyWith(candidates: updatedCandidates);
+    _saveReview();
   }
 
   /// Explicit faculty action: Deliberately records ABSENT_CONFIRMED for all unadjudicated candidate units.
@@ -326,6 +399,7 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
       return c.copyWith(unitAttendance: units);
     }).toList();
     state = state.copyWith(candidates: updated, errorMessage: null);
+    _saveReview();
   }
 
   /// Records faculty review adjudications to the backend audit ledger.
@@ -356,8 +430,12 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
   }
 
   Future<CommitReceiptResponse?> commitFinalAttendance() async {
+    if (state.state != SessionState.inReview || !state.isServerRegistered || state.candidates.isEmpty) {
+      state = state.copyWith(errorMessage: 'Review the registered session roster before final attendance confirmation.');
+      return null;
+    }
     const uuid = Uuid();
-    final idempotencyKey = 'IDEMP-${uuid.v4().replaceAll('-', '')}';
+    final idempotencyKey = 'IDEMP-${state.batchId}-${state.sessionId}';
 
     // Invariant FR-08 / P0-G: Strict faculty adjudication. Zero silent defaults to absentConfirmed.
     // Verify every candidate has an explicit decision for every conducted unit.
@@ -390,7 +468,9 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
         candidates: state.candidates,
       );
 
-      if (serverReceipt != null) {
+      if (serverReceipt != null && serverReceipt.sessionId == state.sessionId &&
+          serverReceipt.idempotencyKey == idempotencyKey) {
+        if (activeAccountId != null) await _clearDraft(activeAccountId);
         state = state.copyWith(
           state: SessionState.finalized,
           receipt: serverReceipt,
@@ -476,6 +556,7 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
             if (!journal.markSynced(mutation.id)) break;
             syncedCount++;
             if (api.currentUserId == activeAccountId && mutation.sessionId == state.sessionId) {
+              await _clearDraft(activeAccountId);
               state = state.copyWith(
                 state: SessionState.finalized,
                 receipt: serverReceipt,
@@ -517,7 +598,14 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
     return null;
   }
 
-  void resetSession() {
+  Future<void> _clearDraft(String owner) async {
+    await _pendingWrite;
+    await ref.read(sessionDraftStoreProvider).clear(owner);
+  }
+
+  Future<void> resetSession() async {
+    final owner = _api.currentUserId;
+    if (owner != null) await _clearDraft(owner);
     state = const SessionWorkflowState();
   }
 }

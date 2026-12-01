@@ -341,7 +341,7 @@ def test_timetable_permissions_under_restricted_role():
                 ("other", "rls-off-ece", "sched-fac-2", "sched-fac-3"),
             ):
                 slot = TimetableSlot(id=f"sched-slot-{suffix}", offering_id=offering, faculty_id=original,
-                                     day_of_week=1, start_time="09:00", end_time="09:50")
+                                     day_of_week={"own": 0, "cover": 1, "other": 2}[suffix], start_time="09:00", end_time="09:50")
                 db.add(slot)
                 db.flush()
                 db.add(FacultySubstitution(id=f"sched-sub-{suffix}", offering_id=offering, slot_id=slot.id,
@@ -375,6 +375,23 @@ def test_timetable_permissions_under_restricted_role():
             conn.execute(text("SELECT set_config('app.current_role', 'ADMIN', true)"))
             updated = conn.execute(text("UPDATE timetable_slots SET room_code = 'A1' WHERE id = 'sched-slot-own'"))
             assert updated.rowcount == 1
+            # The department cannot see the other department's room booking,
+            # yet both a new weekly booking and a single replacement must conflict.
+            from sqlalchemy.exc import IntegrityError
+            competing_writes = (
+                """INSERT INTO timetable_slots (id, offering_id, faculty_id, day_of_week, start_time, end_time, room_code)
+                   VALUES ('sched-hidden-conflict', 'rls-off-cse', 'rls-fac-1', 1, '09:10', '10:00', 'lh-101')""",
+                """INSERT INTO timetable_exceptions
+                    (id, offering_id, slot_id, exception_date, exception_type, rescheduled_date, rescheduled_start_time,
+                     rescheduled_end_time, rescheduled_room_code, reason)
+                   VALUES ('sched-hidden-move','rls-off-cse','sched-slot-own','2026-08-03','RESCHEDULED',
+                           '2026-08-04','09:10','10:00','LH-101','Fixture move')""",
+            )
+            for sql in competing_writes:
+                with pytest.raises(IntegrityError) as conflict, conn.begin_nested():
+                    conn.execute(text(sql))
+                assert conflict.value.orig.diag.constraint_name == "k2_timetable_occupancy"
+                assert conflict.value.orig.diag.message_primary == "Conflicting timetable occurrence"
             with pytest.raises(ProgrammingError, match="row-level security"), conn.begin_nested():
                 conn.execute(text("UPDATE timetable_slots SET offering_id = 'rls-off-ece' WHERE id = 'sched-slot-own'"))
             conn.execute(text("SELECT set_config('app.current_role', 'FACULTY', true)"))

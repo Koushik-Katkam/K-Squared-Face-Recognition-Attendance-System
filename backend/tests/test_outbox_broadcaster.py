@@ -63,6 +63,9 @@ async def test_outbox_replay_across_cleared_memory_buffer(db_session):
     await broadcaster.publish(event2, db=db_session)
     db_session.commit()
 
+    broadcaster.dispatch_pending_outbox_events(db_session)
+    db_session.commit()
+
     # 2. Simulate complete in-memory eviction / server restart
     broadcaster._history.clear()
     assert len(broadcaster._history) == 0
@@ -160,3 +163,35 @@ def test_commit_service_atomically_persists_outbox_event(db_session, seed_data):
     assert outbox_event is not None
     assert outbox_event.payload["session_id"] == session.id
     assert outbox_event.payload["receipt_hash"] == receipt.receipt_hash
+
+
+def test_paginated_replay_filters_before_limit_and_survives_clock_skew(db_session):
+    from datetime import timedelta
+
+    relay = EventBroadcaster()
+    client = EventBroadcaster()
+    channels = {"department:own"}
+    first = EventMessage(event_type="DASHBOARD_STATS_UPDATED", channel="department:own", payload={})
+    relay.publish_sync(first, db=db_session)
+    db_session.commit()
+    relay.dispatch_pending_outbox_events(db_session)
+    db_session.commit()
+    cursor = client.stream_cursor(db_session, channels, first.event_id)
+
+    earlier = first.timestamp - timedelta(days=2)
+    for i in range(105):
+        relay.publish_sync(EventMessage(event_type="DASHBOARD_STATS_UPDATED", channel="department:other",
+                                        timestamp=earlier, payload={}), db_session)
+    ids = []
+    for i in range(4):
+        event = EventMessage(event_type="DASHBOARD_STATS_UPDATED", channel="department:own",
+                             timestamp=earlier, payload={"i": i})
+        ids.append(event.event_id)
+        relay.publish_sync(event, db_session)
+    db_session.commit()
+    relay.dispatch_pending_outbox_events(db_session, batch_size=200)
+    db_session.commit()
+    first_page, next_cursor = client.read_published_page(db_session, channels, cursor, limit=2)
+    second_page, end = client.read_published_page(db_session, channels, next_cursor, limit=2)
+    assert {message.event_id for message in first_page + second_page} == set(ids)
+    assert client.read_published_page(db_session, channels, end)[0] == []

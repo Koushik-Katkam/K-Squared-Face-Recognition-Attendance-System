@@ -299,3 +299,59 @@ def test_rescheduled_slot_appears_in_replacement_window(db_session, seed_data):
     assert [(entry.schedule_status, entry.start_time, entry.room_code) for entry in entries] == [
         ("RESCHEDULED", "11:00", "LH-202"),
     ]
+
+
+def test_scheduled_sessions_bind_occurrence_and_retry_key(db_session, seed_data):
+    from app.core.errors import ConflictError, IdempotencyConflictError
+    from app.schemas.academic import TimetableSlotCreate
+
+    offering, faculty, admin = (seed_data[name] for name in ("offering", "faculty", "admin_user"))
+    today = date.today()
+    first = TimetableSlotCreate(offering_id=offering.id, faculty_id=faculty.id,
+        day_of_week=today.weekday(), start_time="09:00", end_time="10:00")
+    morning = AcademicService.create_timetable_slot(db_session, first, admin)
+    afternoon = AcademicService.create_timetable_slot(db_session,
+        first.model_copy(update={"start_time": "14:00", "end_time": "15:00"}), admin)
+    AcademicService.create_timetable_exception(db_session, TimetableExceptionCreate(
+        offering_id=offering.id, slot_id=morning.id, exception_date=today,
+        exception_type="CANCELLED", reason="Morning class cancelled"), admin)
+    request = SessionCreateRequest(offering_id=offering.id, session_date=today, slot_id=afternoon.id,
+                                   client_request_id="registration-retry-001")
+    created = SessionService.create_session(db_session, faculty.id, request)
+    db_session.commit()
+    assert created.slot_id == afternoon.id
+    assert SessionService.create_session(db_session, faculty.id, request).id == created.id
+    with pytest.raises(IdempotencyConflictError):
+        SessionService.create_session(db_session, faculty.id, request.model_copy(update={"planned_units": 2}))
+    with pytest.raises(ConflictError):
+        SessionService.create_session(db_session, faculty.id, request.model_copy(update={"client_request_id": None}))
+    with pytest.raises(StateTransitionError) as cancelled:
+        SessionService.create_session(db_session, faculty.id,
+            request.model_copy(update={"slot_id": morning.id, "client_request_id": None}))
+    assert cancelled.value.reason_code == "CLASS_CANCELLED_ON_DATE"
+
+
+def test_replacement_conflict_and_released_original_occurrence(db_session, seed_data):
+    from app.core.errors import BusinessRuleViolationError
+    offering, faculty, admin = (seed_data[name] for name in ("offering", "faculty", "admin_user"))
+    today = date.today()
+    tomorrow = today + timedelta(days=1)
+    base = TimetableSlotCreate(offering_id=offering.id, faculty_id=faculty.id,
+        day_of_week=today.weekday(), start_time="09:00", end_time="10:00")
+    original = AcademicService.create_timetable_slot(db_session, base, admin)
+    next_slot = AcademicService.create_timetable_slot(db_session, base.model_copy(update={"day_of_week": tomorrow.weekday()}), admin)
+    replacement = TimetableExceptionCreate(offering_id=offering.id, slot_id=original.id, exception_date=today,
+        exception_type="RESCHEDULED", reason="Maintenance closure", rescheduled_date=tomorrow,
+        rescheduled_start_time="09:30", rescheduled_end_time="10:30", rescheduled_room_code="lh-101")
+    with pytest.raises(BusinessRuleViolationError) as conflict:
+        AcademicService.create_timetable_exception(db_session, replacement, admin)
+    assert conflict.value.reason_code == "TIMETABLE_CONFLICT"
+    AcademicService.create_timetable_exception(db_session, TimetableExceptionCreate(
+        offering_id=offering.id, slot_id=next_slot.id, exception_date=tomorrow,
+        exception_type="CANCELLED", reason="Cancelled replacement-day class"), admin)
+    AcademicService.create_timetable_exception(db_session, replacement, admin)
+    request = SessionCreateRequest(offering_id=offering.id, slot_id=original.id, session_date=today)
+    with pytest.raises(StateTransitionError):
+        SessionService.create_session(db_session, faculty.id, request)
+    moved = SessionService.create_session(db_session, faculty.id, request.model_copy(update={"session_date": tomorrow}))
+    assert moved.slot_id == original.id

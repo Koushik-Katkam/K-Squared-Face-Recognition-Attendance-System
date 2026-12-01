@@ -83,7 +83,7 @@ class LocalDatabaseService {
   factory LocalDatabaseService() => _instance;
   LocalDatabaseService._internal();
 
-  static const int _schemaVersion = 6;
+  static const int _schemaVersion = 7;
   static const String _dbFileName = 'kucet_frs_offline.db';
   static final List<int> _sqlitePlaintextMagic = utf8.encode('SQLite format 3\x00');
 
@@ -270,11 +270,12 @@ class LocalDatabaseService {
         await _createTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
-        // Previous caches keyed embeddings by student alone. Their offering of
-        // origin cannot be authenticated. Re-download signed packs on demand.
-        await db.execute('DROP TABLE IF EXISTS student_embeddings');
-        await db.execute('DROP TABLE IF EXISTS enrolled_students');
-        await db.execute('DROP TABLE IF EXISTS class_packs');
+        if (oldVersion < 6) {
+          // Older template rows have no authenticated offering of origin.
+          await db.execute('DROP TABLE IF EXISTS student_embeddings');
+          await db.execute('DROP TABLE IF EXISTS enrolled_students');
+          await db.execute('DROP TABLE IF EXISTS class_packs');
+        }
         await _createTables(db);
       },
     );
@@ -284,6 +285,9 @@ class LocalDatabaseService {
   }
 
   Future<void> _createTables(Database db) async {
+    await db.execute('CREATE TABLE IF NOT EXISTS capture_drafts (owner_id TEXT PRIMARY KEY, document TEXT NOT NULL)');
+    await db.execute('CREATE TABLE IF NOT EXISTS capture_draft_frames '
+        '(owner_id TEXT NOT NULL, frame_id TEXT NOT NULL, image BLOB NOT NULL, PRIMARY KEY (owner_id, frame_id))');
     await db.execute('''
       CREATE TABLE IF NOT EXISTS class_packs (
         id TEXT PRIMARY KEY,

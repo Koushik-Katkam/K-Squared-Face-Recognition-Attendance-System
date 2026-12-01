@@ -7,11 +7,9 @@ enforcing privacy sanitization and role-scoped permissions.
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_correlation_id, get_optional_current_user, require_roles
 from app.core.config import settings
-from app.core.database import get_db
 from app.core.errors import PermissionDeniedError
 from app.domain.enums import UserRole
 from app.domain.models.academic import User
@@ -27,7 +25,6 @@ from app.services.demo_service import DemoService
 router = APIRouter(prefix="/demo", tags=["Universal Demo Testing"])
 
 DEMO_AUTHORIZED_ROLES = [
-    UserRole.DEVELOPER,
     UserRole.SUPER_ADMIN,
     UserRole.ADMIN,
     UserRole.SUB_ADMIN,
@@ -50,7 +47,7 @@ def get_available_demo_models(
 @router.post("/models/select", response_model=ResponseEnvelope[DemoModelsResponse])
 def select_active_demo_model(
     payload: DemoSelectModelRequest,
-    _admin_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER])),
+    _admin_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN])),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """
@@ -72,7 +69,6 @@ def list_demo_students(
     academic_year: Optional[int] = None,
     cohort_mode: Optional[str] = None,
     model_id: Optional[str] = None,
-    db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_optional_current_user),
     correlation_id: str = Depends(get_correlation_id),
 ):
@@ -99,7 +95,6 @@ def list_demo_students(
             department_code = current_user.department.code
 
     students = DemoService.list_enrolled_demo_students(
-        db,
         department_code=department_code,
         academic_year=academic_year,
         cohort_mode=cohort_mode,
@@ -119,7 +114,6 @@ def analyze_demo_image(
     academic_year: Optional[int] = Form(None),
     cohort_mode: Optional[str] = Form(None),
     model_id: Optional[str] = Form(None),
-    db: Session = Depends(get_db),
     current_user: Optional[User] = Depends(get_optional_current_user),
     correlation_id: str = Depends(get_correlation_id),
 ):
@@ -159,7 +153,6 @@ def analyze_demo_image(
                 department_code = current_user.department.code
 
         result = DemoService.analyze_demo_photo(
-            db=db,
             image_bytes=file_bytes,
             match_threshold=match_threshold,
             margin_threshold=margin_threshold,

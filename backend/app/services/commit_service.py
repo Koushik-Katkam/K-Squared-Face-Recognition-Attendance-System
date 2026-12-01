@@ -106,6 +106,14 @@ class CommitService:
             "decisions": decisions,
         }, sort_keys=True).encode("utf-8")).hexdigest()
 
+        # Serialize callers before the first receipt lookup. Concurrent retries
+        # then observe the committed receipt in PostgreSQL READ COMMITTED.
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(select(func.pg_advisory_xact_lock(16309, func.hashtext(request.idempotency_key))))
+        db.execute(select(AttendanceSession.id).where(
+            AttendanceSession.id == session_id
+        ).with_for_update())
+
         # 1. Idempotency Check
         receipt_stmt = select(CommitReceipt).where(
             CommitReceipt.idempotency_key == request.idempotency_key
@@ -146,6 +154,7 @@ class CommitService:
                 selectinload(AttendanceSession.snapshot).selectinload(RosterSnapshot.items),
             )
             .where(AttendanceSession.id == session_id)
+            .execution_options(populate_existing=True)
         )
         session = db.execute(session_stmt).scalar_one_or_none()
         if not session:
@@ -164,9 +173,14 @@ class CommitService:
             offering_id=session.offering_id,
             class_group_id=session.class_group_id,
             check_date=session.session_date,
+            slot_id=session.slot_id,
         )
 
         AcademicService.require_open_term(db, session.offering_id)
+
+        if session.slot_id:
+            from app.services.session_service import SessionService
+            SessionService.resolve_scheduled_slot(db, faculty_id, session.offering_id, session.session_date, session.slot_id)
 
         # 3. State Machine Guardrail
         current_state_str = session.state.value if hasattr(session.state, "value") else str(session.state)
@@ -432,6 +446,7 @@ class CommitService:
                 offering_id=session.offering_id,
                 class_group_id=session.class_group_id,
                 check_date=session.session_date,
+                slot_id=session.slot_id,
             )
 
         AcademicService.require_open_term(db, session.offering_id)

@@ -18,7 +18,7 @@ from app.domain.enums import AuditAction, UserRole
 from app.domain.models.audit import AuditEvent
 from app.domain.models.academic import User, Faculty
 from app.domain.models.auth_session import AuthSession
-from app.services import auth_session_service
+from app.services import auth_session_service, mfa_service
 from app.schemas.auth import LoginRequest, TokenResponse, UserCreate, FirebaseLoginRequest
 
 
@@ -40,7 +40,10 @@ def _login_lookup(db: Session, *, email: str | None = None, firebase_uid: str | 
 class AuthService:
 
     @staticmethod
-    def _issue_user_token(db: Session, user: User, session: AuthSession | None = None) -> TokenResponse:
+    def _issue_user_token(
+        db: Session, user: User, session: AuthSession | None = None, *,
+        mfa_verified_at: datetime | None = None,
+    ) -> TokenResponse:
         """Builds scoped claims and issues a fresh signed institutional JWT."""
         if not user.is_active:
             raise AuthenticationError("User account is inactive", reason_code="USER_INACTIVE")
@@ -56,7 +59,7 @@ class AuthService:
                 faculty_id = fac.id
 
         if session is None:
-            session = auth_session_service.create_session(db, user)
+            session = auth_session_service.create_session(db, user, mfa_verified_at)
         now = datetime.now(timezone.utc)
         session_expiry = session.expires_at
         if session_expiry.tzinfo is None:
@@ -90,7 +93,9 @@ class AuthService:
         )
 
     @staticmethod
-    def authenticate_firebase_token(db: Session, creds: FirebaseLoginRequest) -> TokenResponse:
+    def authenticate_firebase_token(
+        db: Session, creds: FirebaseLoginRequest, correlation_id: str = "firebase-sign-in",
+    ) -> TokenResponse:
         decoded = verify_firebase_id_token(creds.id_token)
         firebase_uid = decoded.get("uid") or decoded.get("user_id")
         if not firebase_uid:
@@ -142,10 +147,12 @@ class AuthService:
                 reason_code="USER_NOT_REGISTERED",
             )
 
-        return AuthService._issue_user_token(db, user)
+        return AuthService._complete_sign_in(db, user, creds.one_time_code, correlation_id)
 
     @staticmethod
-    def authenticate_user(db: Session, creds: LoginRequest) -> TokenResponse:
+    def authenticate_user(
+        db: Session, creds: LoginRequest, correlation_id: str = "password-sign-in",
+    ) -> TokenResponse:
         with _login_lookup(db, email=creds.email):
             user = db.scalar(select(User).where(User.email == creds.email))
         # Give unknown accounts the same password verification workload.
@@ -161,7 +168,19 @@ class AuthService:
             ).values(hashed_password=hash_password(creds.password)).returning(User.id))
             if upgraded is None:
                 raise AuthenticationError("Invalid email or password", reason_code="INVALID_CREDENTIALS")
-        return AuthService._issue_user_token(db, user)
+        return AuthService._complete_sign_in(db, user, creds.one_time_code, correlation_id)
+
+    @staticmethod
+    def _complete_sign_in(
+        db: Session, user: User, one_time_code: str | None, correlation_id: str,
+    ) -> TokenResponse:
+        set_rls_session_context(
+            db, user_id=user.id, role=UserRole(user.role).value, department_id=user.department_id,
+        )
+        if not user.is_active:
+            raise AuthenticationError("User account is inactive", reason_code="USER_INACTIVE")
+        assurance = mfa_service.verify_login(db, user, one_time_code, correlation_id)
+        return AuthService._issue_user_token(db, user, mfa_verified_at=assurance)
 
     @staticmethod
     def refresh_user_token(db: Session, user: User) -> TokenResponse:
@@ -193,12 +212,20 @@ class AuthService:
         db.commit()
 
     @staticmethod
-    def change_password(db: Session, user: User, current_password: str, new_password: str) -> None:
+    def change_password(
+        db: Session, user: User, current_password: str, new_password: str, correlation_id: str,
+    ) -> None:
         if not verify_password(current_password, user.hashed_password):
             raise AuthenticationError("Current password is incorrect", reason_code="INVALID_CREDENTIALS")
-        if len(new_password) < 8:
-            raise BusinessRuleViolationError("New password must be at least 8 characters long.", reason_code="WEAK_PASSWORD")
+        if not 15 <= len(new_password) <= 1024 or new_password == current_password:
+            raise BusinessRuleViolationError(
+                "Choose a different password with 15 to 1024 characters.", reason_code="WEAK_PASSWORD",
+            )
         AuthService._rotate_token_version(db, user, hashed_password=hash_password(new_password))
+        db.add(AuditEvent(
+            actor_id=user.id, action=AuditAction.USER_PASSWORD_CHANGED,
+            reason="Account holder updated their password.", correlation_id=correlation_id,
+        ))
         db.commit()
 
     @staticmethod

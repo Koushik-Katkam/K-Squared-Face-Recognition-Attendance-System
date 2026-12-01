@@ -36,10 +36,7 @@ export async function getEnrollmentSubmission(id: string): Promise<EnrollmentSub
   return fetchFromApi<EnrollmentSubmissionItem>(`/enrollment/submissions/${id}`);
 }
 
-export function getSubmissionPhotoUrl(id: string, storagePath?: string): string {
-  if (storagePath && (storagePath.startsWith("http://") || storagePath.startsWith("https://"))) {
-    return storagePath;
-  }
+export function getSubmissionPhotoUrl(id: string, _storagePath?: string): string {
   return `${getApiBase()}/enrollment/submissions/${id}/photo`;
 }
 

@@ -102,7 +102,7 @@ class GovernanceService:
         3. Removes physical image files from disk.
         4. Updates Frame status to PURGED and records audit trail.
         """
-        if user.role not in [UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER]:
+        if user.role not in [UserRole.SUPER_ADMIN, UserRole.ADMIN]:
             raise PermissionDeniedError(
                 message="Only system administrators may execute data retention purges.",
                 reason_code="ADMIN_PRIVILEGE_REQUIRED",
@@ -223,7 +223,7 @@ class GovernanceService:
         return GovernanceService._safe_unlink_within_storage_root(storage_path)
 
     @staticmethod
-    def queue_portrait_deletion(db: Session, submission: EnrollmentSubmission, student: Student, user: User) -> None:
+    def queue_portrait_deletion(db: Session, submission: EnrollmentSubmission, student: Student, user: Optional[User]) -> None:
         """Persist the asset locator with the withdrawal. Only the worker contacts storage."""
         db.refresh(submission, attribute_names=["photo_storage_path"], with_for_update=True)
         path = submission.photo_storage_path
@@ -231,7 +231,7 @@ class GovernanceService:
             return
         record = BiometricDeletionRecord(
             student_id=student.id, roll_number=student.roll_number, target_type="ENROLLMENT_PORTRAIT",
-            target_id=submission.id, storage_path=path, requested_by_user_id=user.id,
+            target_id=submission.id, storage_path=path, requested_by_user_id=user.id if user else None,
         )
         db.add(record)
         db.flush([record])

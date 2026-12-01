@@ -2,14 +2,18 @@
 K² FRS — Atomic Attendance Commit & Institutional Analytics Endpoints.
 """
 
+from datetime import datetime, timezone
+import hashlib
+
 from fastapi import APIRouter, Depends, status, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 from app.api.dependencies import get_current_user, get_current_faculty, get_correlation_id
 from app.core.database import get_db
 from app.core.errors import PermissionDeniedError, ResourceNotFoundError
-from app.domain.enums import UserRole
+from app.domain.enums import AuditAction, SessionState, UnitStatus, UserRole
 from app.domain.models.academic import User, Faculty, SubjectOffering
+from app.domain.models.audit import AuditEvent
 from app.schemas.attendance import (
     AttendanceCommitRequest,
     CommitReceiptResponse,
@@ -140,8 +144,7 @@ def _verify_offering_access(db: Session, current_user: User, offering_id: str) -
     if not offering:
         raise ResourceNotFoundError(resource="SubjectOffering", identifier=offering_id)
 
-    # DEVELOPER and SUPER_ADMIN have campus-wide institutional access
-    if current_user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN):
+    if current_user.role == UserRole.SUPER_ADMIN:
         return offering
 
     # Department-scoped administrators (ADMIN and SUB_ADMIN)
@@ -199,11 +202,34 @@ def _sanitize_cell(val: any) -> any:
     return val
 
 
+def _download_report(
+    db: Session, user: User, offering_id: str, kind: str, filename: str, media_type: str,
+    data: bytes, correlation_id: str,
+) -> Response:
+    digest = hashlib.sha256(data).hexdigest()
+    db.add(AuditEvent(
+        actor_id=user.id, action=AuditAction.ATTENDANCE_REPORT_EXPORTED,
+        reason="Attendance report generated.", correlation_id=correlation_id,
+        after_state={"offering_id": offering_id, "format": kind, "sha256": digest},
+    ))
+    db.flush()
+    return Response(
+        content=data, media_type=media_type,
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Export-SHA256": digest,
+            "X-Export-Generated-At": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
 @router.get("/offerings/{offering_id}/export/csv")
 def export_offering_attendance_csv(
     offering_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    correlation_id: str = Depends(get_correlation_id),
 ):
     """
     Exports finalized attendance records for an academic offering formatted as CSV.
@@ -247,19 +273,9 @@ def export_offering_attendance_csv(
             status_label,
         ])
 
-    import hashlib
-    from datetime import datetime, timezone
-    csv_data = output.getvalue()
-    export_sha256 = hashlib.sha256(csv_data.encode("utf-8")).hexdigest()
-    generated_at = datetime.now(timezone.utc).isoformat()
-    return Response(
-        content=csv_data,
-        media_type="text/csv",
-        headers={
-            "Content-Disposition": f'attachment; filename="attendance_{offering_id[:8]}.csv"',
-            "X-Export-SHA256": export_sha256,
-            "X-Export-Generated-At": generated_at,
-        },
+    return _download_report(
+        db, current_user, offering_id, "CSV", f"attendance_{offering_id[:8]}.csv",
+        "text/csv", output.getvalue().encode("utf-8"), correlation_id,
     )
 
 
@@ -268,6 +284,7 @@ def export_offering_attendance_xlsx(
     offering_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    correlation_id: str = Depends(get_correlation_id),
 ):
     """
     Exports finalized attendance records for an academic offering formatted as Excel (.xlsx).
@@ -363,15 +380,16 @@ def export_offering_attendance_xlsx(
 
     sessions = db.execute(
         select(AttendanceSession)
-        .where(AttendanceSession.offering_id == offering_id)
+        .options(selectinload(AttendanceSession.units))
+        .where(AttendanceSession.offering_id == offering_id, AttendanceSession.state == SessionState.FINALIZED)
         .order_by(AttendanceSession.session_date.desc())
     ).scalars().all()
 
     for s in sessions:
-        conducted_count = sum(1 for u in s.units if u.is_conducted) if s.units else 0
-        receipt = db.execute(
-            select(CommitReceipt).where(CommitReceipt.session_id == s.id)
-        ).scalar_one_or_none()
+        conducted_count = sum(u.is_conducted and u.status == UnitStatus.COMMITTED for u in s.units)
+        receipt = db.scalar(select(CommitReceipt).where(
+            CommitReceipt.session_id == s.id,
+        ).order_by(CommitReceipt.receipt_version.desc()).limit(1))
         receipt_hash = receipt.receipt_hash if receipt else "N/A"
 
         state_str = s.state.value if hasattr(s.state, "value") else str(s.state)
@@ -395,22 +413,11 @@ def export_offering_attendance_xlsx(
             col_letter = openpyxl.utils.get_column_letter(col[0].column)
             ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
 
-    import hashlib
-    from datetime import datetime, timezone
     buf = io.BytesIO()
     wb.save(buf)
-    xlsx_bytes = buf.getvalue()
-    export_sha256 = hashlib.sha256(xlsx_bytes).hexdigest()
-    generated_at = datetime.now(timezone.utc).isoformat()
-
-    return Response(
-        content=xlsx_bytes,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={
-            "Content-Disposition": f'attachment; filename="attendance_{offering_id[:8]}.xlsx"',
-            "X-Export-SHA256": export_sha256,
-            "X-Export-Generated-At": generated_at,
-        },
+    return _download_report(
+        db, current_user, offering_id, "XLSX", f"attendance_{offering_id[:8]}.xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", buf.getvalue(), correlation_id,
     )
 
 
@@ -419,17 +426,14 @@ def export_offering_correction_history_csv(
     offering_id: str,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    correlation_id: str = Depends(get_correlation_id),
 ):
     """
     Exports audited post-commit attendance overrides and appeals for an offering as CSV
     with CWE-1236 formula neutralization and X-Export-SHA256 digest header.
     """
     import csv
-    import hashlib
     import io
-    from datetime import datetime, timezone
-    from app.domain.enums import AuditAction
-    from app.domain.models.audit import AuditEvent
     from app.domain.models.session import AttendanceSession
 
     _verify_offering_access(db=db, current_user=current_user, offering_id=offering_id)
@@ -470,15 +474,8 @@ def export_offering_correction_history_csv(
             ev.timestamp.isoformat() if ev.timestamp else "",
         ])
 
-    csv_data = output.getvalue()
-    export_sha256 = hashlib.sha256(csv_data.encode("utf-8")).hexdigest()
-    return Response(
-        content=csv_data,
-        media_type="text/csv",
-        headers={
-            "Content-Disposition": f'attachment; filename="corrections_{offering_id[:8]}.csv"',
-            "X-Export-SHA256": export_sha256,
-            "X-Export-Generated-At": datetime.now(timezone.utc).isoformat(),
-        },
+    return _download_report(
+        db, current_user, offering_id, "CORRECTIONS_CSV", f"corrections_{offering_id[:8]}.csv",
+        "text/csv", output.getvalue().encode("utf-8"), correlation_id,
     )
 

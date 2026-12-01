@@ -227,6 +227,8 @@ export interface StudentProfile {
   institutional_email?: string;
   cohort_name: string;
   department_name: string;
+  department_code: string;
+  academic_year: string;
 }
 
 export interface StudentAttendanceItem {

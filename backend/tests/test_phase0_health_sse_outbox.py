@@ -177,11 +177,9 @@ def test_outbox_dispatcher_deduplicates_duplicate_ids(db_session: Session):
 
     assert b.dispatch_pending_outbox_events(db_session) == 1
     db_session.commit()
-    assert len(b._history) == 1
-
-    # Simulate stale re-read by resetting flag cleanly -> seen_ids deduplicates memory emission
-    ev_row.is_published = False
-    db_session.commit()
-    assert b.dispatch_pending_outbox_events(db_session) == 1
-    db_session.commit()
-    assert len(b._history) == 1
+    assert not b._history  # Durable dispatch never inserts into process-local queues.
+    replica = EventBroadcaster(buffer_size=10)
+    events, cursor = replica.read_published_page(db_session, {"session:s1"}, None)
+    assert [event.event_id for event in events] == ["dup-evt-1"]
+    assert replica.read_published_page(db_session, {"session:s1"}, cursor)[0] == []
+    assert b.dispatch_pending_outbox_events(db_session) == 0

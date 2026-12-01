@@ -21,7 +21,7 @@ api_router.include_router(enrollment.router)
 api_router.include_router(student.router)
 
 # R09: Gate demo router in production release mode (unmounted / 404 in production)
-if settings.ENVIRONMENT != "production" and getattr(settings, "DEMO_ENABLED", True):
+if settings.ENVIRONMENT in ("development", "test") and getattr(settings, "DEMO_ENABLED", True):
     api_router.include_router(demo.router)
 
 api_router.include_router(events.router)

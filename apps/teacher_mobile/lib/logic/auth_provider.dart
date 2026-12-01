@@ -12,6 +12,7 @@ class AuthState {
   final String? role;
   final String? token;
   final String? errorMessage;
+  final bool requestAuthenticatorCode;
   final bool isOfflineDemo;
 
   const AuthState({
@@ -22,6 +23,7 @@ class AuthState {
     this.role,
     this.token,
     this.errorMessage,
+    this.requestAuthenticatorCode = false,
     this.isOfflineDemo = false,
   });
 
@@ -33,6 +35,7 @@ class AuthState {
     String? role,
     String? token,
     String? errorMessage,
+    bool? requestAuthenticatorCode,
     bool? isOfflineDemo,
   }) {
     return AuthState(
@@ -43,6 +46,7 @@ class AuthState {
       role: role ?? this.role,
       token: token ?? this.token,
       errorMessage: errorMessage,
+      requestAuthenticatorCode: requestAuthenticatorCode ?? this.requestAuthenticatorCode,
       isOfflineDemo: isOfflineDemo ?? this.isOfflineDemo,
     );
   }
@@ -59,11 +63,11 @@ class AuthNotifier extends Notifier<AuthState> {
     return const AuthState();
   }
 
-  Future<bool> login(String email, String password) async {
+  Future<bool> login(String email, String password, {String? oneTimeCode}) async {
     state = state.copyWith(isLoading: true, errorMessage: null);
 
     try {
-      final res = await _api.login(email: email.trim(), password: password);
+      final res = await _api.login(email: email.trim(), password: password, oneTimeCode: oneTimeCode);
       if (res != null && res['access_token'] != null) {
         final token = res['access_token'] as String;
         final userId = res['user_id'] as String?;
@@ -83,12 +87,20 @@ class AuthNotifier extends Notifier<AuthState> {
           role: role,
           token: token,
           isOfflineDemo: false,
+          requestAuthenticatorCode: false,
         );
         return true;
       }
       state = state.copyWith(
         isLoading: false,
         errorMessage: 'Invalid credentials or malformed server response from ${_api.baseUrl}',
+      );
+      return false;
+    } on SignInRejectedException catch (failure) {
+      state = state.copyWith(
+        isLoading: false,
+        requestAuthenticatorCode: failure.requestAuthenticatorCode,
+        errorMessage: failure.message,
       );
       return false;
     } catch (e) {

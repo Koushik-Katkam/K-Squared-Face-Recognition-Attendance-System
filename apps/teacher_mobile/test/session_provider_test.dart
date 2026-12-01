@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'fixtures/memory_session_drafts.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:frs_teacher_app/core/network/api_service.dart';
@@ -14,6 +15,9 @@ class MockServerSuccessApiService extends FrsApiService {
   Future<String?> createSession({
     required String offeringId,
     required int plannedUnits,
+    String? slotId,
+    String? sessionDate,
+    String? clientRequestId,
   }) async {
     return 'SES-MOCK-001';
   }
@@ -25,6 +29,7 @@ class MockServerSuccessApiService extends FrsApiService {
     required int frameIndex,
     required List<int> imageBytes,
     required String filename,
+    void Function(int sent, int total)? onBytesSent,
   }) async {
     return true;
   }
@@ -151,6 +156,7 @@ void main() {
     test('Selecting offering transitions state to rosterFrozen and assigns session IDs', () async {
       final container = ProviderContainer(
         overrides: [
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
           apiProvider.overrideWithValue(MockServerSuccessApiService()),
         ],
       );
@@ -183,21 +189,25 @@ void main() {
       expect(container.read(sessionProvider).conductedUnitsCount, 3);
     });
 
-    test('Adding and removing captured frames updates state and transitions to capturing', () {
-      final container = ProviderContainer();
+    test('Adding and removing captured frames updates state and transitions to capturing', () async {
+      final container = ProviderContainer(overrides: [
+        sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
+        apiProvider.overrideWithValue(MockServerSuccessApiService()),
+      ]);
       addTearDown(container.dispose);
 
       final notifier = container.read(sessionProvider.notifier);
-      notifier.addCapturedFrame(
-        frameId: 'FRM-01',
-        hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      await notifier.selectOffering({'id': 'OFF-CS401'});
+      await notifier.addCapturedFrame(
+        frameId: 'FRM-01', bytes: [1, 2, 3],
+        hash: '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81',
       );
 
       var state = container.read(sessionProvider);
       expect(state.state, SessionState.capturing);
       expect(state.capturedFrames.length, 1);
 
-      notifier.removeFrame(0);
+      await notifier.removeFrame(0);
       state = container.read(sessionProvider);
       expect(state.capturedFrames, isEmpty);
     });
@@ -205,6 +215,7 @@ void main() {
     test('Submitting batch updates state to inReview with populated candidates on server success', () async {
       final container = ProviderContainer(
         overrides: [
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
           apiProvider.overrideWithValue(MockServerSuccessApiService()),
         ],
       );
@@ -212,9 +223,9 @@ void main() {
 
       final notifier = container.read(sessionProvider.notifier);
       await notifier.selectOffering({'id': 'OFF-CS401-2026'});
-      notifier.addCapturedFrame(
+      await notifier.addCapturedFrame(
         frameId: 'FRM-01',
-        hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        hash: '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81',
         bytes: [1, 2, 3],
       );
 
@@ -227,15 +238,18 @@ void main() {
     });
 
     test('Submitting batch failure when backend is unreachable stays in capturing and records real error without silent mock fallback', () async {
-      final container = ProviderContainer(); // Uses default FrsApiService with no server running
+      final container = ProviderContainer(overrides: [
+        sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
+        apiProvider.overrideWithValue(FrsApiService(currentUserId: 'teacher')),
+      ]);
       addTearDown(container.dispose);
 
       final notifier = container.read(sessionProvider.notifier);
       await notifier.selectOffering({'id': 'OFF-CS401-2026'});
 
-      notifier.addCapturedFrame(
+      await notifier.addCapturedFrame(
         frameId: 'FRM-01',
-        hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        hash: '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81',
         bytes: [1, 2, 3],
       );
 
@@ -253,6 +267,7 @@ void main() {
     test('P0-G: Missing faculty adjudication rejects commit without silent absent defaults', () async {
       final container = ProviderContainer(
         overrides: [
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
           apiProvider.overrideWithValue(MockServerSuccessApiService()),
         ],
       );
@@ -260,9 +275,9 @@ void main() {
 
       final notifier = container.read(sessionProvider.notifier);
       await notifier.selectOffering({'id': 'OFF-CS401-2026'});
-      notifier.addCapturedFrame(
+      await notifier.addCapturedFrame(
         frameId: 'FRM-01',
-        hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        hash: '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81',
         bytes: [1, 2, 3],
       );
       await notifier.submitBatchForProcessing();
@@ -279,6 +294,7 @@ void main() {
     test('P0.4: Committing offline after adjudication forbids client-minted receipt, records real error and enqueues to journal', () async {
       final container = ProviderContainer(
         overrides: [
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
           apiProvider.overrideWithValue(MockServerOfflineCommitFailureApiService()),
           offlineSyncJournalProvider.overrideWith((ref) => OfflineSyncJournal()),
         ],
@@ -287,9 +303,9 @@ void main() {
 
       final notifier = container.read(sessionProvider.notifier);
       await notifier.selectOffering({'id': 'OFF-CS401-2026'});
-      notifier.addCapturedFrame(
+      await notifier.addCapturedFrame(
         frameId: 'FRM-01',
-        hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        hash: '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81',
         bytes: [1, 2, 3],
       );
       await notifier.submitBatchForProcessing();
@@ -313,6 +329,7 @@ void main() {
     test('P0.4 & P0-G: Committing after explicit adjudication transitions to finalized', () async {
       final container = ProviderContainer(
         overrides: [
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
           apiProvider.overrideWithValue(MockServerSuccessApiService()),
         ],
       );
@@ -320,9 +337,9 @@ void main() {
 
       final notifier = container.read(sessionProvider.notifier);
       await notifier.selectOffering({'id': 'OFF-CS401-2026'});
-      notifier.addCapturedFrame(
+      await notifier.addCapturedFrame(
         frameId: 'FRM-01',
-        hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        hash: '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81',
         bytes: [1, 2, 3],
       );
       await notifier.submitBatchForProcessing();
@@ -343,6 +360,7 @@ void main() {
     test('P0.4: checkCommitReceiptStatus recovers durable receipt from server', () async {
       final container = ProviderContainer(
         overrides: [
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
           apiProvider.overrideWithValue(MockServerSuccessApiService()),
         ],
       );
@@ -362,6 +380,7 @@ void main() {
     test('P1: syncAdjudications persists faculty review decisions to audit control plane', () async {
       final container = ProviderContainer(
         overrides: [
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
           apiProvider.overrideWithValue(MockServerSuccessApiService()),
         ],
       );
@@ -369,9 +388,9 @@ void main() {
 
       final notifier = container.read(sessionProvider.notifier);
       await notifier.selectOffering({'id': 'OFF-CS401-2026'});
-      notifier.addCapturedFrame(
+      await notifier.addCapturedFrame(
         frameId: 'FRM-01',
-        hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+        hash: '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81',
         bytes: [1, 2, 3],
       );
       await notifier.submitBatchForProcessing();
@@ -397,6 +416,7 @@ void main() {
         // 1. Initial app run: capture, review, adjudicate, then fail commit offline
         final container1 = ProviderContainer(
           overrides: [
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
             apiProvider.overrideWithValue(failingApi),
             offlineSyncJournalProvider.overrideWith((ref) => OfflineSyncJournal(storage: storage1)),
           ],
@@ -404,9 +424,9 @@ void main() {
 
         final notifier1 = container1.read(sessionProvider.notifier);
         await notifier1.selectOffering({'id': 'OFF-CS401-2026'});
-        notifier1.addCapturedFrame(
+        await notifier1.addCapturedFrame(
           frameId: 'FRM-01',
-          hash: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+          hash: '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81',
           bytes: [1, 2, 3],
         );
         await notifier1.submitBatchForProcessing();
@@ -424,6 +444,7 @@ void main() {
         final recordingApi = MockRecordingCommitApiService();
         final container2 = ProviderContainer(
           overrides: [
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
             apiProvider.overrideWithValue(recordingApi),
             offlineSyncJournalProvider.overrideWith((ref) => OfflineSyncJournal(storage: storage2)),
           ],

@@ -472,7 +472,7 @@ def get_dead_letter_queue(
     limit: int = 50,
     offset: int = 0,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER])),
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
 ):
     """Inspects poison-pill jobs quarantined in the dead-letter queue (authenticated operators only, sanitized errors)."""
     import re
@@ -511,7 +511,7 @@ def get_dead_letter_queue(
 def retry_dead_letter_job(
     job_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER])),
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
 ):
     """Re-enqueues a terminal failure dead-letter job for fresh worker processing."""
     from fastapi import HTTPException

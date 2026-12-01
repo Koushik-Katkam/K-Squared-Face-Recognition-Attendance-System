@@ -4,12 +4,14 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ShieldCheck, Lock, Mail, AlertCircle, ArrowRight, CheckCircle2, Camera } from "lucide-react";
-import { login } from "@/lib/api";
+import { AuthenticatorSignInError, login } from "@/lib/api";
 
 export default function LoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [oneTimeCode, setOneTimeCode] = useState("");
+  const [requestCode, setRequestCode] = useState(false);
   const [remember, setRemember] = useState(true);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -26,17 +28,25 @@ export default function LoginPage() {
     setError(null);
 
     try {
-      const res = await login(email.trim(), password, remember);
+      const res = await login(email.trim(), password, remember, oneTimeCode);
       if (res) {
+        setPassword("");
+        setOneTimeCode("");
         setSuccess(true);
         setTimeout(() => {
-          router.push("/");
+          router.push(res.role === "DEVELOPER" ? "/system/readiness" : "/");
         }, 600);
       } else {
         setError("Invalid institutional credentials or unauthorized role. Please verify your credentials.");
       }
     } catch (err) {
-      setError("Unable to connect to FastAPI control plane. Ensure backend service is running.");
+      if (err instanceof AuthenticatorSignInError) {
+        setRequestCode(err.requestCode);
+        setOneTimeCode("");
+        setError(err.message);
+      } else {
+        setError("Unable to connect to FastAPI control plane. Ensure backend service is running.");
+      }
     } finally {
       setLoading(false);
     }
@@ -64,14 +74,14 @@ export default function LoginPage() {
 
         {/* Status Alerts */}
         {error && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-start space-x-2">
+            <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-start space-x-2">
             <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
             <span>{error}</span>
           </div>
         )}
 
         {success && (
-          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-700 flex items-center space-x-2">
+            <div role="status" className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-700 flex items-center space-x-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>Authentication verified. Redirecting to workspace...</span>
           </div>
@@ -80,16 +90,22 @@ export default function LoginPage() {
         {/* Form */}
         <form onSubmit={handleLogin} className="space-y-4">
           <div>
-            <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
+            <label htmlFor="institutional-email" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
               Institutional Email
             </label>
             <div className="relative">
               <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
               <input
+                id="institutional-email"
                 type="email"
+                autoComplete="username"
                 required
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  setEmail(e.target.value);
+                  setRequestCode(false);
+                  setOneTimeCode("");
+                }}
                 placeholder="name@kucet.ac.in"
                 className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-xl focus:outline-hidden focus:ring-2 focus:ring-institutional-blue focus:border-institutional-blue"
               />
@@ -97,13 +113,15 @@ export default function LoginPage() {
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
+            <label htmlFor="institutional-password" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1">
               Password
             </label>
             <div className="relative">
               <Lock className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
               <input
+                id="institutional-password"
                 type="password"
+                autoComplete="current-password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -112,6 +130,23 @@ export default function LoginPage() {
               />
             </div>
           </div>
+
+          {requestCode && (
+            <label className="block text-sm font-medium text-slate-700">
+              Authenticator or recovery code
+              <input
+                type="password"
+                autoFocus
+                autoComplete="one-time-code"
+                spellCheck={false}
+                required
+                maxLength={32}
+                className="mt-1 block w-full rounded border border-slate-300 px-3 py-2"
+                value={oneTimeCode}
+                onChange={(event) => setOneTimeCode(event.target.value)}
+              />
+            </label>
+          )}
 
           <div className="flex items-center justify-between text-xs">
             <label className="flex items-center space-x-2 text-slate-600 cursor-pointer">

@@ -78,7 +78,7 @@ def test_pg_dump_and_pg_restore_aes256_gcm_workflow(tmp_path: Path):
         if "pg_restore" in cmd[0]:
             if "--list" in cmd:
                 return MagicMock(returncode=0, stdout="; Archive created\n1; 1234 TABLE students\n", stderr="")
-            assert "--clean" not in cmd and "--single-transaction" in cmd
+            assert "--clean" not in cmd and "--single-transaction" in cmd and "--no-acl" in cmd
             assert kwargs.get("env", {}).get("PGDATABASE") == "k2_restore"
             return MagicMock(returncode=0, stdout="", stderr="")
         return MagicMock(returncode=1, stdout="", stderr="unexpected")
@@ -113,7 +113,10 @@ def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
     import shutil
     from urllib.parse import urlparse
     import psycopg2
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
     from uuid import uuid4
+    from app.domain.models.academic import Department
 
     pg_url = os.getenv("TEST_POSTGRES_URL")
     if not pg_url:
@@ -126,6 +129,8 @@ def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
     restore_db_name = f"k2_restore_drill_{uuid4().hex}"
     admin_url = parsed._replace(path="/postgres").geturl()
     target_url = parsed._replace(path=f"/{restore_db_name}").geturl()
+    department_id = str(uuid4())
+    source = create_engine(clean_url)
 
     # Ensure disposable target database exists cleanly
     conn_admin = psycopg2.connect(admin_url)
@@ -137,6 +142,8 @@ def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
         conn_admin.close()
 
     try:
+        with Session(source) as session, session.begin():
+            session.add(Department(id=department_id, code=department_id[:8], name="Backup drill fixture"))
         mgr = DatabaseBackupManager(encryption_key="ci-live-postgres-backup-aes256gcm-key")
         archive_path = tmp_path / "live_pg_backup.k2bak"
 
@@ -150,9 +157,11 @@ def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
         restore_res = mgr.restore_pg_dump_backup(
             archive_path,
             target_database_url=target_url,
+            restore_privileges=True,
         )
         assert restore_res["status"] == "POSTGRES_RESTORED"
         assert restore_res["integrity_verified"] is True
+        assert restore_res["privileges_requested"] is True
 
         # Verify restored database actually contains Alembic revision & core institutional tables
         conn_restored = psycopg2.connect(target_url)
@@ -166,9 +175,20 @@ def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
                 )
                 table_count = cur.fetchone()[0]
                 assert table_count >= 15
+                cur.execute("SELECT name FROM departments WHERE id = %s", (department_id,))
+                assert cur.fetchone() == ("Backup drill fixture",)
+                cur.execute("SET LOCAL ROLE k2_app")
+                cur.execute("SELECT set_config('app.current_role', 'DEVELOPER', true)")
+                cur.execute("SELECT count(*) FROM departments WHERE id = %s", (department_id,))
+                assert cur.fetchone() == (0,)
         finally:
             conn_restored.close()
     finally:
+        with Session(source) as session, session.begin():
+            row = session.get(Department, department_id)
+            if row is not None:
+                session.delete(row)
+        source.dispose()
         conn_cleanup = psycopg2.connect(admin_url)
         conn_cleanup.autocommit = True
         try:

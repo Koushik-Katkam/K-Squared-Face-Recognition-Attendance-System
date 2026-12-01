@@ -163,7 +163,6 @@ class DatabaseBackupManager:
                 pg_dump_bin,
                 "--format=custom",
                 "--no-owner",
-                "--no-acl",
                 "--file",
                 str(tmp_dump_path),
             ]
@@ -195,6 +194,8 @@ class DatabaseBackupManager:
         backup_path: Path,
         target_database_url: Optional[str] = None,
         verify_only: bool = False,
+        *,
+        restore_privileges: bool = False,
     ) -> Dict[str, Any]:
         """
         Decrypts an AES-256-GCM pg_dump archive and runs `pg_restore` into `target_database_url`
@@ -257,7 +258,7 @@ class DatabaseBackupManager:
                 "--single-transaction",
                 "--exit-on-error",
                 "--no-owner",
-                "--no-acl",
+                *([] if restore_privileges else ["--no-acl"]),
                 "--dbname",
                 pg_env["PGDATABASE"],
                 "--",
@@ -270,6 +271,7 @@ class DatabaseBackupManager:
                 "status": "POSTGRES_RESTORED",
                 "duration_ms": round((time.time() - start) * 1000, 2),
                 "integrity_verified": True,
+                "privileges_requested": restore_privileges,
             }
 
     # ------------------------------------------------------------------

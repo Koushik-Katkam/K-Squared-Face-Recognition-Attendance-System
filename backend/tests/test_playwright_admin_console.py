@@ -5,6 +5,7 @@ Validates DOM structure, navigation, accessibility, responsive viewports,
 and the non-negotiable domain invariant displays (denominator N/A, biometric redaction).
 """
 
+from base64 import b32decode
 import os
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +16,9 @@ import threading
 import time
 import urllib.request
 import pytest
+from cryptography.fernet import Fernet
 from playwright.sync_api import sync_playwright, Page, Browser
+from app.services.mfa_service import totp_at_step
 
 ADMIN_CONSOLE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "admin_console"))
 TEST_PORT = 3099
@@ -83,10 +86,9 @@ def page(browser: Browser) -> Page:
     context = browser.new_context(viewport={"width": 1280, "height": 800})
     context.add_init_script("""
         window.localStorage.setItem('kucet_frs_auth_user', JSON.stringify({
-            id: 'USR-DEV-001',
-            email: 'developer@kucet.ac.in',
-            full_name: 'Lead System Developer',
-            role: 'DEVELOPER'
+            user_id: 'USR-PRINCIPAL-FIXTURE',
+            email: 'principal@example.test',
+            role: 'SUPER_ADMIN'
         }));
     """)
     p = context.new_page()
@@ -321,6 +323,7 @@ def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, brows
         env["ENVIRONMENT"] = "test"
         env["DATABASE_URL"] = db_url
         env["SECRET_KEY"] = "playwright_local_e2e_secret_key_min_32_bytes_len"
+        env["AUTH_MFA_ENCRYPTION_KEY"] = Fernet.generate_key().decode("ascii")
 
         # Seed isolated SQLite DB via Alembic/metadata + institutional seeder
         seed_script = (
@@ -457,6 +460,26 @@ def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, brows
         real_page.get_by_label("New password").fill("BrowserFixtureSetup2026!")
         real_page.get_by_role("button", name="Set password").click()
         real_page.get_by_text("Password set. You can sign in", exact=False).wait_for()
+
+        real_page.goto(f"{proxy_base}/account")
+        authenticator = real_page.get_by_role("heading", name="Authenticator", exact=True).locator("..")
+        authenticator.get_by_label("Current password", exact=True).fill("KucetFaculty@2026")
+        authenticator.get_by_role("button", name="Generate setup key").click()
+        setup_key = authenticator.get_by_label("Authenticator setup key").inner_text()
+        code = totp_at_step(b32decode(setup_key), int(time.time()) // 30)
+        authenticator.get_by_label("Six-digit authenticator code").fill(code)
+        authenticator.get_by_role("button", name="Confirm authenticator").click()
+        recovery_code = authenticator.get_by_role("listitem").first.inner_text()
+        assert len(recovery_code) == 32
+        authenticator.get_by_role("button", name="Return to sign-in").click()
+        real_page.wait_for_url(f"{proxy_base}/login")
+        real_page.locator('input[type="email"]').fill("principal.kucet@gmail.com")
+        real_page.locator('input[type="password"]').fill("KucetFaculty@2026")
+        real_page.get_by_role("button", name="Sign In to Admin Console").click()
+        real_page.get_by_label("Authenticator or recovery code").fill(recovery_code)
+        real_page.get_by_role("button", name="Sign In to Admin Console").click()
+        real_page.wait_for_url(f"{proxy_base}/")
+
         assert real_page.evaluate("""async () => {
             const result = await fetch('/control-plane/auth/logout', {method: 'POST'});
             return result.ok;

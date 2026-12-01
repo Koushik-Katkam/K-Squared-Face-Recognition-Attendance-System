@@ -42,6 +42,27 @@ from app.domain.models.academic import (
 from app.domain.models.student import Student, Enrollment
 
 
+@pytest.fixture(scope="module")
+def authorized_gallery_db():
+    """Open only an explicitly supplied, authorized evaluation gallery."""
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+
+    url = os.getenv("TEST_AUTHORIZED_GALLERY_URL")
+    if not url:
+        pytest.skip("Authorized read-only test gallery is not configured.")
+    parsed = make_url(url)
+    if parsed.get_backend_name() != "postgresql":
+        pytest.fail("The authorized test gallery requires a PostgreSQL URL.", pytrace=False)
+    gallery = create_engine(parsed, hide_parameters=True)
+    try:
+        with Session(gallery) as session:
+            session.execute(text("SET TRANSACTION READ ONLY"))
+            yield session
+    finally:
+        gallery.dispose()
+
+
 @pytest.fixture(scope="function")
 def db_session():
     """Provides an isolated database session per test."""

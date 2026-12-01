@@ -5,12 +5,14 @@ Consolidates sightings across multi-photo batches, enforces open-set uncertainty
 
 from typing import List, Dict, Set
 from collections import Counter
-from sqlalchemy import select, and_
+from sqlalchemy import select
 from sqlalchemy.orm import selectinload, Session
-from app.core.errors import ResourceNotFoundError
-from app.domain.enums import EvidenceState, AttendanceStatus
+from app.core.errors import BusinessRuleViolationError, PermissionDeniedError, ResourceNotFoundError, StateTransitionError
+from app.domain.enums import AuditAction, EvidenceState, AttendanceStatus, SessionState
+from app.domain.models.audit import AuditEvent
 from app.domain.models.session import AttendanceSession, RosterSnapshot
 from app.domain.models.capture import CaptureBatch, Frame, FaceEvidence
+from app.schemas.events import EventMessage, RealtimeEventType
 from app.schemas.review import (
     CandidateProposalItem,
     UnknownFaceItem,
@@ -20,6 +22,49 @@ from app.schemas.review import (
 
 
 class ReviewService:
+
+    @staticmethod
+    def start_manual_review(
+        db: Session, session_id: str, faculty_id: str, actor_id: str, correlation_id: str,
+    ) -> SessionProposalReviewResponse:
+        from app.services.academic_service import AcademicService
+        from app.services.event_broadcaster import broadcaster
+
+        session = db.scalar(select(AttendanceSession).where(
+            AttendanceSession.id == session_id,
+        ).with_for_update().execution_options(populate_existing=True))
+        if session is None:
+            raise ResourceNotFoundError("AttendanceSession", session_id)
+        if session.faculty_id != faculty_id:
+            raise PermissionDeniedError("Only the conducting faculty can start manual roll call.", "FACULTY_MISMATCH")
+        AcademicService.verify_faculty_assignment(
+            db, faculty_id, session.offering_id, session.class_group_id, session.session_date, session.slot_id,
+        )
+        AcademicService.require_open_term(db, session.offering_id)
+        if session.state == SessionState.IN_REVIEW and session.manual_review:
+            return ReviewService.generate_session_proposal(db, session_id)
+        if session.state != SessionState.ROSTER_FROZEN or db.scalar(
+            select(Frame.id).join(CaptureBatch, CaptureBatch.id == Frame.batch_id)
+            .where(CaptureBatch.session_id == session_id).limit(1)
+        ):
+            raise StateTransitionError(
+                "Start manual roll call before uploading any classroom photos.", session.state, SessionState.IN_REVIEW,
+            )
+        if session.snapshot is None or not session.snapshot.items:
+            raise BusinessRuleViolationError("The frozen roster is empty.", "EMPTY_FROZEN_ROSTER")
+        session.manual_review = True
+        session.state = SessionState.IN_REVIEW
+        db.add(AuditEvent(
+            session_id=session_id, actor_id=actor_id, action=AuditAction.PROPOSAL_REVIEWED,
+            reason="Faculty started photo-free roll call.", correlation_id=correlation_id,
+        ))
+        broadcaster.publish_sync(EventMessage(
+            event_type=RealtimeEventType.SESSION_STATE_CHANGED,
+            channel=f"session:{session_id}",
+            payload={"session_id": session_id, "state": SessionState.IN_REVIEW, "manual_review": True},
+        ), db=db)
+        db.flush()
+        return ReviewService.generate_session_proposal(db, session_id)
 
     @staticmethod
     def generate_session_proposal(
@@ -47,7 +92,7 @@ class ReviewService:
         from app.services.consent_service import consenting_students
         from app.domain.models.student import Student
         roster_ids = {r.student_id for r in roster_items}
-        consenting_ids = set(db.scalars(select(Student.id).where(
+        consenting_ids = set() if session.manual_review else set(db.scalars(select(Student.id).where(
             Student.id.in_(roster_ids), Student.id.in_(consenting_students())
         )))
 
@@ -169,11 +214,12 @@ class ReviewService:
             else:
                 # FRS P0.8 Invariant: Zero sightings must produce UNKNOWN / NO_CAMERA_SIGHTING, never automatic absence.
                 # Blur/quality explanations must NEVER be attributed to an unsighted student.
-                zero_sighting_reason = (
-                    "NON_BIOMETRIC_ALTERNATIVE_REQUIRED (CONSENT WITHHELD)"
-                    if (student_id not in consenting_ids)
-                    else "NO_CAMERA_SIGHTING"
-                )
+                if session.manual_review:
+                    zero_sighting_reason = "MANUAL_ROLL_CALL"
+                elif student_id not in consenting_ids:
+                    zero_sighting_reason = "NON_BIOMETRIC_ALTERNATIVE_REQUIRED (CONSENT WITHHELD)"
+                else:
+                    zero_sighting_reason = "NO_CAMERA_SIGHTING"
                 candidate_proposals.append(
                     CandidateProposalItem(
                         student_id=student_id,

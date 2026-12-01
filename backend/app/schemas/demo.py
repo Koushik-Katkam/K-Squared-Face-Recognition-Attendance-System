@@ -56,6 +56,7 @@ class DemoEnrolledStudentSummary(BaseModel):
 
 
 class DemoAnalysisResponse(BaseModel):
+    gallery_source: str
     total_detected_faces: int
     total_enrolled_students: int
     present_count: int

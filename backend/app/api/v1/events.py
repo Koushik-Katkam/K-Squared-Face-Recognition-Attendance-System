@@ -17,15 +17,16 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_correlation_id, get_current_user, get_db, security_scheme
+from app.api.dependencies import get_correlation_id, get_current_user, get_db, require_institutional_access, security_scheme
 from app.core.database import set_rls_session_context
-from app.core.errors import AuthenticationError
+from app.core.errors import AuthenticationError, PermissionDeniedError
 from app.core.security import create_access_token, decode_access_token
 from app.domain.enums import UserRole
 from app.domain.models.academic import User
 from app.domain.models.stream_ticket import StreamTicket
 from app.schemas.common import ResponseEnvelope
 from app.services.auth_session_service import session_claims, validate_session
+from app.services.mfa_service import enforce_session_policy
 from app.services.event_broadcaster import broadcaster, validate_channel_subscription
 
 logger = logging.getLogger(__name__)
@@ -37,24 +38,11 @@ def _short_lived_db(request: Request) -> Iterator[Session]:
     """Resolves a DB session via get_db (honoring test dependency_overrides) and closes it promptly."""
     db_provider = request.app.dependency_overrides.get(get_db, get_db)
     gen = db_provider()
-    db_session: Session
-    try:
-        db_session = next(gen)
-    except TypeError:
-        db_session = gen
-    try:
-        yield db_session
-    except Exception:
-        db_session.rollback()
-        raise
-    finally:
-        try:
-            next(gen, None)
-        except Exception:
-            try:
-                db_session.close()
-            except Exception as close_exc:
-                logger.debug("Short-lived SSE DB cleanup note: %s", close_exc)
+    if isinstance(gen, Session):
+        yield gen  # Test override owns this session.
+    else:
+        with contextmanager(lambda: gen)() as session:
+            yield session
 
 
 def _resolve_sse_user(
@@ -100,12 +88,13 @@ def _resolve_sse_user(
     if payload.get("role") != user.role:
         raise AuthenticationError("User role permissions changed. Please re-authenticate.", reason_code="ROLE_CHANGED")
 
+    require_institutional_access(user)
     set_rls_session_context(
         db, user_id=user.id, role=UserRole(user.role).value,
         department_id=user.department_id or "",
-        bypass_rls=user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN),
+        bypass_rls=user.role == UserRole.SUPER_ADMIN,
     )
-    validate_session(db, user, payload)
+    enforce_session_policy(user, validate_session(db, user, payload))
     return user
 
 
@@ -216,39 +205,45 @@ async def stream_events(
             )).rowcount
             if consumed != 1:
                 raise AuthenticationError("Stream ticket expired or already used.", reason_code="SSE_TICKET_CONSUMED")
-        preloaded_replay = broadcaster.fetch_replay_events(
-            db=db,
-            allowed_channels=requested_channels,
-            last_event_id=effective_last_event_id,
-        )
+        initial_cursor = broadcaster.stream_cursor(db, requested_channels, effective_last_event_id)
         if require_sse_ticket:
             db.commit()
 
-    # Zero active DB connections remain open beyond this point!
+    def next_page(cursor):
+        # A ticket authorizes the handshake. Recheck the underlying account/session and
+        # object permissions on every poll, including idle connections.
+        with _short_lived_db(request) as db:
+            if not require_sse_ticket or not claims.get("sid"):
+                decode_access_token(raw_credential)
+            user = _resolve_sse_user(claims, db, require_sse_ticket=require_sse_ticket)
+            if not all(validate_channel_subscription(user, channel, db) for channel in requested_channels):
+                raise HTTPException(status_code=403, detail="Stream channel authorization changed.")
+            return broadcaster.read_published_page(db, requested_channels, cursor)
+
     async def event_generator():
         yield ": connected\n\n"
-        if limit is not None and limit <= 0:
-            return
-
+        cursor = initial_cursor
         count = 0
-        subscription = broadcaster.subscribe(
-            allowed_channels=requested_channels,
-            last_event_id=effective_last_event_id,
-            db=None,
-            preloaded_events=preloaded_replay,
-        )
-
-        try:
-            async for event in subscription:
-                if await request.is_disconnected():
-                    break
+        idle_polls = 0
+        while limit is None or count < limit:
+            if await request.is_disconnected():
+                return
+            try:
+                events, cursor = await asyncio.to_thread(next_page, cursor)
+            except (AuthenticationError, PermissionDeniedError, HTTPException):
+                return
+            for event in events:
                 yield event.to_sse()
                 count += 1
                 if limit is not None and count >= limit:
-                    break
-        except asyncio.CancelledError:
-            logger.debug("SSE client stream cancelled for channels=%s", requested_channels)
-            raise
+                    return
+            if events:
+                idle_polls = 0
+            else:
+                idle_polls += 1
+                if idle_polls % 15 == 0:
+                    yield ": keep-alive\n\n"
+                await asyncio.sleep(1)
 
     return StreamingResponse(
         event_generator(),

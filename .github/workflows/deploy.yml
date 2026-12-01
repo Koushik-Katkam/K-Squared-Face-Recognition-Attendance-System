@@ -19,9 +19,10 @@ jobs:
   release-gate:
     name: Verify CI and security for release commit
     if: >-
-      (github.event_name == 'workflow_dispatch' &&
-       (github.ref == 'refs/heads/main' || (github.ref_protected && startsWith(github.ref, 'refs/tags/v')))) ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      github.repository == 'Koushik-Katkam/K-Squared-Face-Recognition-Attendance-System' &&
+      ((github.event_name == 'workflow_dispatch' &&
+        (github.ref == 'refs/heads/main' || (github.ref_protected && startsWith(github.ref, 'refs/tags/v')))) ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -175,6 +176,7 @@ jobs:
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: "stable"
+          flutter-version: "3.47.9"
           cache: true
 
       - name: Validate & Configure Release Keystore
@@ -190,7 +192,7 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload-keystore.jks"
 
       - name: Install Dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Build Release APK
         env:
@@ -205,6 +207,9 @@ jobs:
           flutter build apk --release \
             --dart-define="API_URL=$PROD_API_URL" \
             --dart-define="CLASS_PACK_PUBLIC_KEY_B64=$CLASS_PACK_PUBLIC_KEY_B64"
+
+      - name: Scan APK for bundled biometric data
+        run: python3 ../../scripts/scan_biometric_artifacts.py --archive build/app/outputs/flutter-apk/app-release.apk
 
       - name: Verify institutional APK signer
         env:

@@ -13,6 +13,18 @@ from fastapi import Request, status
 from fastapi.responses import JSONResponse
 from app.schemas.common import ErrorEnvelope, ErrorDetail
 
+AUTHENTICATION_RATE_LIMITED_PATHS = (
+    "/auth/login",
+    "/auth/firebase",
+    "/auth/change-password",
+    "/auth/account-code/redeem",
+    "/auth/invitations",
+    "/recovery-code",
+    "/auth/mfa/setup",
+    "/auth/mfa/confirm",
+    "/auth/mfa/recovery-codes",
+)
+
 
 class SlidingWindowRateLimiter:
     """
@@ -87,7 +99,7 @@ async def rate_limiting_middleware(request: Request, call_next):
 
     client_ip = request.client.host if request.client else "127.0.0.1"
     limited, retry_after = request.app.state.api_rate_limiter.is_rate_limited(client_ip)
-    if not limited and request.method == "POST" and path.rstrip("/").endswith(("/auth/login", "/auth/firebase", "/auth/account-code/redeem", "/auth/invitations", "/recovery-code")):
+    if not limited and request.method == "POST" and path.rstrip("/").endswith(AUTHENTICATION_RATE_LIMITED_PATHS):
         limited, retry_after = request.app.state.login_ip_limiter.is_rate_limited(client_ip)
 
     if limited:

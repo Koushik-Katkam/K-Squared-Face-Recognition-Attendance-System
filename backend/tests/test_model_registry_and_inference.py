@@ -207,3 +207,17 @@ def test_recognizer_gallery_cache_detects_intermediate_vector_change():
     RecognizerAdapter.invalidate_gallery_cache()
     assert RecognizerAdapter._GALLERY_CACHE == {}
 
+
+
+def test_prepared_roster_is_immutable_and_invalid_vectors_cannot_match():
+    from app.worker.adapters.recognizer_adapter import RecognizerAdapter
+    adapter = object.__new__(RecognizerAdapter)
+    profiles = {"s1": [1.0, 0.0], "invalid": [0.0, 0.0]}
+    roster = adapter.prepare_roster(profiles)
+    profiles["s1"][0] = 0.0
+    assert adapter.search_exact_roster([1.0, 0.0], roster).student_id == "s1"
+    assert not roster.matrix.flags.writeable and not roster.valid.flags.writeable
+    for bad in ([float("nan"), 0.0], [0.0, 0.0], [1.0, 0.0, 0.0]):
+        assert not adapter.search_exact_roster(bad, roster).is_matched
+    bad_roster = adapter.prepare_roster({"empty": [0.0, 0.0]})
+    assert not adapter.search_exact_roster([1.0, 0.0], bad_roster, match_threshold=-1).is_matched

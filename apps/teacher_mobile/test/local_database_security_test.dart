@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'fixtures/memory_session_drafts.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:frs_teacher_app/core/ai/model_pack_manager.dart';
@@ -30,6 +31,9 @@ class _FailingSessionApiService extends FrsApiService {
   Future<String?> createSession({
     required String offeringId,
     required int plannedUnits,
+    String? slotId,
+    String? sessionDate,
+    String? clientRequestId,
   }) async {
     throw Exception('Backend offline');
   }
@@ -76,7 +80,8 @@ void main() {
     test('FB-08: Offline session creation stays pending draft instead of rosterFrozen', () async {
       final container = ProviderContainer(
         overrides: [
-          apiProvider.overrideWithValue(_FailingSessionApiService()),
+          sessionDraftStoreProvider.overrideWithValue(MemorySessionDrafts()),
+          apiProvider.overrideWithValue(_FailingSessionApiService()..currentUserId = 'teacher'),
         ],
       );
       addTearDown(container.dispose);

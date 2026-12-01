@@ -38,5 +38,6 @@ class OutboxEvent(Base):
 
     __table_args__ = (
         Index("idx_outbox_channel_created", "channel", "created_at"),
+        Index("ix_outbox_published_cursor", "published_at", "id"),
         Index("idx_outbox_pending_events", "is_published", "created_at"),
     )

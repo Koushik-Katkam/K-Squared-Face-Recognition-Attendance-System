@@ -9,8 +9,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.database import SessionLocal
-from app.domain.models.student import Student, EnrollmentProfile
+from app.domain.models.student import EnrollmentProfile
 
 EXPECTED_NAMESPACE = "mobilefacenet_512d_v1"
 EXPECTED_DIM = 512
@@ -18,36 +17,26 @@ EXPECTED_ARTIFACT_ID = "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02
 
 
 @pytest.fixture(scope="module")
-def db():
-    session = SessionLocal()
-    yield session
-    session.close()
+def option1_profiles(authorized_gallery_db: Session):
+    from app.services.consent_service import consenting_students
 
-
-@pytest.fixture(scope="module")
-def option1_profiles(db: Session):
-    try:
-        stmt = (
-            select(EnrollmentProfile, Student.roll_number, Student.full_name)
-            .join(Student, EnrollmentProfile.student_id == Student.id)
-            .where(
-                EnrollmentProfile.embedding_namespace == EXPECTED_NAMESPACE,
-                EnrollmentProfile.is_active == True,
-            )
+    results = authorized_gallery_db.scalars(
+        select(EnrollmentProfile)
+        .where(
+            EnrollmentProfile.embedding_namespace == EXPECTED_NAMESPACE,
+            EnrollmentProfile.is_active.is_(True),
+            EnrollmentProfile.student_id.in_(consenting_students()),
         )
-        results = db.execute(stmt).all()
-    except Exception as exc:
-        pytest.skip(f"Database connection unavailable: {exc}")
-
-    if not results or len(results) < 31:
-        pytest.skip("Requires full seeded PostgreSQL database with >= 31 Option 1 profiles")
+    ).all()
+    if len(results) < 31:
+        pytest.fail("The authorized test gallery lacks the required consented profiles for this model.", pytrace=False)
     return results
 
 
 def test_option1_profiles_stored_in_database(option1_profiles):
     """Verify that all expected Option 1 profiles exist and are active in PostgreSQL."""
     assert len(option1_profiles) >= 31, f"Expected at least 31 profiles, got {len(option1_profiles)}"
-    for profile, roll, name in option1_profiles:
+    for roll, profile in enumerate(option1_profiles, start=1):
         assert profile.embedding_namespace == EXPECTED_NAMESPACE
         assert profile.embedding_dimension == EXPECTED_DIM
         assert profile.model_artifact_id == EXPECTED_ARTIFACT_ID
@@ -57,7 +46,7 @@ def test_option1_profiles_stored_in_database(option1_profiles):
 
 def test_option1_embeddings_strict_l2_normalization(option1_profiles):
     """Verify that every 512-D vector is strictly unit L2 normalized without NaNs or Infs."""
-    for profile, roll, _ in option1_profiles:
+    for roll, profile in enumerate(option1_profiles, start=1):
         vec = np.array(profile.vector_data, dtype=np.float32)
         assert not np.isnan(vec).any(), f"NaN values detected in embedding for {roll}"
         assert not np.isinf(vec).any(), f"Inf values detected in embedding for {roll}"
@@ -68,7 +57,7 @@ def test_option1_embeddings_strict_l2_normalization(option1_profiles):
 
 def test_option1_self_similarity_identity(option1_profiles):
     """Verify that self-cosine similarity is exactly 1.0 for all students."""
-    for profile, roll, _ in option1_profiles:
+    for roll, profile in enumerate(option1_profiles, start=1):
         vec = np.array(profile.vector_data, dtype=np.float32)
         self_sim = float(np.dot(vec, vec))
         assert abs(self_sim - 1.0) < 1e-3, f"Self-similarity for {roll} should be 1.0, got {self_sim}"
@@ -77,17 +66,13 @@ def test_option1_self_similarity_identity(option1_profiles):
 def test_option1_cross_student_separability(option1_profiles):
     """
     Verify that distinct students have high cosine separability in the 512-D ArcFace space.
-    - True same-person duplicate ('2456' test submission and '26567T0051' Sreeja) matches at >= 0.80.
-    - All other genuinely distinct student pairs remain strictly below 0.40.
     """
-    vectors = [np.array(p.vector_data, dtype=np.float32) for p, _, _ in option1_profiles]
-    rolls = [r for _, r, _ in option1_profiles]
+    vectors = [np.array(p.vector_data, dtype=np.float32) for p in option1_profiles]
     matrix = np.stack(vectors, axis=0)  # (N, 512)
 
     sim_matrix = np.dot(matrix, matrix.T)
 
     distinct_sims = []
-    same_person_alias_sim = None
 
     n = len(vectors)
     for i in range(n):
@@ -110,7 +95,7 @@ def test_option1_simulated_classroom_1_to_n_matching(option1_profiles):
     Perturbs each student's embedding with angular noise (simulating angle/lighting variation)
     and verifies that 100% of top-1 retrievals correctly identify the true student.
     """
-    vectors = [np.array(p.vector_data, dtype=np.float32) for p, _, _ in option1_profiles]
+    vectors = [np.array(p.vector_data, dtype=np.float32) for p in option1_profiles]
     matrix = np.stack(vectors, axis=0)
     rng = np.random.RandomState(42)
 

@@ -116,6 +116,7 @@ class EnrollmentSubmission(Base):
     status: Mapped[EnrollmentSubmissionStatus] = mapped_column(
         String(30), default=EnrollmentSubmissionStatus.PENDING_REVIEW, nullable=False
     )
+    consent_revision: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     consent_acknowledged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     rejection_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 

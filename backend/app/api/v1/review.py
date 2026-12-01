@@ -20,6 +20,18 @@ from app.services.session_service import SessionService
 router = APIRouter(prefix="/sessions", tags=["Faculty Review & Proposals"])
 
 
+@router.post("/{session_id}/manual-review", response_model=ResponseEnvelope[SessionProposalReviewResponse])
+def start_manual_review(
+    session_id: str,
+    db: Session = Depends(get_db),
+    faculty: Faculty = Depends(get_current_faculty),
+    current_user: User = Depends(get_current_user),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    proposal = ReviewService.start_manual_review(db, session_id, faculty.id, current_user.id, correlation_id)
+    return ResponseEnvelope(data=proposal, correlation_id=correlation_id)
+
+
 class CandidateAdjudicationItem(BaseModel):
     student_id: str
     status: AttendanceStatus
@@ -54,6 +66,7 @@ def get_session_proposal(
         offering_id=session.offering_id,
         class_group_id=session.class_group_id,
         check_date=session.session_date,
+        slot_id=session.slot_id,
     )
 
     proposal = ReviewService.generate_session_proposal(db, session_id)
@@ -85,6 +98,7 @@ def adjudicate_session_proposal(
         offering_id=session.offering_id,
         class_group_id=session.class_group_id,
         check_date=session.session_date,
+        slot_id=session.slot_id,
     )
 
     audit_ev = AuditEvent(

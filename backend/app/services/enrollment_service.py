@@ -24,11 +24,11 @@ from sqlalchemy import select, func, desc, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.core.errors import ResourceNotFoundError, StateTransitionError, ConflictError
-from app.domain.enums import EnrollmentSubmissionStatus, AuditAction, SessionState, StudentLifecycleStatus
-from app.domain.models.academic import Cohort, Department
+from app.core.errors import ResourceNotFoundError, StateTransitionError, ConflictError, PermissionDeniedError
+from app.domain.enums import EnrollmentSubmissionStatus, AuditAction, SessionState, StudentLifecycleStatus, UserRole
+from app.domain.models.academic import Cohort, Department, User
 from app.domain.models.audit import AuditEvent
-from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubmission
+from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubmission, BiometricConsentRevision
 from app.domain.models.session import AttendanceSession
 from app.schemas.enrollment import EnrollmentSubmissionCreate
 from app.schemas.events import EventMessage, RealtimeEventType
@@ -36,7 +36,7 @@ from app.services.event_broadcaster import broadcaster
 from app.services.storage_service import CloudinaryStorageService
 from app.core.telemetry import flush_langfuse, trace_attributes, trace_observation
 from app.worker.adapters.detector_adapter import DetectorAdapter
-from app.services.consent_service import consenting_students, record_consent
+from app.services.consent_service import NOTICE_VERSION, PURPOSE, consenting_students, current_consents, lock_consent_revisions, record_consent
 from app.worker.adapters.recognizer_adapter import RecognizerAdapter
 from app.worker.adapters.arcface_adapter import SCRFD500MDetector, ArcFaceMobileNetRecognizer
 
@@ -106,24 +106,26 @@ class EnrollmentService:
         data: EnrollmentSubmissionCreate,
         file_bytes: bytes,
         mime_type: str,
+        actor: User,
     ) -> EnrollmentSubmission:
         """
-        Public student submission path.
+        Linked student submission path.
         Validates image, strips EXIF, performs YuNet face verification, and persists staged submission.
         """
         if not data.consent_acknowledged:
             raise ValueError("Biometric consent acknowledgement is mandatory for attendance enrollment.")
 
-        # 1. Duplicate roll number check in existing active students
-        existing_student = db.execute(
-            select(Student).where(Student.roll_number == data.roll_number.strip().upper())
-        ).scalar_one_or_none()
-        if existing_student:
-            raise ConflictError(
-                resource="Student",
-                identifier=data.roll_number,
-                message=f"Student with roll number {data.roll_number} is already enrolled in the institution.",
-            )
+        if actor.role != UserRole.STUDENT or not actor.student_id:
+            raise PermissionDeniedError("A linked student account is required for self-enrollment.")
+        lock_consent_revisions(db, {actor.student_id}, exclusive=True)
+        student = db.scalar(select(Student).where(Student.id == actor.student_id).with_for_update())
+        if not student or not student.is_active or student.roll_number != data.roll_number.strip().upper():
+            raise PermissionDeniedError("Enrollment must use the active student's own roll number.")
+        if data.cohort_id and data.cohort_id != student.cohort_id:
+            raise PermissionDeniedError("Enrollment must use the student's assigned cohort.")
+        verified_email = student.institutional_email or actor.email
+        if str(data.institutional_email).lower() != verified_email.lower():
+            raise PermissionDeniedError("Enrollment must use the linked institutional email.")
 
         # Duplicate check in approved submissions
         existing_approved = db.execute(
@@ -216,15 +218,9 @@ class EnrollmentService:
 
         photo_sha256 = EnrollmentService._compute_sha256(clean_bytes)
 
-        # Resolve cohort if not provided but department and year match
-        cohort_id = data.cohort_id
-        if not cohort_id:
-            cohort_match = db.execute(
-                select(Cohort.id).where(Cohort.name.ilike(f"%{data.department.strip()}%"))
-            ).scalars().first()
-            if not cohort_match:
-                cohort_match = db.execute(select(Cohort.id)).scalars().first()
-            cohort_id = cohort_match
+        cohort_id = student.cohort_id
+        department = student.cohort.department.code
+        grant = record_consent(db, student.id, True, actor.id, "STUDENT_SELF_ENROLLMENT")
 
         # Check if an existing pending or recapture submission exists to update
         existing_sub = db.execute(
@@ -238,9 +234,12 @@ class EnrollmentService:
         ).scalar_one_or_none()
 
         if existing_sub:
-            existing_sub.full_name = data.full_name.strip()
+            from app.services.governance_service import GovernanceService
+            GovernanceService.queue_portrait_deletion(db, existing_sub, student, actor)
+            existing_sub.consent_revision = grant.revision
+            existing_sub.full_name = student.full_name
             existing_sub.institutional_email = str(data.institutional_email).strip().lower()
-            existing_sub.department = data.department.strip().upper()
+            existing_sub.department = department
             existing_sub.academic_year = data.academic_year.strip()
             existing_sub.cohort_id = cohort_id
             existing_sub.photo_storage_path = photo_storage_url
@@ -253,9 +252,9 @@ class EnrollmentService:
         else:
             submission = EnrollmentSubmission(
                 roll_number=data.roll_number.strip().upper(),
-                full_name=data.full_name.strip(),
+                full_name=student.full_name,
                 institutional_email=str(data.institutional_email).strip().lower(),
-                department=data.department.strip().upper(),
+                department=department,
                 academic_year=data.academic_year.strip(),
                 cohort_id=cohort_id,
                 photo_storage_path=photo_storage_url,
@@ -263,20 +262,13 @@ class EnrollmentService:
                 photo_mime="image/jpeg",
                 status=EnrollmentSubmissionStatus.PENDING_REVIEW,
                 consent_acknowledged=True,
+                consent_revision=grant.revision,
             )
             db.add(submission)
+        db.flush()
         broadcaster.publish_sync(
-            EventMessage(
-                event_type=RealtimeEventType.ENROLLMENT_SUBMITTED,
-                channel="global:admin",
-                payload={
-                    "submission_id": submission.id,
-                    "roll_number": submission.roll_number,
-                    "full_name": submission.full_name,
-                    "department": submission.department,
-                },
-            ),
-            db=db,
+            EventMessage(event_type=RealtimeEventType.ENROLLMENT_SUBMITTED, channel="global:admin",
+                         payload={"submission_id": submission.id}), db=db,
         )
         db.commit()
         db.refresh(submission)
@@ -332,6 +324,11 @@ class EnrollmentService:
         creates/activates Student and EnrollmentProfile records, and promotes template to gallery.
         """
         sub = EnrollmentService.get_submission_by_id(db, submission_id)
+        student = db.scalar(select(Student).where(Student.roll_number == sub.roll_number))
+        if not student or not student.is_active:
+            raise ValueError("Approval requires an active institutional student record.")
+        lock_consent_revisions(db, {student.id}, exclusive=True)
+        db.refresh(sub, with_for_update=True)
         if sub.status not in [EnrollmentSubmissionStatus.PENDING_REVIEW, EnrollmentSubmissionStatus.RECAPTURE_REQUIRED]:
             current_val = sub.status.value if hasattr(sub.status, "value") else str(sub.status)
             raise StateTransitionError(
@@ -341,8 +338,11 @@ class EnrollmentService:
                 reason_code="ILLEGAL_SUBMISSION_TRANSITION",
             )
 
-        if not sub.consent_acknowledged:
-            raise ValueError("Individual consent acknowledgement is required before approval.")
+        latest = db.scalar(current_consents().where(BiometricConsentRevision.student_id == student.id))
+        if (not sub.consent_acknowledged or not latest or not latest.granted
+                or latest.purpose != PURPOSE or latest.notice_version != NOTICE_VERSION
+                or latest.revision != sub.consent_revision):
+            raise ValueError("The student must resubmit under their current consent revision.")
 
         try:
             image_bytes = CloudinaryStorageService.load_image_bytes(sub.photo_storage_path)
@@ -363,30 +363,6 @@ class EnrollmentService:
         recognizer = RecognizerAdapter(strict_mode=True)
         cv_img = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
         emb = recognizer.align_and_compute_embedding(cv_img, best_det.raw_face)
-
-        # 4. Resolve or create Student record
-        student = db.execute(
-            select(Student).where(Student.roll_number == sub.roll_number)
-        ).scalar_one_or_none()
-
-        if not student:
-            # Fallback cohort if unassigned
-            cohort_id = sub.cohort_id
-            if not cohort_id:
-                any_cohort = db.execute(select(Cohort.id)).scalars().first()
-                cohort_id = any_cohort or str(uuid.uuid4())
-
-            student = Student(
-                roll_number=sub.roll_number,
-                institutional_email=sub.institutional_email,
-                full_name=sub.full_name,
-                cohort_id=cohort_id,
-                is_active=True,
-            )
-            db.add(student)
-            db.flush()
-
-        record_consent(db, student.id, True, admin_user_id, f"STUDENT_SUBMISSION:{sub.id}")
 
         # 5. Deactivate older profiles and increment this namespace's revision.
         last_version = db.scalar(select(func.max(EnrollmentProfile.profile_version)).where(
@@ -515,9 +491,11 @@ class EnrollmentService:
             raise ValueError("Uploaded portrait exceeds maximum allowable size of 50MB.")
 
         # Direct staff enrollment requires a prior individual grant, including on a portrait refresh.
-        student_id = db.scalar(select(Student.id).where(Student.roll_number == clean_roll).with_for_update())
+        student_id = db.scalar(select(Student.id).where(Student.roll_number == clean_roll))
+        if student_id:
+            lock_consent_revisions(db, {student_id}, exclusive=True)
         if not student_id or not db.scalar(
-            select(Student.id).where(Student.id == student_id, Student.id.in_(consenting_students()))
+            select(Student.id).where(Student.id == student_id, Student.is_active.is_(True), Student.id.in_(consenting_students()))
         ):
             raise ValueError("Record individual biometric consent before direct enrollment, or use student self-enrollment.")
 
@@ -564,43 +542,25 @@ class EnrollmentService:
                     flush_langfuse()
                     raise ValueError("No human face detected in portrait. Ensure a clear, upright frontal portrait.")
 
-                # 3. Upload photo to Cloudinary
-                cloudinary_url = CloudinaryStorageService.upload_enrollment_portrait(
-                    file_bytes=file_bytes,
-                    roll_number=clean_roll,
-                )
-                photo_sha256 = hashlib.sha256(file_bytes).hexdigest()
-
-                # 4. Resolve Cohort
-                assigned_cohort_id = cohort_id
-                if not assigned_cohort_id:
-                    cohort_match = db.execute(
-                        select(Cohort)
-                        .join(Department, Cohort.department_id == Department.id)
-                        .where(Department.code.ilike(clean_dept))
-                    ).scalars().first()
-                    if cohort_match:
-                        assigned_cohort_id = cohort_match.id
-                    else:
-                        fallback_cohort = db.execute(select(Cohort)).scalars().first()
-                        assigned_cohort_id = fallback_cohort.id if fallback_cohort else str(uuid.uuid4())
-
+                # Store normalized pixels without camera location or other EXIF.
+                clean_buf = io.BytesIO()
+                pil_img.save(clean_buf, format="JPEG", quality=95)
+                clean_portrait = clean_buf.getvalue()
                 student = db.get(Student, student_id)
-                student.full_name = clean_name
-                student.is_active = True
-                student.lifecycle_status = StudentLifecycleStatus.ACTIVE
-                if clean_email:
-                    student.institutional_email = clean_email
-                if assigned_cohort_id:
-                    student.cohort_id = assigned_cohort_id
-                db.flush()
-
+                if student.cohort.department.code.upper() != clean_dept or (cohort_id and cohort_id != student.cohort_id):
+                    raise PermissionDeniedError("Enrollment is outside the student's assigned cohort or department.")
+                cloudinary_url = CloudinaryStorageService.upload_enrollment_portrait(clean_portrait, clean_roll)
+                photo_sha256 = hashlib.sha256(clean_portrait).hexdigest()
+                clean_name = student.full_name
+                clean_email = student.institutional_email or clean_email
                 # 6. Create or update EnrollmentSubmission record
                 sub = db.execute(
                     select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == clean_roll)
                 ).scalar_one_or_none()
 
                 if sub:
+                    from app.services.governance_service import GovernanceService
+                    GovernanceService.queue_portrait_deletion(db, sub, student, db.get(User, actor_id) if actor_id else None)
                     sub.full_name = clean_name
                     sub.institutional_email = clean_email
                     sub.department = clean_dept
@@ -731,11 +691,8 @@ class EnrollmentService:
 
         flush_langfuse()
 
-        # 8. Commit and broadcast
-        db.commit()
-        RecognizerAdapter.invalidate_gallery_cache()
-        db.refresh(student)
-        db.refresh(sub)
+        # Persist the event in the same transaction as the direct enrollment.
+        db.flush()
 
         broadcaster.publish_sync(
             EventMessage(
@@ -753,6 +710,9 @@ class EnrollmentService:
             db=db,
         )
 
+        db.commit()
+        RecognizerAdapter.invalidate_gallery_cache()
+
         return {
             "success": True,
             "message": f"Student {clean_name} ({clean_roll}) enrolled directly with Cloudinary storage and multi-model embeddings.",
@@ -760,7 +720,7 @@ class EnrollmentService:
             "roll_number": student.roll_number,
             "full_name": student.full_name,
             "department": clean_dept,
-            "cloudinary_photo_url": cloudinary_url,
+            "cloudinary_photo_url": f"/api/v1/enrollment/submissions/{sub.id}/photo",
             "models_enrolled": models_enrolled,
             "namespaces": namespaces,
         }

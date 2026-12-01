@@ -9,6 +9,7 @@ import math
 import json
 from typing import List, Optional
 from sqlalchemy import select, and_, or_, delete, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.errors import BusinessRuleViolationError, PermissionDeniedError, ResourceNotFoundError
@@ -544,6 +545,7 @@ class AcademicService:
         offering_id: str,
         class_group_id: Optional[str] = None,
         check_date: Optional[date] = None,
+        slot_id: Optional[str] = None,
     ) -> FacultyAssignment:
         """
         Server-side authorization invariant:
@@ -563,7 +565,7 @@ class AcademicService:
             stmt = stmt.where(FacultyAssignment.class_group_id == class_group_id)
 
         result = db.execute(stmt)
-        assignment = result.scalar_one_or_none()
+        assignment = result.scalars().first()
         if assignment:
             return assignment
 
@@ -576,7 +578,9 @@ class AcademicService:
                 FacultySubstitution.status == "APPROVED",
             )
         )
-        substitution = db.execute(sub_stmt).scalar_one_or_none()
+        if slot_id:
+            sub_stmt = sub_stmt.where(FacultySubstitution.slot_id.is_(None) | (FacultySubstitution.slot_id == slot_id))
+        substitution = db.scalars(sub_stmt.limit(1)).first()
         if substitution:
             return substitution
 
@@ -1323,13 +1327,6 @@ class AcademicService:
         if not slot.is_active:
             return
 
-        def cohorts(group_id, subject_offering):
-            if group_id is None:
-                return {subject_offering.primary_cohort_id}
-            return set(db.scalars(select(ClassGroupMemberCohort.cohort_id).where(
-                ClassGroupMemberCohort.group_id == group_id,
-            )))
-
         if slot.class_group_id:
             group = db.get(AuthorizedClassGroup, slot.class_group_id)
             if group is None or group.offering_id != offering.id:
@@ -1337,26 +1334,30 @@ class AcademicService:
                     message="The joint class group must belong to the offering.",
                     reason_code="CLASS_GROUP_MISMATCH",
                 )
-        candidate_cohorts = cohorts(slot.class_group_id, offering)
-        with db.no_autoflush:
-            conflicts = db.execute(select(TimetableSlot, SubjectOffering).join(
-                SubjectOffering, SubjectOffering.id == TimetableSlot.offering_id,
-            ).where(
-                TimetableSlot.is_active.is_(True),
-                TimetableSlot.day_of_week == slot.day_of_week,
-                SubjectOffering.term_id == offering.term_id,
-                TimetableSlot.id != slot.id if slot.id else True,
-            )).all()
-            for other, other_offering in conflicts:
-                if not (time.fromisoformat(other.start_time) < end and start < time.fromisoformat(other.end_time)):
-                    continue
-                if (other.faculty_id == slot.faculty_id
-                        or other.room_code.strip().casefold() == slot.room_code.casefold()
-                        or candidate_cohorts & cohorts(other.class_group_id, other_offering)):
-                    raise BusinessRuleViolationError(
-                        message="This time overlaps a timetable slot for the faculty, classroom, or cohort.",
-                        reason_code="TIMETABLE_CONFLICT",
-                    )
+    @staticmethod
+    def _save_schedule_change(db: Session, row, slot_id: Optional[str], source_day: Optional[date] = None):
+        from app.services.schedule_conflicts_v1 import occupancy_conflict_query
+
+        message = "This time overlaps a timetable slot for the faculty, classroom, or cohort."
+        db.add(row)
+        try:
+            db.flush()
+            if db.get_bind().dialect.name == "sqlite":
+                target = row.id if isinstance(row, TimetableSlot) else slot_id
+                conflict = db.scalar(text(occupancy_conflict_query(False)), {
+                    "offering_id": row.offering_id, "slot_id": target, "source_day": source_day.isoformat() if source_day else None,
+                })
+                if conflict:
+                    db.rollback()
+                    raise BusinessRuleViolationError(message, "TIMETABLE_CONFLICT")
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            if getattr(getattr(exc.orig, "diag", None), "constraint_name", "") == "k2_timetable_occupancy":
+                raise BusinessRuleViolationError(message, "TIMETABLE_CONFLICT") from None
+            raise
+        db.refresh(row)
+        return row
 
     @staticmethod
     def create_timetable_slot(
@@ -1386,10 +1387,7 @@ class AcademicService:
             is_active=True,
         )
         AcademicService._validate_timetable_slot(db, slot, offering)
-        db.add(slot)
-        db.commit()
-        db.refresh(slot)
-        return slot
+        return AcademicService._save_schedule_change(db, slot, slot.id)
 
     @staticmethod
     def list_timetable_slots(
@@ -1444,9 +1442,7 @@ class AcademicService:
             raise ResourceNotFoundError("SubjectOffering", slot.offering_id)
         with db.no_autoflush:
             AcademicService._validate_timetable_slot(db, slot, offering)
-        db.commit()
-        db.refresh(slot)
-        return slot
+        return AcademicService._save_schedule_change(db, slot, slot.id)
 
     @staticmethod
     def create_faculty_substitution(
@@ -1485,10 +1481,7 @@ class AcademicService:
             status="APPROVED",
             approved_by_user_id=user.id,
         )
-        db.add(sub)
-        db.commit()
-        db.refresh(sub)
-        return sub
+        return AcademicService._save_schedule_change(db, sub, data.slot_id, data.substitution_date)
 
     @staticmethod
     def list_faculty_substitutions(
@@ -1563,10 +1556,7 @@ class AcademicService:
             reason=data.reason,
             created_by_user_id=user.id,
         )
-        db.add(exc)
-        db.commit()
-        db.refresh(exc)
-        return exc
+        return AcademicService._save_schedule_change(db, exc, data.slot_id, data.exception_date)
 
     @staticmethod
     def list_timetable_exceptions(
@@ -1732,7 +1722,7 @@ class AcademicService:
                 ref_slot = db.get(TimetableSlot, s_in.slot_id) if s_in.slot_id else None
                 entries.append(
                     FacultyScheduleEntry(
-                        slot_id=s_in.slot_id or s_in.id,
+                        slot_id=s_in.slot_id,
                         offering_id=off.id,
                         subject_code=sub.code,
                         subject_name=sub.name,

@@ -26,6 +26,11 @@ _SENSITIVE_KEYS = frozenset(
         "refresh_token",
         "id_token",
         "ticket",
+        "one_time_code",
+        "setup_key",
+        "authenticator_uri",
+        "recovery_codes",
+        "recovery_hashes",
         "vector_data",
         "embedding",
         "embeddings",
@@ -43,6 +48,7 @@ _SENSITIVE_KEYS = frozenset(
 
 _EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _AUTH_BEARER_REGEX = re.compile(r"(?:bearer\s+|(?:token|ticket)=)[a-zA-Z0-9_\-\.]+", re.IGNORECASE)
+_ACCOUNT_CODE_REGEX = re.compile(r"(?:[0-9]{6}|[0-9a-fA-F]{32}|[A-Za-z0-9_-]{43})")
 _ROLL_NUMBER_REGEX = re.compile(r"\b2[0-9]{9}\b|\bKU[0-9]{4,}\b", re.IGNORECASE)
 
 
@@ -62,7 +68,11 @@ def _scrub_mapping(obj: Any, depth: int = 0) -> Any:
         cleaned: Dict[str, Any] = {}
         for k, v in obj.items():
             k_lower = str(k).lower()
-            if (k_lower == "code" and isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", v)) or k_lower in _SENSITIVE_KEYS or any(s in k_lower for s in ("password", "secret", "token", "cookie", "auth", "email", "roll")):
+            is_account_code = k_lower == "code" and isinstance(v, str) and _ACCOUNT_CODE_REGEX.fullmatch(v)
+            sensitive_key = k_lower in _SENSITIVE_KEYS or any(
+                term in k_lower for term in ("password", "secret", "token", "cookie", "auth", "email", "roll")
+            )
+            if is_account_code or sensitive_key:
                 cleaned[k] = "[REDACTED]"
             else:
                 cleaned[k] = _scrub_mapping(v, depth + 1)
@@ -102,8 +112,8 @@ def scrub_sentry_event(event: Dict[str, Any], _hint: Optional[Dict[str, Any]] = 
                         frames = stacktrace.get("frames", [])
                         if isinstance(frames, list):
                             for frame in frames:
-                                if isinstance(frame, dict) and "vars" in frame:
-                                    frame["vars"] = _scrub_mapping(frame["vars"])
+                                if isinstance(frame, dict):
+                                    frame.pop("vars", None)
 
     # 3. Scrub breadcrumbs
     if "breadcrumbs" in scrubbed and isinstance(scrubbed["breadcrumbs"], dict):
@@ -143,6 +153,7 @@ def init_sentry() -> bool:
         dsn=dsn,
         environment=env_name,
         send_default_pii=False,
+        max_request_body_size="never",
         traces_sample_rate=0.0,
         before_send=scrub_sentry_event,
     )

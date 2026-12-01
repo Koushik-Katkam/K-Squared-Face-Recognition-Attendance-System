@@ -231,6 +231,7 @@ def test_all_domain_models_registered_in_base_metadata():
         "biometric_deletion_records",
         "biometric_consent_revisions",
         "auth_sessions",
+        "mfa_credentials",
         "account_grants",
         "stream_tickets",
         "capture_batches",

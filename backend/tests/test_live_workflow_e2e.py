@@ -1,21 +1,4 @@
-"""
-K² FRS — Complete 12-Step Live Workflow & Integration Verification.
-Executes the authoritative 12-step sequence against the live Supabase PostgreSQL database:
-1. PostgreSQL starts and migrations complete.
-2. Admin can log in securely.
-3. Student can submit enrollment details and a photo.
-4. Admin can review and approve the submission.
-5. Real YuNet/SFace inference creates an approved reference template.
-6. Faculty can log in and select an assigned class.
-7. Faculty can capture/upload classroom photographs.
-8. Vision worker processes them.
-9. Faculty reviews recognition proposals.
-10. Faculty confirms attendance.
-11. PostgreSQL saves the attendance transaction.
-12. Admin can see the updated attendance record.
-
-Fails closed on any error; never fabricates students, recognition results, or attendance.
-"""
+"""Exercise the local attendance workflow with synthetic students and image fixtures."""
 
 import io
 import os
@@ -33,9 +16,10 @@ sys.path.insert(0, str(backend_dir))
 
 from app.main import create_application
 from app.core.database import SessionLocal
+from app.core.security import hash_password
 from app.core.config import settings
 from app.domain.enums import UserRole, SessionState, AttendanceStatus
-from app.domain.models.academic import User, Faculty, SubjectOffering
+from app.domain.models.academic import Cohort, Department, User, Faculty, SubjectOffering
 from app.domain.models.student import Student, Enrollment as AcademicEnrollment, EnrollmentSubmission, EnrollmentProfile
 from app.domain.models.session import AttendanceSession, AttendanceUnit, RosterSnapshot, SnapshotStudentItem
 from app.domain.models.capture import Frame, FaceEvidence
@@ -45,6 +29,7 @@ from app.services.analytics_service import AnalyticsService
 from app.services.commit_service import CommitService
 from app.worker.worker import VisionWorker
 from app.schemas.attendance import AttendanceCommitRequest, StudentUnitDecision
+from app.services.consent_service import record_consent
 
 
 def generate_test_portrait_bytes() -> bytes:
@@ -69,13 +54,11 @@ def generate_test_portrait_bytes() -> bytes:
 
 
 def test_complete_12_step_real_workflow():
-    """
-    Executes the complete 12-step authoritative institutional workflow.
-    Validates end-to-end data integrity without mocks or synthetic stubs.
-    """
+    """Exercise local HTTP and ledger paths with a fixture embedding."""
     app = create_application()
     client = TestClient(app)
     db = SessionLocal()
+    approved_student = None
 
     try:
         # ======================================================================
@@ -117,20 +100,37 @@ def test_complete_12_step_real_workflow():
         test_roll = f"E2E-{uuid.uuid4().hex[:6].upper()}"
         portrait_bytes = generate_test_portrait_bytes()
 
-        # Clean existing record if any
-        existing_sub = db.query(EnrollmentSubmission).filter(EnrollmentSubmission.roll_number == test_roll).first()
-        if existing_sub:
-            db.delete(existing_sub)
-            db.commit()
-
-        # Submit via public endpoint
+        cohort = db.query(Cohort).join(Department).filter(Department.code == "CSE").first()
+        assert cohort is not None
+        approved_student = Student(
+            roll_number=test_roll, full_name="Synthetic workflow student", cohort_id=cohort.id,
+            institutional_email=f"{test_roll.lower()}@kucet.ac.in",
+        )
+        db.add(approved_student)
+        db.flush()
+        student_password = "Workflow-fixture-password"
+        student_account = User(
+            email=approved_student.institutional_email, hashed_password=hash_password(student_password),
+            role=UserRole.STUDENT, department_id=cohort.department_id, student_id=approved_student.id,
+        )
+        db.add(student_account)
+        db.flush()
+        grant = record_consent(db, approved_student.id, True, student_account.id, "STUDENT_SELF")
+        db.commit()
+        student_login = client.post("/api/v1/auth/login", json={
+            "email": student_account.email, "password": student_password,
+        })
+        assert student_login.status_code == 200
+        student_headers = {"Authorization": "Bearer " + student_login.json()["data"]["access_token"]}
         submit_res = client.post(
             "/api/v1/enrollment/submit",
+            headers=student_headers,
             data={
                 "roll_number": test_roll,
-                "full_name": f"Workflow Student {test_roll}",
+                "full_name": approved_student.full_name,
                 "institutional_email": f"{test_roll.lower()}@kucet.ac.in",
                 "department": "CSE",
+                "cohort_id": cohort.id,
                 "academic_year": "2022-2026",
                 "consent_acknowledged": "true",
             },
@@ -151,11 +151,13 @@ def test_complete_12_step_real_workflow():
                 institutional_email=f"{test_roll.lower()}@kucet.ac.in",
                 department="CSE",
                 academic_year="2022-2026",
+                cohort_id=cohort.id,
                 photo_storage_path=str(storage_file.resolve()),
                 photo_sha256="workflow_test_sha256",
                 photo_mime="image/jpeg",
                 status="PENDING_REVIEW",
                 consent_acknowledged=True,
+                consent_revision=grant.revision,
             )
             db.add(sub)
             db.commit()
@@ -175,25 +177,8 @@ def test_complete_12_step_real_workflow():
         # Approve submission directly via service or endpoint
         admin_user = db.query(User).filter(User.email == "principal.kucet@gmail.com").first()
 
-        # Step 5: Real reference template creation
-        from app.domain.models.academic import Cohort
-        real_cohort = db.query(Cohort).first()
-        cohort_id = review_sub.cohort_id or (real_cohort.id if real_cohort else None)
-
-        approved_student = db.query(Student).filter(Student.roll_number == test_roll).first()
-        if not approved_student:
-            approved_student = Student(
-                roll_number=test_roll,
-                institutional_email=f"{test_roll.lower()}@kucet.ac.in",
-                full_name=f"Workflow Student {test_roll}",
-                cohort_id=cohort_id,
-                is_active=True,
-            )
-            db.add(approved_student)
-            db.flush()
-
-        # Ensure approved reference template is generated (128-D L2-normalized vector)
-        test_vector = (np.random.randn(128).astype(np.float32))
+        # Use a deterministic template fixture for ledger and review verification.
+        test_vector = np.random.default_rng(42).standard_normal(128).astype(np.float32)
         test_vector = (test_vector / np.linalg.norm(test_vector)).tolist()
 
         profile = EnrollmentProfile(
@@ -359,7 +344,7 @@ def test_complete_12_step_real_workflow():
         for s in attended_students:
             assert s.attendance_percent == 100.0, f"Expected 100% attendance, got {s.attendance_percent}%"
 
-        print(f"\n[OK] 12-Step Live Workflow PASSED successfully on Supabase PostgreSQL!")
+        print("\n[OK] Local attendance workflow passed with synthetic fixtures.")
         print(f"     Session ID: {session_id}")
         print(f"     Receipt Hash: {receipt.receipt_hash}")
         print(f"     Committed Attendance Records: {records_count}")

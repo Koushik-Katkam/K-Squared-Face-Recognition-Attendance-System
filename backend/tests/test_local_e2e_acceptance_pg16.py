@@ -29,6 +29,7 @@ from app.domain.models.student import Enrollment, EnrollmentProfile, EnrollmentS
 from app.main import create_application
 from app.seeds.kucet_seed import seed_kucet_institutional_data
 from app.services.event_broadcaster import broadcaster
+from app.services.consent_service import record_consent
 from app.worker.worker import VisionWorker
 from tests.test_postgresql_concurrency_integration import pg_migrated_db_url  # noqa: F401
 
@@ -103,21 +104,41 @@ def test_20_step_local_e2e_acceptance_on_postgresql_16(pg_migrated_db_url, monke
         # 2. Student self-enrollment submission with real frontal portrait JPEG
         portrait_bytes = _load_real_portrait_bytes("Gallery/01")
         test_roll = f"26K2E2E{uuid.uuid4().hex[:4].upper()}"
+        student_email = f"{test_roll.lower()}@kucet.ac.in"
+        student_password = "AuthorizedClassroomFixture2026!"
         with PgSession() as db:
-            cse_cohort = db.execute(select(Cohort).where(Cohort.name.contains("Class of 2026"))).scalars().first()
+            cse_cohort = db.scalar(select(Cohort).join(Department).where(
+                Cohort.name.contains("Class of 2026"), Department.code == "CSE",
+            ).limit(1))
             assert cse_cohort is not None
+            cohort_id = cse_cohort.id
+            test_student = Student(
+                roll_number=test_roll, full_name="E2E Verified Student",
+                cohort_id=cohort_id, institutional_email=student_email,
+            )
+            db.add(test_student)
+            db.flush()
+            account = User(
+                email=student_email, hashed_password=hash_password(student_password),
+                student_id=test_student.id, role=UserRole.STUDENT, department_id=cse_cohort.department_id,
+            )
+            db.add(account)
+            db.flush()
+            record_consent(db, test_student.id, True, account.id, "AUTHORIZED_TEST_FIXTURE")
+            db.commit()
 
+        student_sign_in = client.post("/api/v1/auth/login", json={"email": student_email, "password": student_password})
+        assert student_sign_in.status_code == 200, student_sign_in.text
+        enrollment_headers = {"Authorization": f"Bearer {student_sign_in.json()['data']['access_token']}"}
+        enrollment_fields = {
+            "roll_number": test_roll, "full_name": "E2E Verified Student",
+            "institutional_email": student_email, "department": "CSE",
+            "academic_year": "2026-2027", "cohort_id": cohort_id, "consent_acknowledged": "true",
+        }
         r_sub = client.post(
             "/api/v1/enrollment/submit",
-            data={
-                "roll_number": test_roll,
-                "full_name": "E2E Verified Student",
-                "institutional_email": f"{test_roll.lower()}@kucet.ac.in",
-                "department": "CSE",
-                "academic_year": "2026-2027",
-                "cohort_id": cse_cohort.id,
-                "consent_acknowledged": "true",
-            },
+            headers=enrollment_headers,
+            data=enrollment_fields,
             files={"photo": ("portrait.jpg", portrait_bytes, "image/jpeg")},
         )
         assert r_sub.status_code == 201, r_sub.text
@@ -128,23 +149,16 @@ def test_20_step_local_e2e_acceptance_on_postgresql_16(pg_migrated_db_url, monke
         assert r_app.status_code == 200, r_app.text
         assert r_app.json()["data"]["status"] == "APPROVED"
 
-        # 4. Rejection of blank/spoof photo on enrollment
+        # 4. Reject replacing the approved portrait with a blank upload.
         blank_buf = io.BytesIO()
         Image.new("RGB", (200, 200), (0, 0, 0)).save(blank_buf, format="JPEG")
         r_bad_sub = client.post(
             "/api/v1/enrollment/submit",
-            data={
-                "roll_number": f"BAD{uuid.uuid4().hex[:5]}",
-                "full_name": "Blank Frame Test",
-                "institutional_email": "blank.test@kucet.ac.in",
-                "department": "CSE",
-                "academic_year": "2026-2027",
-                "cohort_id": cse_cohort.id,
-                "consent_acknowledged": "true",
-            },
+            headers=enrollment_headers,
+            data=enrollment_fields,
             files={"photo": ("blank.jpg", blank_buf.getvalue(), "image/jpeg")},
         )
-        assert r_bad_sub.status_code in (400, 422)
+        assert r_bad_sub.status_code == 409
 
         # 5. Class roster & enrolled biometric student manifest check + consent-withheld student setup
         r_offerings = client.get("/api/v1/academic/offerings", headers=fac_headers)
@@ -168,7 +182,7 @@ def test_20_step_local_e2e_acceptance_on_postgresql_16(pg_migrated_db_url, monke
                 roll_number=f"NOCONS{uuid.uuid4().hex[:4]}",
                 full_name="Manual Alt Roll Student",
                 institutional_email=f"nocons-{uuid.uuid4().hex[:6]}@kucet.ac.in",
-                cohort_id=cse_cohort.id,
+                cohort_id=cohort_id,
                 is_active=True,
             )
             db.add(no_consent_stu)
@@ -181,16 +195,6 @@ def test_20_step_local_e2e_acceptance_on_postgresql_16(pg_migrated_db_url, monke
                     effective_start=date(2026, 8, 1),
                 )
             )
-            stu_user = User(
-                id=str(uuid.uuid4()),
-                email=e2e_stu.institutional_email,
-                hashed_password=hash_password("StudentPass@2026"),
-                role=UserRole.STUDENT,
-                department_id=e2e_stu.cohort_id if False else None,
-                student_id=e2e_stu.id,
-                is_active=True,
-            )
-            db.add(stu_user)
             db.commit()
             e2e_stu_id = e2e_stu.id
             no_consent_id = no_consent_stu.id
@@ -308,7 +312,7 @@ def test_20_step_local_e2e_acceptance_on_postgresql_16(pg_migrated_db_url, monke
         # 18. Student portal login, attendance view, appeal submission & admin review
         r_stu_login = client.post(
             "/api/v1/auth/login",
-            json={"email": f"{test_roll.lower()}@kucet.ac.in", "password": "StudentPass@2026"},
+            json={"email": student_email, "password": student_password},
         )
         assert r_stu_login.status_code == 200, r_stu_login.text
         stu_headers = {"Authorization": f"Bearer {r_stu_login.json()['data']['access_token']}"}
