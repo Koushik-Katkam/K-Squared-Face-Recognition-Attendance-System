@@ -17,6 +17,7 @@ from app.core.errors import AuthenticationError, PermissionDeniedError
 from app.core.security import decode_access_token
 from app.domain.enums import UserRole
 from app.domain.models.academic import User, Faculty
+from app.services.auth_session_service import validate_session
 
 logger = logging.getLogger(__name__)
 security_scheme = HTTPBearer(auto_error=False)
@@ -92,6 +93,7 @@ def get_current_user(
         bypass_rls=(user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN)),
     )
 
+    db.info["auth_session"] = validate_session(db, user, payload)
     return user
 
 
@@ -103,51 +105,13 @@ def get_optional_current_user(
     if not auth:
         return None
     try:
-        payload = decode_access_token(auth.credentials)
-        if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
-            return None
-        if payload.get("purpose") != "access":
-            return None
-
-        user_id = payload.get("user_id") or payload.get("sub")
-        email = payload.get("email")
-        payload_role = payload.get("role")
-        payload_dept = payload.get("department_id")
-
-        set_rls_session_context(
-            db,
-            user_id=str(user_id or ""),
-            role=str(payload_role or "AUTHENTICATING"),
-            department_id=str(payload_dept or ""),
-            bypass_rls=False,
-        )
-
-        user = None
-        if user_id:
-            user = db.get(User, user_id)
-        if not user and email:
-            user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
-
-        if user and user.is_active:
-            token_ver = payload.get("token_version")
-            if token_ver is None or token_ver != user.token_version:
-                return None
-            payload_role = payload.get("role")
-            user_role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
-            if payload_role and payload_role != user_role_val:
-                return None
-            set_rls_session_context(
-                db,
-                user_id=str(user.id),
-                role=user_role_val,
-                department_id=str(user.department_id or ""),
-                bypass_rls=(user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN)),
-            )
-            return user
+        return get_current_user(auth, db)
     except (AuthenticationError, SQLAlchemyError, ValueError) as exc:
         logger.debug("Optional bearer auth rejected: %s", exc)
+        db.rollback()
+        db.info.pop("auth_session", None)
+        set_rls_session_context(db)
         return None
-    return None
 
 
 def require_roles(allowed_roles: List[UserRole]):

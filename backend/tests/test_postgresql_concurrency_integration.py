@@ -622,3 +622,97 @@ def test_student_withdrawal_and_worker_purge_under_runtime_roles(pg_migrated_db_
         owner.dispose()
         app_engine.dispose()
         worker_engine.dispose()
+
+
+def test_account_invitation_recovery_and_isolated_sessions_under_runtime_role(pg_migrated_db_url):
+    from fastapi.testclient import TestClient
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.orm import Session
+    from app.core.database import get_db
+    from app.core.security import hash_password
+    from app.domain.models.account_grant import AccountGrant
+    from app.main import create_application
+
+    base = make_url(pg_migrated_db_url)
+    owner = create_engine(base)
+    runtime = create_engine(base.set(username="k2_app", password=os.environ["APP_DB_PASSWORD"]))
+
+    def runtime_db():
+        with Session(runtime) as db:
+            yield db
+            db.commit()
+
+    def auth(client, email, password):
+        response = client.post("/api/v1/auth/login", json={"email": email, "password": password})
+        assert response.status_code == 200, response.text
+        return {"Authorization": f"Bearer {response.json()['data']['access_token']}"}
+
+    try:
+        admin_password = "AdminFixturePassword2026!"
+        with Session(owner) as db:
+            admin_dept = Department(code="INVITE", name="Account test department")
+            db.add(admin_dept)
+            db.flush()
+            department_id = admin_dept.id
+            db.add(User(email="account-admin@example.org", hashed_password=hash_password(admin_password),
+                        role=UserRole.ADMIN, department_id=department_id))
+            db.commit()
+        app = create_application()
+        app.dependency_overrides[get_db] = runtime_db
+        client = TestClient(app)
+        admin = auth(client, "account-admin@example.org", admin_password)
+        faculty_email = "account-faculty@example.org"
+        first_password = "FacultyFixturePassword2026!"
+        next_password = "ReplacementFixturePassword2026!"
+        invitation = client.post("/api/v1/auth/invitations", headers=admin, json={
+            "email": faculty_email, "role": "FACULTY", "department_id": department_id,
+            "current_password": admin_password, "full_name": "Fixture Faculty", "employee_id": "INVITE-01",
+        })
+        assert invitation.status_code == 201, invitation.text
+        assert invitation.headers["cache-control"] == "no-store"
+        invite = invitation.json()["data"]
+        assert client.post("/api/v1/auth/login", json={
+            "email": faculty_email, "password": first_password,
+        }).status_code == 401
+        redeem = "/api/v1/auth/account-code/redeem"
+        activated = client.post(redeem, json={"code": invite["code"], "new_password": first_password})
+        assert activated.status_code == 200, activated.text
+        assert client.post(redeem, json={"code": invite["code"], "new_password": next_password}).status_code == 401
+
+        first, second = auth(client, faculty_email, first_password), auth(client, faculty_email, first_password)
+        inventory_path = f"/api/v1/auth/users/{invite['user_id']}/sessions"
+        managed_sessions = client.get(inventory_path, headers=admin)
+        assert managed_sessions.status_code == 200, managed_sessions.text
+        assert len(managed_sessions.json()["data"]) == 2
+        own = client.get("/api/v1/auth/sessions", headers=first)
+        assert own.status_code == 200, own.text
+        current_id = next(row["id"] for row in own.json()["data"] if row["current"])
+        revoked = client.post(f"{inventory_path}/{current_id}/revoke", headers=admin, json={"reason": "Fixture lost device"})
+        assert revoked.status_code == 200, revoked.text
+        assert client.get("/api/v1/auth/me", headers=first).status_code == 401
+        assert client.get("/api/v1/auth/me", headers=second).status_code == 200
+
+        channel = f"user:{invite['user_id']}"
+        ticket = client.post("/api/v1/events/ticket", headers=second, json={"channels": [channel]})
+        assert ticket.status_code == 200, ticket.text
+        params = {"channels": channel, "limit": 0, "ticket": ticket.json()["data"]["ticket"]}
+        connected = client.get("/api/v1/events/stream", params=params)
+        assert connected.status_code == 200, connected.text
+        assert client.get("/api/v1/events/stream", params=params).status_code == 401
+
+        recovery = client.post(f"/api/v1/auth/users/{invite['user_id']}/recovery-code", headers=admin, json={
+            "current_password": admin_password,
+        })
+        assert recovery.status_code == 200, recovery.text
+        recovery_code = recovery.json()["data"]["code"]
+        renewed = client.post(redeem, json={"code": recovery_code, "new_password": next_password})
+        assert renewed.status_code == 200, renewed.text
+        assert client.get("/api/v1/auth/me", headers=second).status_code == 401
+        assert auth(client, faculty_email, next_password)
+        with Session(owner) as db:
+            grants = db.scalars(select(AccountGrant).where(AccountGrant.user_id == invite["user_id"])).all()
+            assert len(grants) == 2 and all(grant.consumed_at for grant in grants)
+            assert {grant.digest for grant in grants}.isdisjoint({invite["code"], recovery_code})
+    finally:
+        runtime.dispose()
+        owner.dispose()

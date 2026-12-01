@@ -93,6 +93,7 @@ export default function StudentLoginPage() {
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
+        <a className="block text-sm underline" href="/login/account-code">Use an invitation or recovery code</a>
 
           <div className="mt-6 pt-6 border-t border-slate-100 text-center space-y-3">
             <Link

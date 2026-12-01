@@ -1,4 +1,4 @@
-import { getApiBase, setStoredUser } from "./client";
+import { getApiBase, requestApiOrThrow, setStoredUser } from "./client";
 import { purgeAdminSession } from "../session";
 import type { LoginResponse } from "./types";
 
@@ -75,4 +75,56 @@ export async function logoutApi(): Promise<void> {
   } finally {
     logout();
   }
+}
+
+export interface AccountSession {
+  id: string;
+  created_at: string;
+  last_refreshed_at: string;
+  expires_at: string;
+  current: boolean;
+}
+
+export interface ManagedAccount {
+  id: string;
+  email: string;
+  role: string;
+}
+
+export interface AccountCode {
+  code: string;
+  expires_at: string;
+}
+
+export function getAccountSessions(accountId?: string): Promise<AccountSession[]> {
+  const path = accountId ? `/auth/users/${encodeURIComponent(accountId)}/sessions` : "/auth/sessions";
+  return requestApiOrThrow(path, { fallbackError: "Could not load sessions" });
+}
+
+export function revokeAccountSession(sessionId: string, accountId?: string, reason?: string) {
+  const path = `/sessions/${encodeURIComponent(sessionId)}`;
+  return requestApiOrThrow(
+    accountId ? `/auth/users/${encodeURIComponent(accountId)}${path}/revoke` : `/auth${path}`,
+    accountId ? { method: "POST", body: JSON.stringify({ reason }) } : { method: "DELETE" },
+  );
+}
+
+export function findManagedAccount(email: string): Promise<ManagedAccount> {
+  return requestApiOrThrow(`/auth/managed-account?email=${encodeURIComponent(email)}`, {
+    fallbackError: "Could not find that account",
+  });
+}
+
+export function issueAccountCode(path: string, input: FormData): Promise<AccountCode> {
+  return requestApiOrThrow(`/auth${path}`, {
+    method: "POST", body: JSON.stringify(Object.fromEntries(input)),
+    fallbackError: "Could not issue the code",
+  });
+}
+
+export function redeemAccountCode(input: FormData) {
+  return requestApiOrThrow("/auth/account-code/redeem", {
+    method: "POST", body: JSON.stringify(Object.fromEntries(input)),
+    fallbackError: "Could not redeem the code",
+  });
 }

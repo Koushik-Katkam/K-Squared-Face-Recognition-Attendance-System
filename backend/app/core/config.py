@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     JWT_AUDIENCE: str = "frs-control-plane"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    AUTH_SESSION_MAX_HOURS: int = Field(default=168, ge=1)
 
     # Persistence Store (Authoritative PostgreSQL in production; SQLite in dev/test)
     DATABASE_URL: str = Field(

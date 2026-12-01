@@ -135,6 +135,7 @@ export default function LoginPage() {
             <ArrowRight className="w-4 h-4" />
           </button>
         </form>
+        <a className="block text-sm underline" href="/login/account-code">Use an invitation or recovery code</a>
 
         <div className="pt-4 border-t border-slate-200">
           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-left">

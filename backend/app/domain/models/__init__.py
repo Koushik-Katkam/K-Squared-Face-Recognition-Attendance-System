@@ -11,6 +11,9 @@ from app.domain.models.academic import (
     Faculty,
     FacultyAssignment,
 )
+from app.domain.models.account_grant import AccountGrant
+from app.domain.models.auth_session import AuthSession
+from app.domain.models.stream_ticket import StreamTicket
 from app.domain.models.student import Student, Enrollment, EnrollmentProfile, EnrollmentSubmission, BiometricDeletionRecord
 from app.domain.models.session import (
     AttendanceSession,
@@ -27,6 +30,9 @@ from app.domain.models.model_registry import ModelArtifact, PolicyVersion
 
 __all__ = [
     "User",
+    "AuthSession",
+    "AccountGrant",
+    "StreamTicket",
     "Department",
     "Cohort",
     "AcademicYear",

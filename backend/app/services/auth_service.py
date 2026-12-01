@@ -3,6 +3,7 @@ K² FRS — Authentication & User Management Service.
 """
 
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from sqlalchemy import select, text, update
 from sqlalchemy.orm import Session
@@ -16,6 +17,8 @@ from app.core.security import (
 from app.domain.enums import AuditAction, UserRole
 from app.domain.models.audit import AuditEvent
 from app.domain.models.academic import User, Faculty
+from app.domain.models.auth_session import AuthSession
+from app.services import auth_session_service
 from app.schemas.auth import LoginRequest, TokenResponse, UserCreate, FirebaseLoginRequest
 
 
@@ -37,7 +40,7 @@ def _login_lookup(db: Session, *, email: str | None = None, firebase_uid: str | 
 class AuthService:
 
     @staticmethod
-    def _issue_user_token(db: Session, user: User) -> TokenResponse:
+    def _issue_user_token(db: Session, user: User, session: AuthSession | None = None) -> TokenResponse:
         """Builds scoped claims and issues a fresh signed institutional JWT."""
         if not user.is_active:
             raise AuthenticationError("User account is inactive", reason_code="USER_INACTIVE")
@@ -52,9 +55,18 @@ class AuthService:
             if fac:
                 faculty_id = fac.id
 
+        if session is None:
+            session = auth_session_service.create_session(db, user)
+        now = datetime.now(timezone.utc)
+        session_expiry = session.expires_at
+        if session_expiry.tzinfo is None:
+            session_expiry = session_expiry.replace(tzinfo=timezone.utc)
+        lifetime = min(timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES), session_expiry - now)
+
         claims = {
             "user_id": user.id,
             "token_version": user.token_version,
+            **auth_session_service.session_claims(session),
         }
         if user.department_id:
             claims["department_id"] = user.department_id
@@ -66,10 +78,11 @@ class AuthService:
             subject=user.email,
             role=role_str,
             additional_claims=claims,
+            expires_delta=lifetime,
         )
         return TokenResponse(
             access_token=token,
-            expires_in_minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES,
+            expires_in_minutes=max(1, int(lifetime.total_seconds() + 59) // 60),
             user_id=user.id,
             role=role_enum,
             email=user.email,
@@ -152,8 +165,12 @@ class AuthService:
 
     @staticmethod
     def refresh_user_token(db: Session, user: User) -> TokenResponse:
-        AuthService._rotate_token_version(db, user)
-        replacement = AuthService._issue_user_token(db, user)
+        session = db.info.get("auth_session")
+        if session is None:
+            AuthService._rotate_token_version(db, user)
+        else:
+            auth_session_service.rotate_session(db, session)
+        replacement = AuthService._issue_user_token(db, user, session)
         db.commit()
         return replacement
 
@@ -167,8 +184,12 @@ class AuthService:
         db.refresh(user)
 
     @staticmethod
-    def logout_user(db: Session, user: User) -> None:
-        AuthService._rotate_token_version(db, user)
+    def logout_user(db: Session, user: User, correlation_id: str) -> None:
+        session = db.info.get("auth_session")
+        if session is None:
+            AuthService._rotate_token_version(db, user)
+        else:
+            auth_session_service.revoke_session(db, user, session.id, user, "Signed out", correlation_id)
         db.commit()
 
     @staticmethod
@@ -189,7 +210,7 @@ class AuthService:
         reason: Optional[str] = None,
         correlation_id: str = "account-status",
     ) -> User:
-        target = AuthService._managed_account(db, target_user_id, actor)
+        target = AuthService.get_managed_account(db, target_user_id, actor)
 
         previous = target.is_active
         if previous != is_active:
@@ -209,7 +230,7 @@ class AuthService:
         return target
 
     @staticmethod
-    def _managed_account(db: Session, target_user_id: str, actor: User) -> User:
+    def get_managed_account(db: Session, target_user_id: str, actor: User) -> User:
         if actor.role not in (UserRole.ADMIN, UserRole.SUPER_ADMIN):
             raise PermissionDeniedError(message="Administrator privileges are required.")
         target = db.get(User, target_user_id)
@@ -231,10 +252,17 @@ class AuthService:
         return target
 
     @staticmethod
+    def find_managed_account(db: Session, email: str, actor: User) -> User:
+        account_id = db.scalar(select(User.id).where(User.email == email))
+        if account_id is None:
+            raise ResourceNotFoundError("User", "account")
+        return AuthService.get_managed_account(db, account_id, actor)
+
+    @staticmethod
     def revoke_account_sessions(
         db: Session, target_user_id: str, actor: User, reason: str, correlation_id: str,
     ) -> None:
-        target = AuthService._managed_account(db, target_user_id, actor)
+        target = AuthService.get_managed_account(db, target_user_id, actor)
         db.execute(update(User).where(User.id == target.id).values(token_version=User.token_version + 1))
         db.add(AuditEvent(
             actor_id=actor.id,

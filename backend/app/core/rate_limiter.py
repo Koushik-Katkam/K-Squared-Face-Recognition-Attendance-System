@@ -87,7 +87,7 @@ async def rate_limiting_middleware(request: Request, call_next):
 
     client_ip = request.client.host if request.client else "127.0.0.1"
     limited, retry_after = request.app.state.api_rate_limiter.is_rate_limited(client_ip)
-    if not limited and request.method == "POST" and path.rstrip("/").endswith(("/auth/login", "/auth/firebase")):
+    if not limited and request.method == "POST" and path.rstrip("/").endswith(("/auth/login", "/auth/firebase", "/auth/account-code/redeem", "/auth/invitations", "/recovery-code")):
         limited, retry_after = request.app.state.login_ip_limiter.is_rate_limited(client_ip)
 
     if limited:

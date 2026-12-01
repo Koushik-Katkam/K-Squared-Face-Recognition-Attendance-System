@@ -5,6 +5,9 @@ K² FRS — Authentication Endpoints.
 import hashlib
 import hmac
 
+from fastapi.responses import JSONResponse
+from pydantic import EmailStr
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 from app.api.dependencies import get_current_user, get_correlation_id, require_roles
@@ -18,10 +21,16 @@ from app.schemas.auth import (
     UserResponse,
     FirebaseLoginRequest,
     UserStatusUpdateRequest,
+    AccountGrantResponse,
+    AccountInvitationRequest,
+    AccountRecoveryRequest,
+    RedeemAccountGrantRequest,
+    AuthSessionResponse,
     ChangePasswordRequest,
     RevokeUserSessionsRequest,
 )
 from app.schemas.common import ResponseEnvelope
+from app.services import account_grant_service, auth_session_service
 from app.services.auth_service import AuthService
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -86,8 +95,8 @@ def logout(
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
-    """Revokes the current user's session by rotating their token version."""
-    AuthService.logout_user(db, current_user)
+    """Revokes the current sign-in session."""
+    AuthService.logout_user(db, current_user, correlation_id)
     return ResponseEnvelope(data={"message": "Logged out successfully. Session revoked."}, correlation_id=correlation_id)
 
 
@@ -133,3 +142,113 @@ def revoke_user_sessions(
 ):
     AuthService.revoke_account_sessions(db, user_id, current_user, req.reason, correlation_id)
     return ResponseEnvelope(data={"user_id": user_id, "revoked": True}, correlation_id=correlation_id)
+
+
+def _session_inventory(db: Session, account: User) -> list[AuthSessionResponse]:
+    current = db.info.get("auth_session")
+    return [
+        AuthSessionResponse(
+            id=session.id, created_at=session.created_at,
+            last_refreshed_at=session.last_refreshed_at, expires_at=session.expires_at,
+            current=current is not None and current.id == session.id,
+        )
+        for session in auth_session_service.list_sessions(db, account)
+    ]
+
+
+@router.get("/sessions", response_model=ResponseEnvelope[list[AuthSessionResponse]])
+def list_current_account_sessions(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    return ResponseEnvelope(data=_session_inventory(db, current_user), correlation_id=correlation_id)
+
+
+@router.delete("/sessions/{session_id}", response_model=ResponseEnvelope[dict])
+def revoke_current_account_session(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    auth_session_service.revoke_session(
+        db, current_user, session_id, current_user, "Revoked by account holder", correlation_id,
+    )
+    return ResponseEnvelope(data={"revoked": True}, correlation_id=correlation_id)
+
+
+@router.get("/managed-account", response_model=ResponseEnvelope[UserResponse])
+def find_managed_account(
+    email: EmailStr,
+    current_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN])),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    account = AuthService.find_managed_account(db, email, current_user)
+    return ResponseEnvelope(data=UserResponse.model_validate(account), correlation_id=correlation_id)
+
+
+@router.get("/users/{user_id}/sessions", response_model=ResponseEnvelope[list[AuthSessionResponse]])
+def list_managed_account_sessions(
+    user_id: str,
+    current_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN])),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    account = AuthService.get_managed_account(db, user_id, current_user)
+    return ResponseEnvelope(data=_session_inventory(db, account), correlation_id=correlation_id)
+
+
+@router.post("/users/{user_id}/sessions/{session_id}/revoke", response_model=ResponseEnvelope[dict])
+def revoke_managed_account_session(
+    user_id: str,
+    session_id: str,
+    req: RevokeUserSessionsRequest,
+    current_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN])),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    account = AuthService.get_managed_account(db, user_id, current_user)
+    auth_session_service.revoke_session(db, account, session_id, current_user, req.reason, correlation_id)
+    return ResponseEnvelope(data={"revoked": True}, correlation_id=correlation_id)
+
+
+@router.post("/invitations", response_model=ResponseEnvelope[AccountGrantResponse], status_code=201)
+def issue_invitation(
+    req: AccountInvitationRequest,
+    current_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN])),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    grant = account_grant_service.invite(db, current_user, req, correlation_id)
+    return JSONResponse(
+        status_code=201,
+        content=ResponseEnvelope(data=grant, correlation_id=correlation_id).model_dump(mode="json"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/users/{user_id}/recovery-code", response_model=ResponseEnvelope[AccountGrantResponse])
+def issue_recovery(
+    user_id: str,
+    req: AccountRecoveryRequest,
+    current_user: User = Depends(require_roles([UserRole.ADMIN, UserRole.SUPER_ADMIN])),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    grant = account_grant_service.recover(db, current_user, user_id, req.current_password, correlation_id)
+    return JSONResponse(
+        content=ResponseEnvelope(data=grant, correlation_id=correlation_id).model_dump(mode="json"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/account-code/redeem", response_model=ResponseEnvelope[dict])
+def redeem_account_code(
+    req: RedeemAccountGrantRequest,
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    account_grant_service.redeem(db, req.code, req.new_password, correlation_id)
+    return ResponseEnvelope(data={"password_updated": True}, correlation_id=correlation_id)

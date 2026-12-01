@@ -63,6 +63,7 @@ export function subscribeToRealtimeEvents(
     try {
       const ticketData = await fetchFromApi<{ ticket: string; expires_in_seconds: number }>("/events/ticket", {
         method: "POST",
+        body: JSON.stringify({ channels }),
       });
       if (closed) return;
       if (!ticketData?.ticket) {

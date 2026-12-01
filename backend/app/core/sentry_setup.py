@@ -42,7 +42,7 @@ _SENSITIVE_KEYS = frozenset(
 )
 
 _EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_AUTH_BEARER_REGEX = re.compile(r"(?:bearer\s+|token=)[a-zA-Z0-9_\-\.]+", re.IGNORECASE)
+_AUTH_BEARER_REGEX = re.compile(r"(?:bearer\s+|(?:token|ticket)=)[a-zA-Z0-9_\-\.]+", re.IGNORECASE)
 _ROLL_NUMBER_REGEX = re.compile(r"\b2[0-9]{9}\b|\bKU[0-9]{4,}\b", re.IGNORECASE)
 
 
@@ -62,7 +62,7 @@ def _scrub_mapping(obj: Any, depth: int = 0) -> Any:
         cleaned: Dict[str, Any] = {}
         for k, v in obj.items():
             k_lower = str(k).lower()
-            if k_lower in _SENSITIVE_KEYS or any(s in k_lower for s in ("password", "secret", "token", "cookie", "auth", "email", "roll")):
+            if (k_lower == "code" and isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", v)) or k_lower in _SENSITIVE_KEYS or any(s in k_lower for s in ("password", "secret", "token", "cookie", "auth", "email", "roll")):
                 cleaned[k] = "[REDACTED]"
             else:
                 cleaned[k] = _scrub_mapping(v, depth + 1)

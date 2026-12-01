@@ -6,13 +6,15 @@ and issues short-lived single-purpose SSE tickets to avoid long-lived tokens in 
 
 import asyncio
 from contextlib import contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import logging
-from typing import Iterator, Optional, Set
+import uuid
+from typing import Annotated, Iterator, Optional, Set
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
+from pydantic import BaseModel, Field, StringConstraints
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_correlation_id, get_current_user, get_db, security_scheme
@@ -21,7 +23,9 @@ from app.core.errors import AuthenticationError
 from app.core.security import create_access_token, decode_access_token
 from app.domain.enums import UserRole
 from app.domain.models.academic import User
+from app.domain.models.stream_ticket import StreamTicket
 from app.schemas.common import ResponseEnvelope
+from app.services.auth_session_service import session_claims, validate_session
 from app.services.event_broadcaster import broadcaster, validate_channel_subscription
 
 logger = logging.getLogger(__name__)
@@ -40,6 +44,9 @@ def _short_lived_db(request: Request) -> Iterator[Session]:
         db_session = gen
     try:
         yield db_session
+    except Exception:
+        db_session.rollback()
+        raise
     finally:
         try:
             next(gen, None)
@@ -51,11 +58,10 @@ def _short_lived_db(request: Request) -> Iterator[Session]:
 
 
 def _resolve_sse_user(
-    raw_token: str,
+    payload: dict,
     db: Session,
     require_sse_ticket: bool = False,
 ) -> User:
-    payload = decode_access_token(raw_token)
     if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
         raise AuthenticationError(
             "Direct Firebase ID tokens are not permitted for SSE streams. Exchange via /api/v1/auth/firebase.",
@@ -99,15 +105,34 @@ def _resolve_sse_user(
         department_id=user.department_id or "",
         bypass_rls=user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN),
     )
+    validate_session(db, user, payload)
     return user
+
+
+class StreamTicketRequest(BaseModel):
+    channels: list[Annotated[str, StringConstraints(min_length=1, max_length=160)]] = Field(min_length=1, max_length=20)
 
 
 @router.post("/ticket", response_model=ResponseEnvelope[dict], summary="Issue short-lived SSE connection ticket")
 def issue_sse_ticket(
+    request: Optional[StreamTicketRequest] = None,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """Issues a short-lived (45s) single-purpose JWT ticket for browser EventSource handshakes."""
+    channels = sorted({channel.strip() for channel in request.channels if channel.strip()}) if request else None
+    if request and (not channels or any(not validate_channel_subscription(current_user, channel, db)
+                                       for channel in channels)):
+        raise HTTPException(status_code=403, detail="Access denied for one or more stream channels.")
+    lifetime = timedelta(seconds=45)
+    now = datetime.now(timezone.utc)
+    ticket_id = str(uuid.uuid4())
+    db.execute(delete(StreamTicket).where(
+        StreamTicket.user_id == current_user.id, StreamTicket.expires_at <= now,
+    ))
+    db.add(StreamTicket(id=ticket_id, user_id=current_user.id, expires_at=now + lifetime))
+    db.commit()
     role_val = current_user.role.value if hasattr(current_user.role, "value") else str(current_user.role)
     ticket = create_access_token(
         subject=current_user.id,
@@ -118,8 +143,11 @@ def issue_sse_ticket(
             "department_id": current_user.department_id,
             "token_version": current_user.token_version,
             "purpose": "sse_ticket",
+            "jti": ticket_id,
+            "channels": channels,
+            **session_claims(db.info.get("auth_session")),
         },
-        expires_delta=timedelta(seconds=45),
+        expires_delta=lifetime,
     )
     return ResponseEnvelope(
         data={"ticket": ticket, "expires_in_seconds": 45},
@@ -169,18 +197,32 @@ async def stream_events(
 
     # Authenticate, validate channel isolation, and fetch replay events in a short-lived DB scope
     with _short_lived_db(request) as db:
-        current_user = _resolve_sse_user(raw_credential, db, require_sse_ticket=require_sse_ticket)
+        claims = decode_access_token(raw_credential)
+        current_user = _resolve_sse_user(claims, db, require_sse_ticket=require_sse_ticket)
+        if require_sse_ticket and claims.get("channels") is not None:
+            if set(claims["channels"]) != requested_channels:
+                raise HTTPException(status_code=403, detail="Stream channels differ from the ticket scope.")
         for channel in requested_channels:
             if not validate_channel_subscription(current_user, channel, db):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=f"Access denied to subscribe to channel: {channel}",
                 )
+        if require_sse_ticket:
+            consumed = db.execute(delete(StreamTicket).where(
+                StreamTicket.id == claims.get("jti"),
+                StreamTicket.user_id == current_user.id,
+                StreamTicket.expires_at > datetime.now(timezone.utc),
+            )).rowcount
+            if consumed != 1:
+                raise AuthenticationError("Stream ticket expired or already used.", reason_code="SSE_TICKET_CONSUMED")
         preloaded_replay = broadcaster.fetch_replay_events(
             db=db,
             allowed_channels=requested_channels,
             last_event_id=effective_last_event_id,
         )
+        if require_sse_ticket:
+            db.commit()
 
     # Zero active DB connections remain open beyond this point!
     async def event_generator():

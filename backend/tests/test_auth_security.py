@@ -352,3 +352,35 @@ def test_login_validation_does_not_echo_credentials(test_client):
     )
     assert response.status_code == 422
     assert secret not in response.text
+
+
+def test_sessions_refresh_and_revoke_independently(test_client, db_session, seed_data):
+    from app.core.security import hash_password
+
+    faculty = seed_data["faculty_user"]
+    faculty.hashed_password = hash_password("LocalFixturePassword!26")
+    db_session.commit()
+
+    def sign_in():
+        response = test_client.post("/api/v1/auth/login", json={
+            "email": faculty.email, "password": "LocalFixturePassword!26",
+        })
+        assert response.status_code == 200
+        return {"Authorization": f"Bearer {response.json()['data']['access_token']}"}
+
+    first, second = sign_in(), sign_in()
+    inventory = test_client.get("/api/v1/auth/sessions", headers=second).json()["data"]
+    assert len(inventory) == 2
+    other_session = next(row for row in inventory if not row["current"])
+    refreshed = test_client.post("/api/v1/auth/refresh", headers=first)
+    assert refreshed.status_code == 200
+    assert test_client.post("/api/v1/auth/refresh", headers=first).status_code == 401
+    assert test_client.get("/api/v1/auth/me", headers=second).status_code == 200
+    replacement = {"Authorization": f"Bearer {refreshed.json()['data']['access_token']}"}
+    assert test_client.delete(
+        f"/api/v1/auth/sessions/{other_session['id']}", headers=second,
+    ).status_code == 200
+    assert test_client.get("/api/v1/auth/me", headers=replacement).status_code == 401
+    assert test_client.get("/api/v1/auth/me", headers=second).status_code == 200
+    assert test_client.post("/api/v1/auth/logout", headers=second).status_code == 200
+    assert test_client.get("/api/v1/auth/me", headers=second).status_code == 401

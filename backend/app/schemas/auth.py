@@ -2,7 +2,8 @@
 K² FRS — Authentication & User Contracts.
 """
 
-from typing import Annotated, Optional
+from datetime import datetime
+from typing import Annotated, Literal, Optional
 from pydantic import BaseModel, ConfigDict, EmailStr, StringConstraints
 from app.domain.enums import UserRole
 
@@ -67,3 +68,35 @@ class FacultyProfileResponse(BaseModel):
 
 class RevokeUserSessionsRequest(BaseModel):
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=5, max_length=255)]
+
+
+class AuthSessionResponse(BaseModel):
+    id: str
+    created_at: datetime
+    last_refreshed_at: datetime
+    expires_at: datetime
+    current: bool
+
+
+class AccountInvitationRequest(BaseModel):
+    email: EmailStr
+    role: Literal[UserRole.FACULTY, UserRole.SUB_ADMIN, UserRole.STUDENT, UserRole.ADMIN]
+    department_id: Annotated[str, StringConstraints(min_length=1, max_length=36)]
+    full_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100)]
+    employee_id: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]] = None
+    current_password: Annotated[str, StringConstraints(min_length=1, max_length=1024)]
+
+
+class AccountRecoveryRequest(BaseModel):
+    current_password: Annotated[str, StringConstraints(min_length=1, max_length=1024)]
+
+
+class AccountGrantResponse(BaseModel):
+    code: str
+    user_id: str
+    expires_at: datetime
+
+
+class RedeemAccountGrantRequest(BaseModel):
+    code: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[A-Za-z0-9_-]{43}$")]
+    new_password: Annotated[str, StringConstraints(min_length=15, max_length=1024)]

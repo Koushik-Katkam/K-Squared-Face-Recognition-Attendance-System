@@ -48,6 +48,7 @@ const allNavigationItems: NavItem[] = [
   { name: "Controlled Pilot", href: "/pilot", icon: FlaskConical, allowedRoles: ["DEVELOPER", "SUPER_ADMIN"] },
   { name: "Audit Trail Browser", href: "/audit/logs", icon: FileCheck2, allowedRoles: ["DEVELOPER", "SUPER_ADMIN"] },
   { name: "System Readiness", href: "/system/readiness", icon: Activity, allowedRoles: ["DEVELOPER"] },
+  { name: "Account Security", href: "/account", icon: ShieldCheck },
   { name: "Student Portal", href: "/student/login", icon: LogIn },
 ];
 
@@ -81,6 +82,7 @@ export function AdminSidebar() {
 
   if (
     pathname === "/login" ||
+    pathname === "/login/account-code" ||
     pathname === "/admin/login" ||
     pathname === "/enroll" ||
     pathname === "/enrollment" ||

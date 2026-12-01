@@ -232,13 +232,19 @@ def test_sse_endpoint_authorized_channel_with_query_token(client, seed_data, db_
     ticket_resp = client.post(
         "/api/v1/events/ticket",
         headers={"Authorization": f"Bearer {token}"},
+        json={"channels": [f"user:{student_user.id}"]},
     )
     assert ticket_resp.status_code == 200
     sse_ticket = ticket_resp.json()["data"]["ticket"]
 
+    mismatched = client.get(f"/api/v1/events/stream?channels=global:admin&limit=0&ticket={sse_ticket}")
+    assert mismatched.status_code == 403
     response = client.get(
         f"/api/v1/events/stream?channels=user:{student_user.id}&limit=0&ticket={sse_ticket}"
     )
     assert response.status_code == 200
     assert "text/event-stream" in response.headers["content-type"]
     assert ": connected" in response.text
+    replay = client.get(f"/api/v1/events/stream?channels=user:{student_user.id}&limit=0&ticket={sse_ticket}")
+    assert replay.status_code == 401
+    assert replay.json()["error"]["reason_code"] == "SSE_TICKET_CONSUMED"

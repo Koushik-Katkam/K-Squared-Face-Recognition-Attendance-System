@@ -440,6 +440,23 @@ def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, brows
         real_page.goto(f"{proxy_base}/students")
         real_page.wait_for_selector("text=Katkam Koushik", timeout=10000)
         assert "00622501" in real_page.content()
+        real_page.goto(f"{proxy_base}/account")
+        real_page.get_by_text("Current session", exact=True).wait_for(timeout=10000)
+        invitation_form = real_page.get_by_role("heading", name="Invite an account").locator("..")
+        invitation_form.get_by_label("Institutional email").fill("browser-invite@example.org")
+        invitation_form.get_by_label("Full name").fill("Browser Fixture Faculty")
+        invitation_form.locator('select[name="department_id"]').select_option(index=1)
+        invitation_form.get_by_label("Employee ID").fill("BROWSER-INVITE-01")
+        invitation_form.get_by_label("Your current password").fill("KucetFaculty@2026")
+        invitation_form.get_by_role("button", name="Issue invitation code").click()
+        issued = real_page.get_by_role("region", name="One-time account code").get_by_label("One-time code")
+        issued.wait_for()
+        invitation_code = issued.input_value()
+        real_page.goto(f"{proxy_base}/login/account-code")
+        real_page.get_by_label("One-time code").fill(invitation_code)
+        real_page.get_by_label("New password").fill("BrowserFixtureSetup2026!")
+        real_page.get_by_role("button", name="Set password").click()
+        real_page.get_by_text("Password set. You can sign in", exact=False).wait_for()
         assert real_page.evaluate("""async () => {
             const result = await fetch('/control-plane/auth/logout', {method: 'POST'});
             return result.ok;

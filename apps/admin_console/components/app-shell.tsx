@@ -14,6 +14,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const isPublicRoute =
     pathname === "/login" ||
+    pathname === "/login/account-code" ||
     pathname === "/admin/login" ||
     pathname === "/enroll" ||
     pathname === "/enrollment" ||

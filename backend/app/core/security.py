@@ -58,7 +58,7 @@ def create_access_token(
 ) -> str:
     """Creates a signed, scoped JWT access token."""
     now = datetime.now(timezone.utc)
-    if expires_delta:
+    if expires_delta is not None:
         expire = now + expires_delta
     else:
         expire = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
