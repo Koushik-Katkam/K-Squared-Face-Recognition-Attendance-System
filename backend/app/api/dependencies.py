@@ -14,9 +14,11 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.database import get_db, set_rls_session_context
 from app.core.errors import AuthenticationError, PermissionDeniedError
-from app.core.security import decode_access_token, verify_token
+from app.core.security import decode_access_token
 from app.domain.enums import UserRole
 from app.domain.models.academic import User, Faculty
+from app.services.auth_session_service import validate_session
+from app.services.mfa_service import enforce_session_policy
 
 logger = logging.getLogger(__name__)
 security_scheme = HTTPBearer(auto_error=False)
@@ -27,7 +29,7 @@ def get_correlation_id(x_correlation_id: Optional[str] = Header(None)) -> str:
     return x_correlation_id or f"req-{uuid.uuid4().hex[:12]}"
 
 
-def get_current_user(
+def get_current_account(
     auth: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
     db: Session = Depends(get_db),
 ) -> User:
@@ -37,7 +39,7 @@ def get_current_user(
 
     raw_token = auth.credentials
 
-    payload = verify_token(raw_token)
+    payload = decode_access_token(raw_token)
 
     # Session revocation hardening: raw Firebase ID tokens must be exchanged for an institutional session token
     if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
@@ -46,9 +48,9 @@ def get_current_user(
             reason_code="SESSION_TOKEN_REQUIRED",
         )
 
-    if payload.get("purpose") == "sse_ticket":
+    if payload.get("purpose") != "access":
         raise AuthenticationError(
-            "Single-purpose SSE tickets cannot be used as general API Bearer tokens.",
+            "This token is not an API access token.",
             reason_code="INVALID_TOKEN_PURPOSE",
         )
 
@@ -89,10 +91,26 @@ def get_current_user(
         user_id=str(user.id),
         role=user_role_val,
         department_id=str(user.department_id or ""),
-        bypass_rls=(user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN)),
+        bypass_rls=user.role == UserRole.SUPER_ADMIN,
     )
 
+    session = validate_session(db, user, payload)
+    enforce_session_policy(user, session)
+    db.info["auth_session"] = session
     return user
+
+
+def require_institutional_access(user: User) -> User:
+    if user.role == UserRole.DEVELOPER:
+        raise PermissionDeniedError(
+            "Technical operator accounts are limited to account security and system health.",
+            reason_code="ROLE_NOT_AUTHORIZED",
+        )
+    return user
+
+
+def get_current_user(user: User = Depends(get_current_account)) -> User:
+    return require_institutional_access(user)
 
 
 def get_optional_current_user(
@@ -103,64 +121,23 @@ def get_optional_current_user(
     if not auth:
         return None
     try:
-        payload = verify_token(auth.credentials)
-        if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
-            return None
-        if payload.get("purpose") == "sse_ticket":
-            return None
-
-        user_id = payload.get("user_id") or payload.get("sub")
-        email = payload.get("email")
-        payload_role = payload.get("role")
-        payload_dept = payload.get("department_id")
-
-        set_rls_session_context(
-            db,
-            user_id=str(user_id or ""),
-            role=str(payload_role or "AUTHENTICATING"),
-            department_id=str(payload_dept or ""),
-            bypass_rls=False,
-        )
-
-        user = None
-        if user_id:
-            user = db.get(User, user_id)
-        if not user and email:
-            user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
-
-        if user and user.is_active:
-            token_ver = payload.get("token_version")
-            if token_ver is None or token_ver != user.token_version:
-                return None
-            payload_role = payload.get("role")
-            user_role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
-            if payload_role and payload_role != user_role_val:
-                return None
-            set_rls_session_context(
-                db,
-                user_id=str(user.id),
-                role=user_role_val,
-                department_id=str(user.department_id or ""),
-                bypass_rls=(user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN)),
-            )
-            return user
+        return get_current_account(auth, db)
     except (AuthenticationError, SQLAlchemyError, ValueError) as exc:
         logger.debug("Optional bearer auth rejected: %s", exc)
+        db.rollback()
+        db.info.pop("auth_session", None)
+        set_rls_session_context(db)
         return None
-    return None
 
 
 def require_roles(allowed_roles: List[UserRole]):
-    """Role-based authorization dependency guard with 5-tier hierarchical inheritance."""
+    """Allow listed institutional roles and their scoped inheritance."""
     def role_checker(current_user: User = Depends(get_current_user)) -> User:
         user_role = current_user.role
         is_authorized = user_role in allowed_roles
 
-        # DEVELOPER possesses unrestricted system-wide authority across all tiers
-        if user_role == UserRole.DEVELOPER:
-            is_authorized = True
         # SUPER_ADMIN possesses campus-wide institutional authority and satisfies ADMIN, SUB_ADMIN, FACULTY requirements
-        elif user_role == UserRole.SUPER_ADMIN:
+        if user_role == UserRole.SUPER_ADMIN:
             if any(r in (UserRole.ADMIN, UserRole.SUB_ADMIN, UserRole.FACULTY) for r in allowed_roles):
                 is_authorized = True
         # SUB_ADMIN inherits FACULTY privileges, but FACULTY cannot act as SUB_ADMIN
@@ -179,12 +156,13 @@ def require_roles(allowed_roles: List[UserRole]):
 def check_department_access(current_user: User, department_id: Optional[str]) -> None:
     """
     Enforces strict department scoping:
-    - DEVELOPER and SUPER_ADMIN have campus-wide access across all departments.
+    - SUPER_ADMIN has campus-wide access across all departments.
     - ADMIN, SUB_ADMIN, and FACULTY are strictly restricted to their assigned department.
       If their department_id is missing/None, or target department_id is missing/None,
       they fail closed and cannot access any department.
     """
-    if current_user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN):
+    require_institutional_access(current_user)
+    if current_user.role == UserRole.SUPER_ADMIN:
         return
 
     if not department_id:

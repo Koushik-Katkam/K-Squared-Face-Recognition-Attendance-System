@@ -4,7 +4,7 @@ import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { GraduationCap, ShieldCheck, ArrowRight, AlertCircle } from "lucide-react";
-import { login, setAuthToken, setStoredUser } from "@/lib/api";
+import { login } from "@/lib/api";
 
 export default function StudentLoginPage() {
   const router = useRouter();
@@ -23,12 +23,6 @@ export default function StudentLoginPage() {
       if (!res) {
         throw new Error("Invalid institutional credentials. Please try again.");
       }
-      setAuthToken(res.access_token);
-      setStoredUser({
-        user_id: res.user_id,
-        email: res.email,
-        role: res.role,
-      });
 
       router.push("/student");
     } catch (err: any) {
@@ -99,6 +93,7 @@ export default function StudentLoginPage() {
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
+        <a className="block text-sm underline" href="/login/account-code">Use an invitation or recovery code</a>
 
           <div className="mt-6 pt-6 border-t border-slate-100 text-center space-y-3">
             <Link

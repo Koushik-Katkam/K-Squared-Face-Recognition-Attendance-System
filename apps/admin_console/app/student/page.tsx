@@ -29,8 +29,7 @@ import {
   getMyConsentStatus,
   toggleBiometricConsent,
   getStudentAttendanceExportUrl,
-  setAuthToken,
-  setStoredUser,
+  logoutApi,
   StudentProfile,
   StudentAttendanceItem,
   AttendanceAppealItem,
@@ -147,9 +146,8 @@ export default function StudentDashboardPage() {
     }
   };
 
-  const handleSignOut = () => {
-    setAuthToken(null);
-    setStoredUser(null);
+  const handleSignOut = async () => {
+    await logoutApi();
     router.push("/student/login");
   };
 
@@ -187,6 +185,7 @@ export default function StudentDashboardPage() {
           </div>
 
           <div className="flex items-center space-x-4">
+            <a href="/account" className="text-xs underline">Account security</a>
             <div className="hidden sm:block text-right">
               <span className="text-xs font-semibold text-slate-800 block">{profile?.full_name}</span>
               <span className="text-xs font-mono text-slate-500">{profile?.roll_number}</span>

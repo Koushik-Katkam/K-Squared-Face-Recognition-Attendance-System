@@ -105,54 +105,25 @@ def test_role_hierarchy_faculty_cannot_act_as_sub_admin(db_session: Session):
     assert faculty_guard(sub_admin_user).id == sub_admin_user.id
 
 
-def test_demo_biometric_endpoints_privacy_guard(test_client: TestClient, db_session, seed_data):
-    """
-    SEC-02: Public unauthenticated requests to /demo/enrolled-students and /demo/analyze
-    must be rejected with HTTP 401 Unauthorized to protect institutional biometric records.
-    Authenticated faculty callers succeed.
-    """
+def test_demo_biometric_endpoints_privacy_guard(test_client: TestClient, db_session, seed_data, monkeypatch):
+    """An institutional profile can never populate the demonstration gallery."""
+    from app.core.config import settings
     from app.domain.models.student import EnrollmentProfile
 
+    monkeypatch.setattr(settings, "DEMO_SYNTHETIC_GALLERY", False)
     student = seed_data["students"][0]
-    profile = EnrollmentProfile(
-        student_id=student.id,
-        model_artifact_id="test_sface_model_sha256",
-        embedding_namespace="sface_v1_kucet",
-        embedding_dimension=128,
-        vector_data=[0.05] * 128,
-        profile_version=1,
-        is_active=True,
-    )
-    db_session.add(profile)
+    db_session.add(EnrollmentProfile(
+        student_id=student.id, model_artifact_id="test_sface_model_sha256",
+        embedding_namespace="sface_v1_kucet", embedding_dimension=128,
+        vector_data=[0.05] * 128, profile_version=1, is_active=True,
+    ))
     db_session.commit()
-
-    # 1. Unauthenticated request -> HTTP 200 with privacy-masked anonymous records
-    res_unauth = test_client.get("/api/v1/demo/enrolled-students")
-    assert res_unauth.status_code == 200
-    unauth_data = res_unauth.json()["data"]
-    assert len(unauth_data) > 0
-    for item in unauth_data:
-        assert item["student_id"].startswith("anon_")
-        assert item["photo_url"] is None
-
-    # 2. Authenticated Faculty request -> HTTP 200
-    from app.core.security import create_access_token
     faculty = seed_data["faculty_user"]
-    token = create_access_token(
-        subject=str(faculty.id),
-        role=faculty.role.value,
-        additional_claims={"email": faculty.email, "user_id": faculty.id},
-    )
-    res_auth = test_client.get(
-        "/api/v1/demo/enrolled-students",
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert res_auth.status_code == 200
-    data = res_auth.json()["data"]
-    assert len(data) > 0
-    for item in data:
-        assert item["student_id"]
-        assert not item["student_id"].startswith("anon_")
+    token = create_access_token(faculty.email, faculty.role.value, {"user_id": faculty.id})
+    for headers in ({}, {"Authorization": f"Bearer {token}"}):
+        response = test_client.get("/api/v1/demo/enrolled-students", headers=headers)
+        assert response.status_code == 200
+        assert response.json()["data"] == []
 
 
 def test_password_rotation_and_logout_revoke_prior_tokens(test_client: TestClient, db_session: Session):
@@ -180,6 +151,14 @@ def test_password_rotation_and_logout_revoke_prior_tokens(test_client: TestClien
     tok1 = r1.json()["data"]["access_token"]
     assert test_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok1}"}).status_code == 200
 
+    for rejected_password in ("short-password", "InitialPass@2026"):
+        rejected = test_client.post(
+            "/api/v1/auth/change-password",
+            headers={"Authorization": f"Bearer {tok1}"},
+            json={"current_password": "InitialPass@2026", "new_password": rejected_password},
+        )
+        assert rejected.status_code == 422
+
     # 2. Change password -> revokes tok1
     rc = test_client.post(
         "/api/v1/auth/change-password",
@@ -187,6 +166,10 @@ def test_password_rotation_and_logout_revoke_prior_tokens(test_client: TestClien
         json={"current_password": "InitialPass@2026", "new_password": "RotatedPass@2026!"},
     )
     assert rc.status_code == 200
+    from app.domain.enums import AuditAction
+    from app.domain.models.audit import AuditEvent
+
+    assert db_session.query(AuditEvent).filter_by(actor_id=user.id, action=AuditAction.USER_PASSWORD_CHANGED).one()
     r_stale = test_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok1}"})
     assert r_stale.status_code == 401
     assert r_stale.json()["error"]["reason_code"] == "TOKEN_REVOKED"
@@ -288,3 +271,99 @@ def test_role_downgrade_suspension_and_admin_guard(test_client: TestClient, db_s
     assert susp.status_code == 200
     assert test_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {student_tok}"}).status_code == 401
 
+
+
+def test_refresh_rotates_and_rejects_replayed_token(test_client, seed_data):
+    actor = seed_data["faculty_user"]
+    token = create_access_token(actor.id, actor.role.value, {"token_version": actor.token_version})
+    old = {"Authorization": f"Bearer {token}"}
+    response = test_client.post("/api/v1/auth/refresh", headers=old)
+    assert response.status_code == 200
+    replacement = response.json()["data"]["access_token"]
+    assert replacement != token
+    assert test_client.post("/api/v1/auth/refresh", headers=old).status_code == 401
+    assert test_client.get("/api/v1/auth/me", headers=old).status_code == 401
+    assert test_client.get(
+        "/api/v1/auth/me", headers={"Authorization": f"Bearer {replacement}"},
+    ).status_code == 200
+
+
+def test_admin_can_revoke_account_sessions_with_an_audit_record(test_client, db_session, seed_data):
+    from sqlalchemy import select
+    from app.domain.enums import AuditAction
+    from app.domain.models.audit import AuditEvent
+
+    faculty = seed_data["faculty_user"]
+    admin = seed_data["admin_user"]
+    faculty_token = create_access_token(faculty.id, faculty.role.value)
+    admin_token = create_access_token(admin.id, admin.role.value)
+    endpoint = f"/api/v1/auth/users/{faculty.id}/revoke-sessions"
+    reason = "Reported lost device"
+    assert test_client.post(endpoint, json={"reason": reason}, headers={
+        "Authorization": f"Bearer {faculty_token}",
+    }).status_code == 403
+    assert test_client.post(endpoint, json={"reason": reason}, headers={
+        "Authorization": f"Bearer {admin_token}",
+    }).status_code == 200
+    assert test_client.get("/api/v1/auth/me", headers={
+        "Authorization": f"Bearer {faculty_token}",
+    }).status_code == 401
+    event = db_session.scalar(select(AuditEvent).where(AuditEvent.action == AuditAction.USER_SESSIONS_REVOKED))
+    assert event.actor_id == admin.id and event.reason == reason
+    assert event.after_state["user_id"] == faculty.id
+
+
+def test_sign_in_rate_limit_is_applied_to_the_requested_account(test_client):
+    from app.core.rate_limiter import SlidingWindowRateLimiter
+
+    test_client.app.state.login_account_limiter = SlidingWindowRateLimiter(requests_per_minute=1)
+    payload = {"email": "unknown@example.org", "password": "IncorrectFixturePassword"}
+    first = test_client.post("/api/v1/auth/login", json=payload)
+    assert first.status_code == 401
+    throttled = test_client.post("/api/v1/auth/login", json=payload)
+    assert throttled.status_code == 429
+    assert int(throttled.headers["retry-after"]) > 0
+    assert test_client.post("/api/v1/auth/login", json={
+        **payload, "email": "different@example.org",
+    }).status_code == 401
+
+
+def test_login_validation_does_not_echo_credentials(test_client):
+    secret = "fixture-secret-value"
+    response = test_client.post(
+        "/api/v1/auth/login", json={"email": "admin@example.org", "password": {"secret": secret}},
+    )
+    assert response.status_code == 422
+    assert secret not in response.text
+
+
+def test_sessions_refresh_and_revoke_independently(test_client, db_session, seed_data):
+    from app.core.security import hash_password
+
+    faculty = seed_data["faculty_user"]
+    faculty.hashed_password = hash_password("LocalFixturePassword!26")
+    db_session.commit()
+
+    def sign_in():
+        response = test_client.post("/api/v1/auth/login", json={
+            "email": faculty.email, "password": "LocalFixturePassword!26",
+        })
+        assert response.status_code == 200
+        return {"Authorization": f"Bearer {response.json()['data']['access_token']}"}
+
+    first, second = sign_in(), sign_in()
+    inventory = test_client.get("/api/v1/auth/sessions", headers=second).json()["data"]
+    assert len(inventory) == 2
+    other_session = next(row for row in inventory if not row["current"])
+    refreshed = test_client.post("/api/v1/auth/refresh", headers=first)
+    assert refreshed.status_code == 200
+    assert test_client.post("/api/v1/auth/refresh", headers=first).status_code == 401
+    assert test_client.get("/api/v1/auth/me", headers=second).status_code == 200
+    replacement = {"Authorization": f"Bearer {refreshed.json()['data']['access_token']}"}
+    assert test_client.delete(
+        f"/api/v1/auth/sessions/{other_session['id']}", headers=second,
+    ).status_code == 200
+    assert test_client.get("/api/v1/auth/me", headers=replacement).status_code == 401
+    assert test_client.get("/api/v1/auth/me", headers=second).status_code == 200
+    assert test_client.post("/api/v1/auth/logout", headers=second).status_code == 200
+    assert test_client.get("/api/v1/auth/me", headers=second).status_code == 401

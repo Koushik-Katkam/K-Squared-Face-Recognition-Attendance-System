@@ -30,6 +30,8 @@ class StudentProfileResponse(BaseModel):
     institutional_email: Optional[str] = None
     cohort_name: str
     department_name: str
+    department_code: str
+    academic_year: str
     lifecycle_status: str = "ACTIVE"
 
 
@@ -93,6 +95,8 @@ def get_my_profile(
         institutional_email=student.institutional_email,
         cohort_name=student.cohort.name if student.cohort else "Assigned Cohort",
         department_name=student.cohort.department.name if student.cohort and student.cohort.department else "Department",
+        department_code=student.cohort.department.code,
+        academic_year=f"{student.cohort.admission_year}-{student.cohort.graduation_year}",
         lifecycle_status=life_status,
     )
     return ResponseEnvelope(data=data, correlation_id=correlation_id)
@@ -170,16 +174,26 @@ def get_my_consent_status(
     profiles = list(
         db.execute(select(EnrollmentProfile).where(EnrollmentProfile.student_id == student.id)).scalars().all()
     )
+    from app.domain.models.student import BiometricConsentRevision
+    from app.services.consent_service import NOTICE_VERSION, PURPOSE
+    history = db.scalars(select(BiometricConsentRevision).where(
+        BiometricConsentRevision.student_id == student.id
+    ).order_by(BiometricConsentRevision.revision.desc())).all()
+    current = history[0] if history else None
+    granted = bool(current and current.granted and current.notice_version == NOTICE_VERSION and current.purpose == PURPOSE)
     active = [p for p in profiles if p.is_active and p.vector_data]
     latest = profiles[0] if profiles else None
     return ResponseEnvelope(
         data={
             "student_id": student.id,
             "roll_number": student.roll_number,
-            "biometric_consent_active": len(active) > 0,
+            "biometric_consent_active": granted,
+            "consent_revision": current.revision if current else 0,
+            "history": [{"revision": r.revision, "granted": r.granted, "purpose": r.purpose,
+                         "notice_version": r.notice_version, "recorded_at": r.recorded_at} for r in history],
             "profile_version": latest.profile_version if latest else None,
             "embedding_namespace": latest.embedding_namespace if latest else None,
-            "alternative_roll_call_required": len(active) == 0,
+            "alternative_roll_call_required": not granted or not active,
         },
         correlation_id=correlation_id,
     )

@@ -101,6 +101,7 @@ class OnDeviceVisionService {
   Future<DemoAnalysisResponse> analyzeFrameLocally({
     required Uint8List imageBytes,
     required String filename,
+    required String packId,
     required String modelId,
     double matchThreshold = 0.380,
     double marginThreshold = 0.080,
@@ -111,9 +112,13 @@ class OnDeviceVisionService {
     // 1. Ensure local SQLite database is ready
     await _localDb.init();
     final namespace = resolveNamespace(modelId);
+    final owner = _localDb.activeAccountId;
+    if (owner == null) throw StateError('Sign in before using offline recognition.');
+    final lease = await _localDb.matchingLease(packId, namespace, owner);
 
     // 2. Fetch all local enrolled students from SQLite
     final enrolledList = await _localDb.getLocalEnrolledStudents(
+      packId: packId,
       departmentCode: departmentCode,
       academicYear: 'ALL',
       modelNamespace: namespace,
@@ -121,9 +126,10 @@ class OnDeviceVisionService {
     final totalEnrolled = enrolledList.length;
 
     // 3. Real-time On-Device Face Detection & ONNX Inference
-    return await _processRealtimeUploadedImage(
+    final result = await _processRealtimeUploadedImage(
       imageBytes: imageBytes,
       filename: filename,
+      packId: packId,
       enrolledList: enrolledList,
       totalEnrolled: totalEnrolled,
       modelId: modelId,
@@ -132,12 +138,17 @@ class OnDeviceVisionService {
       marginThreshold: marginThreshold,
       departmentCode: departmentCode,
     );
+    if (await _localDb.matchingLease(packId, namespace, owner) != lease) {
+      throw StateError('Class pack changed during recognition. Please retry.');
+    }
+    return result;
   }
 
   /// Real-time on-device ML Kit Face Detection + ONNXRuntime Recognition.
   Future<DemoAnalysisResponse> _processRealtimeUploadedImage({
     required Uint8List imageBytes,
     required String filename,
+    required String packId,
     required List<Map<String, dynamic>> enrolledList,
     required int totalEnrolled,
     required String modelId,
@@ -216,24 +227,12 @@ class OnDeviceVisionService {
     }
 
     // 4. Query enrolled student embeddings from SQLite
-    String sql = '''
-      SELECT e.student_id, e.vector_json, s.roll_number, s.full_name, s.portrait_base64, s.department
-      FROM student_embeddings e
-      JOIN enrolled_students s ON e.student_id = s.student_id
-      WHERE e.namespace = ? AND s.is_active = 1
-    ''';
-    final List<dynamic> args = [namespace];
-    if (departmentCode != null && departmentCode.isNotEmpty && departmentCode != 'ALL') {
-      sql += ' AND s.department = ?';
-      args.add(departmentCode);
-    }
-    sql += ' ORDER BY s.roll_number ASC';
-
-    final rawRows = await _localDb.db.rawQuery(sql, args);
+    final rawRows = await _localDb.loadMatchingGallery(namespace: namespace, packId: packId);
 
     // Pre-parse normalized gallery vectors once for sub-millisecond matching
     final List<Map<String, dynamic>> gallery = [];
     for (final row in rawRows) {
+      if (departmentCode != null && departmentCode != 'ALL' && row['department'] != departmentCode) continue;
       try {
         final decodedVec = (json.decode(row['vector_json'] as String) as List)
             .map((v) => (v as num).toDouble())

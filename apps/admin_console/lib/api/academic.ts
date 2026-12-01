@@ -319,8 +319,17 @@ export async function createTimetableException(payload: {
   rescheduled_room_code?: string;
   reason: string;
 }): Promise<any> {
-  return fetchFromApi("/academic/timetable-exceptions", {
+  return requestApiOrThrow("/academic/timetable-exceptions", {
     method: "POST",
+    fallbackError: "Could not save the schedule change",
     body: JSON.stringify(payload),
+  });
+}
+
+export async function setTermStatus(termId: string, active: boolean, reason: string): Promise<TermItem> {
+  return requestApiOrThrow<TermItem>(`/academic/terms/${encodeURIComponent(termId)}`, {
+    method: "PUT",
+    body: JSON.stringify({ is_active: active, status_reason: reason }),
+    fallbackError: "Could not update semester status",
   });
 }

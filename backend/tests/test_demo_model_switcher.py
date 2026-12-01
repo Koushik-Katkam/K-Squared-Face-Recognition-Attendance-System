@@ -94,24 +94,11 @@ def test_select_active_model(client: TestClient, db_session):
     assert res_back.json()["data"]["active_model_id"] == "option_1"
 
 
-def test_enrolled_students_scoped_by_model(client: TestClient):
-    """Verifies that GET /demo/enrolled-students?model_id=... returns profiles for the requested model."""
-    res_opt1 = client.get("/api/v1/demo/enrolled-students?model_id=option_1")
-    assert res_opt1.status_code == 200
-    opt1_students = res_opt1.json()["data"]
-    if len(opt1_students) < 28:
-        pytest.skip("Requires full seeded PostgreSQL database with >= 28 enrolled students")
-    assert len(opt1_students) >= 28
-
-    res_opt3 = client.get("/api/v1/demo/enrolled-students?model_id=option_3")
-    assert res_opt3.status_code == 200
-    opt3_students = res_opt3.json()["data"]
-    assert len(opt3_students) >= 28
-
-    res_ft = client.get("/api/v1/demo/enrolled-students?model_id=finetuned_v2")
-    assert res_ft.status_code == 200
-    ft_students = res_ft.json()["data"]
-    assert len(ft_students) >= 28
+def test_empty_gallery_without_synthetic_fixtures(client: TestClient):
+    for model_id in ("option_1", "option_3", "finetuned_v2"):
+        result = client.get("/api/v1/demo/enrolled-students", params={"model_id": model_id})
+        assert result.status_code == 200
+        assert result.json()["data"] == []
 
 
 def test_analyze_photo_with_explicit_model(client: TestClient):

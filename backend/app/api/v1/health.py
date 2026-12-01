@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Response, status
 from fastapi.responses import PlainTextResponse
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -133,6 +133,8 @@ def _verify_models_cached() -> Dict[str, Any]:
         det_sha = _compute_file_sha256(det_path)
         rec_sha = _compute_file_sha256(rec_path)
 
+        result["detector_hash"] = det_sha
+        result["recognizer_hash"] = rec_sha
         result["yunet_verified"] = (det_sha == DetectorAdapter.MODEL_HASH)
         result["sface_verified"] = (rec_sha in RecognizerAdapter.APPROVED_HASHES)
         if result["sface_verified"]:
@@ -187,11 +189,33 @@ def _check_storage_ready() -> Tuple[bool, str]:
         return False, "STORAGE_UNAVAILABLE"
 
 
-def _query_worker_status(db: Session) -> Dict[str, Any]:
+def _registry_approvals(db: Session, models: dict) -> tuple[bool, bool]:
+    expected = {"DETECTION": models.get("detector_hash"), "RECOGNITION": models.get("recognizer_hash")}
+    approved = set(db.execute(select(ModelArtifact.task, ModelArtifact.sha256_hash).where(
+        ModelArtifact.approval_status == "APPROVED",
+        ModelArtifact.sha256_hash.in_(expected.values()),
+    )).all())
+    return (
+        ("DETECTION", expected["DETECTION"]) in approved,
+        ("RECOGNITION", expected["RECOGNITION"]) in approved,
+    )
+
+
+def _query_worker_status(db: Session, models: dict) -> Dict[str, Any]:
     """Queries persistent worker heartbeat table and detects missing or stale workers."""
     try:
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=_HEARTBEAT_STALE_SECONDS)
+        compatible = (
+            (WorkerHeartbeat.status == "ACTIVE")
+            & (WorkerHeartbeat.last_heartbeat_at >= cutoff)
+            & WorkerHeartbeat.models_verified.is_(True)
+            & (WorkerHeartbeat.detector_hash == models.get("detector_hash", ""))
+            & (WorkerHeartbeat.recognizer_hash == models.get("recognizer_hash", ""))
+        )
         latest = db.execute(
-            select(WorkerHeartbeat).order_by(WorkerHeartbeat.last_heartbeat_at.desc()).limit(1)
+            select(WorkerHeartbeat).order_by(
+                case((compatible, 1), else_=0).desc(), WorkerHeartbeat.last_heartbeat_at.desc()
+            ).limit(1)
         ).scalar_one_or_none()
         if not latest:
             return {"status": "MISSING", "alive": False, "stale": True, "models_verified": False}
@@ -201,9 +225,19 @@ def _query_worker_status(db: Session) -> Dict[str, Any]:
             hb_time = hb_time.replace(tzinfo=timezone.utc)
         age_seconds = (datetime.now(timezone.utc) - hb_time).total_seconds()
         is_stale = age_seconds > _HEARTBEAT_STALE_SECONDS
-        is_alive = (latest.status == "ACTIVE") and not is_stale and bool(latest.models_verified)
+        models_match = (
+            bool(latest.models_verified and latest.detector_hash and latest.recognizer_hash)
+            and latest.detector_hash == models.get("detector_hash")
+            and latest.recognizer_hash == models.get("recognizer_hash")
+        )
+        is_alive = latest.status == "ACTIVE" and not is_stale and models_match
+        status_label = latest.status
+        if is_stale:
+            status_label = "STALE"
+        elif latest.status == "ACTIVE" and not models_match:
+            status_label = "MODEL_MISMATCH"
         return {
-            "status": "ACTIVE" if is_alive else ("STALE" if is_stale else latest.status),
+            "status": status_label,
             "alive": is_alive,
             "stale": is_stale,
             "age_seconds": round(max(0.0, age_seconds), 2),
@@ -257,31 +291,17 @@ def readiness_probe(db: Session = Depends(get_db)):
         )
 
     # Fail closed on ModelArtifact registry query failure (never default to True)
+    models_verified = _verify_models_cached()
     detector_approved = False
     recognizer_approved = False
     try:
-        det_cnt = db.execute(
-            select(func.count(ModelArtifact.id)).where(
-                ModelArtifact.task == "DETECTION",
-                ModelArtifact.approval_status == "APPROVED",
-            )
-        ).scalar() or 0
-        detector_approved = det_cnt > 0
-
-        rec_cnt = db.execute(
-            select(func.count(ModelArtifact.id)).where(
-                ModelArtifact.task == "RECOGNITION",
-                ModelArtifact.approval_status == "APPROVED",
-            )
-        ).scalar() or 0
-        recognizer_approved = rec_cnt > 0
+        detector_approved, recognizer_approved = _registry_approvals(db, models_verified)
     except SQLAlchemyError as exc:
         logger.error("Model registry DB check failed (failing closed): %s", exc)
         detector_approved = False
         recognizer_approved = False
 
-    models_verified = _verify_models_cached()
-    worker_state = _query_worker_status(db)
+    worker_state = _query_worker_status(db, models_verified)
     storage_ok, storage_mode = _check_storage_ready()
     storage_free_mb = _get_storage_disk_free_mb()
 
@@ -341,23 +361,12 @@ def prometheus_metrics(db: Session = Depends(get_db)):
         db.execute(text("SELECT 1"))
         db_status = 1
 
-        worker_state = _query_worker_status(db)
+        models = _verify_models_cached()
+        worker_state = _query_worker_status(db, models)
         worker_status = 1 if worker_state["alive"] else 0
 
-        det_cnt = db.execute(
-            select(func.count(ModelArtifact.id)).where(
-                ModelArtifact.task == "DETECTION",
-                ModelArtifact.approval_status == "APPROVED",
-            )
-        ).scalar() or 0
-        rec_cnt = db.execute(
-            select(func.count(ModelArtifact.id)).where(
-                ModelArtifact.task == "RECOGNITION",
-                ModelArtifact.approval_status == "APPROVED",
-            )
-        ).scalar() or 0
-        models_ok = _verify_models_cached()["runtime_ready"]
-        registry_status = 1 if (det_cnt > 0 and rec_cnt > 0 and models_ok) else 0
+        detector_ok, recognizer_ok = _registry_approvals(db, models)
+        registry_status = int(detector_ok and recognizer_ok and models["runtime_ready"])
 
         pending_jobs = db.execute(
             select(func.count(VisionJob.id)).where(
@@ -463,7 +472,7 @@ def get_dead_letter_queue(
     limit: int = 50,
     offset: int = 0,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER])),
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
 ):
     """Inspects poison-pill jobs quarantined in the dead-letter queue (authenticated operators only, sanitized errors)."""
     import re
@@ -502,7 +511,7 @@ def get_dead_letter_queue(
 def retry_dead_letter_job(
     job_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER])),
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
 ):
     """Re-enqueues a terminal failure dead-letter job for fresh worker processing."""
     from fastapi import HTTPException

@@ -2,12 +2,14 @@
 K² FRS — Academic Administration & Eligibility Service.
 """
 
-from datetime import date, datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta, time
 import hashlib
 import hmac
+import math
 import json
 from typing import List, Optional
-from sqlalchemy import select, and_, delete, text
+from sqlalchemy import select, and_, or_, delete, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.errors import BusinessRuleViolationError, PermissionDeniedError, ResourceNotFoundError
@@ -30,6 +32,8 @@ from app.domain.models.academic import (
 )
 from app.domain.models.student import Student, Enrollment, EnrollmentProfile, EnrollmentSubmission
 from app.domain.models.audit import AuditEvent
+from app.services.consent_service import NOTICE_VERSION, PURPOSE, current_consents
+from app.domain.models.student import BiometricConsentRevision
 
 
 def utc_now() -> datetime:
@@ -220,6 +224,7 @@ class AcademicService:
         offering_id: str,
         user: User,
         correlation_id: Optional[str] = None,
+        requested_namespace: Optional[str] = None,
     ) -> dict:
         """
         Builds an authentic, authorized offline class database pack for mobile caching (MOB-05, Section 4.4).
@@ -302,32 +307,52 @@ class AcademicService:
         now = utc_now()
         expires_at = now + timedelta(hours=24)
 
-        approved_recognition_artifact = (
-            db.query(ModelArtifact)
-            .filter(
-                ModelArtifact.task == "RECOGNITION",
-                ModelArtifact.approval_status == "APPROVED",
-            )
-            .order_by(ModelArtifact.created_at.desc())
-            .first()
+        from app.worker.adapters.arcface_adapter import ArcFaceMobileNetRecognizer
+        # Bind the requested namespace to one known artifact digest and vector contract.
+        embedding_namespace = requested_namespace or RecognizerAdapter.NAMESPACE
+        contracts = {
+            ns: (digest, RecognizerAdapter.EMBEDDING_DIM,
+                 RecognizerAdapter.DEFAULT_FILENAME if digest == RecognizerAdapter.MODEL_HASH else RecognizerAdapter.FINETUNED_FILENAME)
+            for digest, ns in RecognizerAdapter.APPROVED_HASHES.items()
+        }
+        contracts["mobilefacenet_512d_v1"] = (
+            ArcFaceMobileNetRecognizer.MODEL_HASH, ArcFaceMobileNetRecognizer.DIMENSION,
+            ArcFaceMobileNetRecognizer.DEFAULT_FILENAME,
         )
-        observed_artifact_hashes = set()
-        observed_namespaces = set()
+        if embedding_namespace not in contracts:
+            raise BusinessRuleViolationError(message="Unsupported offline embedding namespace.", reason_code="MODEL_NAMESPACE_UNSUPPORTED")
+        model_artifact_hash, dimension, filename = contracts[embedding_namespace]
+        model_artifact_id = filename.removesuffix(".onnx")
+        approved_recognition_artifact = db.scalar(select(ModelArtifact).where(
+            ModelArtifact.task == "RECOGNITION", ModelArtifact.approval_status == "APPROVED",
+            ModelArtifact.sha256_hash == model_artifact_hash, ModelArtifact.embedding_dimension == dimension,
+        ))
+        consents = {
+            record.student_id: record for record in db.scalars(
+                current_consents().where(BiometricConsentRevision.student_id.in_(student_ids))
+            )
+        }
 
         students_data = []
         total_embeddings = 0
         for s in students:
-            active_profiles = [p for p in s.profiles if p.is_active and p.vector_data]
+            consent = consents.get(s.id)
+            granted = bool(consent and consent.granted and consent.notice_version == NOTICE_VERSION and consent.purpose == PURPOSE)
             embeddings_map = {}
             max_profile_version = 0
-            for p in active_profiles:
-                embeddings_map[p.embedding_namespace] = p.vector_data
-                total_embeddings += 1
-                max_profile_version = max(max_profile_version, int(p.profile_version or 1))
-                if p.model_artifact_id:
-                    observed_artifact_hashes.add(p.model_artifact_id)
-                if p.embedding_namespace:
-                    observed_namespaces.add(p.embedding_namespace)
+            if granted and approved_recognition_artifact:
+                for profile in sorted(s.profiles, key=lambda p: (p.profile_version, p.created_at, p.id), reverse=True):
+                    vector = profile.vector_data
+                    if (profile.is_active and profile.provenance_verified and profile.model_artifact_id == model_artifact_hash
+                            and profile.embedding_namespace == embedding_namespace
+                            and profile.embedding_dimension == dimension
+                            and isinstance(vector, list) and len(vector) == dimension
+                            and all(type(v) in (int, float) and -1.0 <= v <= 1.0 for v in vector)
+                            and math.isclose(math.hypot(*vector), 1.0, abs_tol=0.001)):
+                        embeddings_map[embedding_namespace] = vector
+                        max_profile_version = profile.profile_version
+                        total_embeddings += 1
+                        break
 
             students_data.append({
                 "student_id": s.id,
@@ -336,7 +361,8 @@ class AcademicService:
                 "department": dept.code if dept else (cohort.name.split("-")[0] if cohort and cohort.name else "UNASSIGNED"),
                 "academic_year": year_str,
                 "section": offering.section,
-                "biometric_consent_active": len(active_profiles) > 0,
+                "biometric_consent_active": granted,
+                "consent_revision": consent.revision if consent else 0,
                 "profile_version": max_profile_version,
                 "portrait_base64": "",
                 "embeddings": embeddings_map,
@@ -345,22 +371,6 @@ class AcademicService:
         dept_code = dept.code if dept else (cohort.name.split("-")[0] if cohort and cohort.name else "UNASSIGNED")
         subj_code = subject.code
         subj_name = subject.name
-
-        if approved_recognition_artifact:
-            model_artifact_id = approved_recognition_artifact.name
-            model_artifact_hash = approved_recognition_artifact.sha256_hash
-        elif observed_artifact_hashes:
-            model_artifact_hash = sorted(observed_artifact_hashes)[0]
-            model_artifact_id = RecognizerAdapter.APPROVED_HASHES.get(model_artifact_hash, model_artifact_hash[:16])
-        else:
-            model_artifact_hash = RecognizerAdapter.MODEL_HASH
-            model_artifact_id = RecognizerAdapter.DEFAULT_FILENAME.replace(".onnx", "")
-
-        embedding_namespace = (
-            sorted(observed_namespaces)[0]
-            if observed_namespaces
-            else RecognizerAdapter.APPROVED_HASHES.get(model_artifact_hash, RecognizerAdapter.NAMESPACE)
-        )
 
         # 4. Complete canonical pack assembly & asymmetric ECDSA P-256 signature (NEW-32, NEW-49)
         from app.core.class_pack_crypto import canonical_pack_bytes, sign_class_pack
@@ -382,7 +392,7 @@ class AcademicService:
             "model_artifact_id": model_artifact_id,
             "model_artifact_hash": model_artifact_hash,
             "embedding_namespace": embedding_namespace,
-            "consent_version": "DPDP_ACT_2023_V1",
+            "consent_version": NOTICE_VERSION,
             "issued_at": now.isoformat(),
             "expires_at": expires_at.isoformat(),
             "students": students_data,
@@ -403,7 +413,7 @@ class AcademicService:
             session_id=None,
             actor_id=user.id,
             action=AuditAction.CLASS_PACK_EXPORTED,
-            reason=f"Class pack downloaded for offering {offering.id} ({subj_code}) by {user.role.value} {user.email}",
+            reason=f"Class pack downloaded for offering {offering.id} ({subj_code}) by {UserRole(user.role).value} {user.email}",
             before_state={"offering_id": offering.id, "subject_code": subj_code},
             after_state={
                 "student_count": len(students_data),
@@ -535,6 +545,7 @@ class AcademicService:
         offering_id: str,
         class_group_id: Optional[str] = None,
         check_date: Optional[date] = None,
+        slot_id: Optional[str] = None,
     ) -> FacultyAssignment:
         """
         Server-side authorization invariant:
@@ -554,7 +565,7 @@ class AcademicService:
             stmt = stmt.where(FacultyAssignment.class_group_id == class_group_id)
 
         result = db.execute(stmt)
-        assignment = result.scalar_one_or_none()
+        assignment = result.scalars().first()
         if assignment:
             return assignment
 
@@ -567,7 +578,9 @@ class AcademicService:
                 FacultySubstitution.status == "APPROVED",
             )
         )
-        substitution = db.execute(sub_stmt).scalar_one_or_none()
+        if slot_id:
+            sub_stmt = sub_stmt.where(FacultySubstitution.slot_id.is_(None) | (FacultySubstitution.slot_id == slot_id))
+        substitution = db.scalars(sub_stmt.limit(1)).first()
         if substitution:
             return substitution
 
@@ -787,18 +800,62 @@ class AcademicService:
         return ay
 
     @staticmethod
-    def update_term(db: Session, term_id: str, data: TermUpdate) -> Term:
-        term = db.get(Term, term_id)
+    def _lock_term(db: Session, term_id: str, *, exclusive: bool) -> None:
+        if db.get_bind().dialect.name == "postgresql":
+            statement = (
+                "SELECT pg_advisory_xact_lock(16308, hashtext(:term_id))" if exclusive
+                else "SELECT pg_advisory_xact_lock_shared(16308, hashtext(:term_id))"
+            )
+            db.execute(text(statement), {"term_id": term_id})
+
+    @staticmethod
+    def require_open_term(db: Session, offering_id: str) -> None:
+        term_id = db.scalar(select(SubjectOffering.term_id).where(SubjectOffering.id == offering_id))
+        if term_id is None:
+            raise ResourceNotFoundError("SubjectOffering", offering_id)
+        AcademicService._lock_term(db, term_id, exclusive=False)
+        if db.scalar(select(Term.is_active).where(Term.id == term_id)) is not True:
+            raise BusinessRuleViolationError(
+                message="Attendance changes require an open semester.",
+                reason_code="TERM_CLOSED",
+            )
+
+    @staticmethod
+    def update_term(
+        db: Session, term_id: str, data: TermUpdate, actor: User, correlation_id: str,
+    ) -> Term:
+        if actor.role != UserRole.SUPER_ADMIN:
+            raise PermissionDeniedError(message="Only a super admin may edit a semester.")
+        AcademicService._lock_term(db, term_id, exclusive=True)
+        term = db.get(Term, term_id, populate_existing=True)
         if not term:
             raise ResourceNotFoundError(resource="Term", identifier=term_id)
-        if data.term_type is not None:
-            term.term_type = data.term_type
-        if data.start_date is not None:
-            term.start_date = data.start_date
-        if data.end_date is not None:
-            term.end_date = data.end_date
-        if data.is_active is not None:
+        start_date = data.start_date or term.start_date
+        end_date = data.end_date or term.end_date
+        if start_date > end_date:
+            raise BusinessRuleViolationError(
+                message="The semester end date must be on or after its start date.",
+                reason_code="INVALID_TERM_DATES",
+            )
+        if data.is_active is not None and data.is_active != term.is_active:
+            reason = (data.status_reason or "").strip()
+            if len(reason) < 5:
+                raise BusinessRuleViolationError(
+                    message="A reason is required to close or reopen a semester.",
+                    reason_code="TERM_STATUS_REASON_REQUIRED",
+                )
+            db.add(AuditEvent(
+                actor_id=actor.id,
+                action=AuditAction.TERM_STATUS_CHANGED,
+                reason=reason,
+                before_state={"term_id": term.id, "is_active": term.is_active},
+                after_state={"term_id": term.id, "is_active": data.is_active},
+                correlation_id=correlation_id,
+            ))
             term.is_active = data.is_active
+        term.term_type = data.term_type or term.term_type
+        term.start_date = start_date
+        term.end_date = end_date
         db.flush()
         return term
 
@@ -877,24 +934,10 @@ class AcademicService:
             RecognizerAdapter.invalidate_gallery_cache()
             subs = list(db.execute(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)).scalars().all())
             for s in subs:
-                old_path = s.photo_storage_path
-                if old_path and not old_path.startswith("[CONFIRMED_PURGED"):
-                    success = GovernanceService.execute_durable_biometric_deletion(
-                        db=db,
-                        student_id=student.id,
-                        roll_number=student.roll_number,
-                        target_type="ENROLLMENT_PORTRAIT",
-                        target_id=s.id,
-                        storage_path=old_path,
-                        user_id=user.id,
-                    )
-                    if success:
-                        s.photo_storage_path = f"[CONFIRMED_PURGED_LIFECYCLE_{new_status}_{utc_now().isoformat()}]"
-                    else:
-                        s.photo_storage_path = f"[PENDING_PURGE_RETRY_LIFECYCLE_{new_status}_{utc_now().isoformat()}]"
+                GovernanceService.queue_portrait_deletion(db, s, student, user)
                 s.status = EnrollmentSubmissionStatus.WITHDRAWN
                 s.consent_acknowledged = False
-                s.rejection_reason = f"Student transitioned to {new_status}; biometric enrollment purged."
+                s.rejection_reason = f"Student transitioned to {new_status}; biometric enrollment withdrawn and portrait deletion requested."
 
         audit = AuditEvent(
             session_id=None,
@@ -1097,30 +1140,16 @@ class AcademicService:
         subs = list(db.execute(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)).scalars().all())
         submissions_updated = 0
         for s in subs:
-            old_path = s.photo_storage_path
-            if old_path and not old_path.startswith("[CONFIRMED_PURGED"):
-                success = GovernanceService.execute_durable_biometric_deletion(
-                    db=db,
-                    student_id=student.id,
-                    roll_number=student.roll_number,
-                    target_type="ENROLLMENT_PORTRAIT",
-                    target_id=s.id,
-                    storage_path=old_path,
-                    user_id=user.id,
-                )
-                if success:
-                    s.photo_storage_path = f"[CONFIRMED_PURGED_{utc_now().isoformat()}]"
-                else:
-                    s.photo_storage_path = f"[PENDING_PURGE_RETRY_{utc_now().isoformat()}]"
+            GovernanceService.queue_portrait_deletion(db, s, student, user)
             s.status = EnrollmentSubmissionStatus.RECAPTURE_REQUIRED
-            s.rejection_reason = "Biometric photograph purged by Developer request."
+            s.rejection_reason = "Biometric photograph deletion requested by developer."
             submissions_updated += 1
 
         audit = AuditEvent(
             session_id=None,
             actor_id=user.id,
             action=AuditAction.DEVELOPER_PHOTO_DELETED,
-            reason=f"Developer {user.email} purged biometric photo and profiles for student {student.roll_number}",
+            reason=f"Developer {user.email} requested portrait deletion and removed profiles for student {student.roll_number}",
             before_state={"student_id": student.id, "roll_number": student.roll_number},
             after_state={"profiles_deleted": profiles_deleted, "submissions_updated": submissions_updated},
             correlation_id=correlation_id,
@@ -1134,7 +1163,7 @@ class AcademicService:
             "roll_number": student.roll_number,
             "profiles_deleted": profiles_deleted,
             "submissions_updated": submissions_updated,
-            "message": f"Biometric photos and {profiles_deleted} face embedding profile(s) successfully deleted from database.",
+            "message": f"Portrait deletion requested; {profiles_deleted} face embedding profile(s) removed.",
         }
 
     @staticmethod
@@ -1218,7 +1247,7 @@ class AcademicService:
         correlation_id: str,
     ) -> dict:
         """
-        Deletes a student record, face templates, and submissions completely from the database.
+        Deletes an unused student record. Students with recorded activity require lifecycle withdrawal.
         Restricted strictly to DEVELOPER / SUPER_ADMIN roles.
         """
         if user.role not in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN):
@@ -1227,27 +1256,35 @@ class AcademicService:
                 reason_code="DEVELOPER_PRIVILEGE_REQUIRED",
             )
 
-        student = db.get(Student, student_id)
-        if not student:
-            student = db.execute(select(Student).where(Student.roll_number == student_id)).scalar_one_or_none()
-        if not student:
+        student = db.scalar(select(Student).where(Student.id == student_id).with_for_update())
+        if student is None:
+            student = db.scalar(select(Student).where(Student.roll_number == student_id).with_for_update())
+        if student is None:
             raise ResourceNotFoundError(resource="Student", identifier=student_id)
 
-        roll = student.roll_number
-        name = student.full_name
-        sid = student.id
+        from app.domain.models.attendance import AttendanceAppeal, AttendanceRecord
+        from app.domain.models.capture import FaceEvidence
+        from app.domain.models.session import SnapshotStudentItem
+        from app.domain.models.student import BiometricDeletionRecord, StudentDataCorrection
 
-        # Delete dependent records across all referencing foreign key tables
-        db.execute(text("DELETE FROM snapshot_student_items WHERE student_id = :sid"), {"sid": sid})
-        db.execute(text("UPDATE face_evidences SET candidate_student_id = NULL WHERE candidate_student_id = :sid"), {"sid": sid})
-        db.execute(text("DELETE FROM attendance_records WHERE student_id = :sid"), {"sid": sid})
-        db.execute(text("DELETE FROM attendance_appeals WHERE student_id = :sid"), {"sid": sid})
-        db.execute(text("DELETE FROM student_data_corrections WHERE student_id = :sid"), {"sid": sid})
-        db.execute(text("DELETE FROM enrollment_profiles WHERE student_id = :sid"), {"sid": sid})
-        db.execute(text("DELETE FROM enrollments WHERE student_id = :sid"), {"sid": sid})
-        db.execute(text("DELETE FROM users WHERE student_id = :sid"), {"sid": sid})
-        db.execute(text("DELETE FROM enrollment_submissions WHERE roll_number = :roll"), {"roll": roll})
-        db.execute(text("DELETE FROM students WHERE id = :sid"), {"sid": sid})
+        roll, name, sid = student.roll_number, student.full_name, student.id
+        # A hard delete is only meaningful for an unused student record.
+        # Preserve signed receipts, frozen rosters, consent and pending deletion locators.
+        associations = (
+            SnapshotStudentItem.student_id == sid, AttendanceRecord.student_id == sid,
+            AttendanceAppeal.student_id == sid, Enrollment.student_id == sid,
+            FaceEvidence.candidate_student_id == sid, StudentDataCorrection.student_id == sid,
+            BiometricConsentRevision.student_id == sid, BiometricDeletionRecord.student_id == sid,
+            EnrollmentProfile.student_id == sid, EnrollmentSubmission.roll_number == roll,
+            User.student_id == sid,
+        )
+        if db.scalar(select(or_(*(select(1).where(condition).exists() for condition in associations)))):
+            raise BusinessRuleViolationError(
+                message="This student has academic or biometric history. Use lifecycle withdrawal to retain the ledger and request biometric erasure.",
+                reason_code="STUDENT_HISTORY_REQUIRES_WITHDRAWAL",
+            )
+        if db.execute(delete(Student).where(Student.id == sid)).rowcount != 1:
+            raise PermissionDeniedError(message="Student deletion is outside the authorized scope.")
 
         audit = AuditEvent(
             session_id=None,
@@ -1273,11 +1310,63 @@ class AcademicService:
     # =========================================================================
 
     @staticmethod
+    def _validate_timetable_slot(db: Session, slot: TimetableSlot, offering: SubjectOffering) -> None:
+        try:
+            start, end = (time.fromisoformat(value) for value in (slot.start_time, slot.end_time))
+            if any(value.tzinfo or value.second or value.microsecond for value in (start, end)) or start >= end:
+                raise ValueError
+        except ValueError:
+            raise BusinessRuleViolationError(
+                message="Enter a start and end time in HH:MM order.",
+                reason_code="INVALID_TIMETABLE_INTERVAL",
+            ) from None
+        slot.start_time, slot.end_time = (value.isoformat(timespec="minutes") for value in (start, end))
+        slot.room_code = slot.room_code.strip()
+        if not slot.room_code:
+            raise BusinessRuleViolationError(message="A classroom is required.", reason_code="INVALID_TIMETABLE_ROOM")
+        if not slot.is_active:
+            return
+
+        if slot.class_group_id:
+            group = db.get(AuthorizedClassGroup, slot.class_group_id)
+            if group is None or group.offering_id != offering.id:
+                raise BusinessRuleViolationError(
+                    message="The joint class group must belong to the offering.",
+                    reason_code="CLASS_GROUP_MISMATCH",
+                )
+    @staticmethod
+    def _save_schedule_change(db: Session, row, slot_id: Optional[str], source_day: Optional[date] = None):
+        from app.services.schedule_conflicts_v1 import occupancy_conflict_query
+
+        message = "This time overlaps a timetable slot for the faculty, classroom, or cohort."
+        db.add(row)
+        try:
+            db.flush()
+            if db.get_bind().dialect.name == "sqlite":
+                target = row.id if isinstance(row, TimetableSlot) else slot_id
+                conflict = db.scalar(text(occupancy_conflict_query(False)), {
+                    "offering_id": row.offering_id, "slot_id": target, "source_day": source_day.isoformat() if source_day else None,
+                })
+                if conflict:
+                    db.rollback()
+                    raise BusinessRuleViolationError(message, "TIMETABLE_CONFLICT")
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            if getattr(getattr(exc.orig, "diag", None), "constraint_name", "") == "k2_timetable_occupancy":
+                raise BusinessRuleViolationError(message, "TIMETABLE_CONFLICT") from None
+            raise
+        db.refresh(row)
+        return row
+
+    @staticmethod
     def create_timetable_slot(
         db: Session,
         data: TimetableSlotCreate,
         user: User,
     ) -> TimetableSlot:
+        if db.bind and db.bind.dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(16308, 1)"))
         offering = db.get(SubjectOffering, data.offering_id)
         if not offering:
             raise ResourceNotFoundError("SubjectOffering", data.offering_id)
@@ -1297,10 +1386,8 @@ class AcademicService:
             room_code=data.room_code,
             is_active=True,
         )
-        db.add(slot)
-        db.commit()
-        db.refresh(slot)
-        return slot
+        AcademicService._validate_timetable_slot(db, slot, offering)
+        return AcademicService._save_schedule_change(db, slot, slot.id)
 
     @staticmethod
     def list_timetable_slots(
@@ -1311,7 +1398,7 @@ class AcademicService:
         stmt = select(TimetableSlot).order_by(TimetableSlot.day_of_week, TimetableSlot.start_time)
         if offering_id:
             stmt = stmt.where(TimetableSlot.offering_id == offering_id)
-        if user.role == UserRole.ADMIN and user.department_id:
+        if user.role == UserRole.ADMIN:
             stmt = stmt.join(SubjectOffering, TimetableSlot.offering_id == SubjectOffering.id).join(
                 Subject, SubjectOffering.subject_id == Subject.id
             ).where(Subject.department_id == user.department_id)
@@ -1329,6 +1416,8 @@ class AcademicService:
         data: TimetableSlotUpdate,
         user: User,
     ) -> TimetableSlot:
+        if db.bind and db.bind.dialect.name == "postgresql":
+            db.execute(text("SELECT pg_advisory_xact_lock(16308, 1)"))
         slot = db.get(TimetableSlot, slot_id)
         if not slot:
             raise ResourceNotFoundError("TimetableSlot", slot_id)
@@ -1349,9 +1438,11 @@ class AcademicService:
             slot.room_code = data.room_code
         if data.is_active is not None:
             slot.is_active = data.is_active
-        db.commit()
-        db.refresh(slot)
-        return slot
+        if offering is None:
+            raise ResourceNotFoundError("SubjectOffering", slot.offering_id)
+        with db.no_autoflush:
+            AcademicService._validate_timetable_slot(db, slot, offering)
+        return AcademicService._save_schedule_change(db, slot, slot.id)
 
     @staticmethod
     def create_faculty_substitution(
@@ -1373,6 +1464,13 @@ class AcademicService:
                 message="Substitute faculty must differ from original faculty.",
                 reason_code="INVALID_SUBSTITUTION",
             )
+        if data.slot_id:
+            slot = db.get(TimetableSlot, data.slot_id)
+            if not slot or not slot.is_active or slot.offering_id != offering.id or slot.faculty_id != data.original_faculty_id:
+                raise BusinessRuleViolationError(
+                    message="The active timetable slot must belong to the offering and original faculty.",
+                    reason_code="SUBSTITUTION_SLOT_MISMATCH",
+                )
         sub = FacultySubstitution(
             offering_id=data.offering_id,
             slot_id=data.slot_id,
@@ -1383,10 +1481,7 @@ class AcademicService:
             status="APPROVED",
             approved_by_user_id=user.id,
         )
-        db.add(sub)
-        db.commit()
-        db.refresh(sub)
-        return sub
+        return AcademicService._save_schedule_change(db, sub, data.slot_id, data.substitution_date)
 
     @staticmethod
     def list_faculty_substitutions(
@@ -1397,10 +1492,16 @@ class AcademicService:
         stmt = select(FacultySubstitution).order_by(FacultySubstitution.substitution_date.desc())
         if offering_id:
             stmt = stmt.where(FacultySubstitution.offering_id == offering_id)
-        if user.role == UserRole.ADMIN and user.department_id:
+        if user.role == UserRole.ADMIN:
             stmt = stmt.join(SubjectOffering, FacultySubstitution.offering_id == SubjectOffering.id).join(
                 Subject, SubjectOffering.subject_id == Subject.id
             ).where(Subject.department_id == user.department_id)
+        elif user.role in (UserRole.FACULTY, UserRole.SUB_ADMIN):
+            own_id = select(Faculty.id).where(Faculty.user_id == user.id).scalar_subquery()
+            stmt = stmt.where(
+                (FacultySubstitution.original_faculty_id == own_id)
+                | (FacultySubstitution.substitute_faculty_id == own_id)
+            )
         return list(db.execute(stmt).scalars().all())
 
     @staticmethod
@@ -1418,6 +1519,31 @@ class AcademicService:
                 message="Department administrators may only manage timetable exceptions within their assigned department.",
                 reason_code="DEPARTMENT_ACCESS_RESTRICTED",
             )
+        if data.slot_id:
+            slot = db.get(TimetableSlot, data.slot_id)
+            if not slot or not slot.is_active or slot.offering_id != offering.id:
+                raise BusinessRuleViolationError(
+                    message="The active timetable slot must belong to the offering.",
+                    reason_code="EXCEPTION_SLOT_MISMATCH",
+                )
+        if data.exception_type == "RESCHEDULED":
+            try:
+                start = time.fromisoformat(data.rescheduled_start_time or "")
+                end = time.fromisoformat(data.rescheduled_end_time or "")
+                if (not data.rescheduled_date or not (data.rescheduled_room_code or "").strip()
+                        or any(value.tzinfo or value.second or value.microsecond for value in (start, end))
+                        or start >= end):
+                    raise ValueError
+            except ValueError:
+                raise BusinessRuleViolationError(
+                    message="A replacement date, classroom and valid start/end times are required.",
+                    reason_code="INVALID_REPLACEMENT_SCHEDULE",
+                ) from None
+            data = data.model_copy(update={
+                "rescheduled_start_time": start.isoformat(timespec="minutes"),
+                "rescheduled_end_time": end.isoformat(timespec="minutes"),
+                "rescheduled_room_code": data.rescheduled_room_code.strip(),
+            })
         exc = TimetableException(
             offering_id=data.offering_id,
             slot_id=data.slot_id,
@@ -1430,10 +1556,7 @@ class AcademicService:
             reason=data.reason,
             created_by_user_id=user.id,
         )
-        db.add(exc)
-        db.commit()
-        db.refresh(exc)
-        return exc
+        return AcademicService._save_schedule_change(db, exc, data.slot_id, data.exception_date)
 
     @staticmethod
     def list_timetable_exceptions(
@@ -1444,10 +1567,33 @@ class AcademicService:
         stmt = select(TimetableException).order_by(TimetableException.exception_date.desc())
         if offering_id:
             stmt = stmt.where(TimetableException.offering_id == offering_id)
-        if user.role == UserRole.ADMIN and user.department_id:
+        if user.role == UserRole.ADMIN:
             stmt = stmt.join(SubjectOffering, TimetableException.offering_id == SubjectOffering.id).join(
                 Subject, SubjectOffering.subject_id == Subject.id
             ).where(Subject.department_id == user.department_id)
+        elif user.role in (UserRole.FACULTY, UserRole.SUB_ADMIN):
+            own_id = select(Faculty.id).where(Faculty.user_id == user.id).scalar_subquery()
+            exc = TimetableException
+            own_slot = select(TimetableSlot.id).where(
+                TimetableSlot.faculty_id == own_id,
+                TimetableSlot.offering_id == exc.offering_id,
+                exc.slot_id.is_(None) | (TimetableSlot.id == exc.slot_id),
+            ).exists()
+            assigned = select(FacultyAssignment.id).where(
+                FacultyAssignment.offering_id == exc.offering_id,
+                FacultyAssignment.faculty_id == own_id,
+                FacultyAssignment.is_active.is_(True),
+                exc.exception_date.between(FacultyAssignment.start_date, FacultyAssignment.end_date),
+                exc.slot_id.is_(None),
+            ).exists()
+            covering = select(FacultySubstitution.id).where(
+                FacultySubstitution.offering_id == exc.offering_id,
+                FacultySubstitution.substitute_faculty_id == own_id,
+                FacultySubstitution.status == "APPROVED",
+                FacultySubstitution.substitution_date == exc.exception_date,
+                exc.slot_id.is_(None) | (FacultySubstitution.slot_id == exc.slot_id),
+            ).exists()
+            stmt = stmt.where(own_slot | assigned | covering)
         return list(db.execute(stmt).scalars().all())
 
     @staticmethod
@@ -1507,17 +1653,20 @@ class AcademicService:
             db.execute(
                 select(TimetableException).where(
                     TimetableException.offering_id.in_(offering_ids),
-                    TimetableException.exception_date >= anchor,
-                    TimetableException.exception_date <= end_window,
+                    or_(
+                        TimetableException.exception_date.between(anchor, end_window),
+                        TimetableException.rescheduled_date.between(anchor, end_window),
+                    ),
                 )
             ).scalars().all()
         )
-        exc_by_key = {(e.offering_id, e.exception_date): e for e in exceptions}
-        sub_out_by_key = {(s.offering_id, s.substitution_date): s for s in subs_out}
+        exc_by_key = {(e.offering_id, e.exception_date, e.slot_id): e for e in exceptions}
+        sub_out_by_key = {(s.offering_id, s.substitution_date, s.slot_id): s for s in subs_out}
 
         entries: List[FacultyScheduleEntry] = []
-        for offset in range(max(1, days)):
-            cur_date = anchor + timedelta(days=offset)
+        dates = {anchor + timedelta(days=offset) for offset in range(max(1, days))}
+        dates.update(exc.exception_date for exc in exceptions if exc.rescheduled_date)
+        for cur_date in sorted(dates):
             dow = cur_date.weekday()
             for slot in own_slots:
                 if slot.day_of_week != dow:
@@ -1526,8 +1675,8 @@ class AcademicService:
                 sub = subjects.get(off.subject_id) if off else None
                 if not off or not sub:
                     continue
-                exc = exc_by_key.get((off.id, cur_date))
-                sub_out = sub_out_by_key.get((off.id, cur_date))
+                exc = exc_by_key.get((off.id, cur_date, slot.id)) or exc_by_key.get((off.id, cur_date, None))
+                sub_out = sub_out_by_key.get((off.id, cur_date, slot.id)) or sub_out_by_key.get((off.id, cur_date, None))
                 status_label = "SCHEDULED"
                 sched_date = cur_date
                 start_t = slot.start_time
@@ -1573,7 +1722,7 @@ class AcademicService:
                 ref_slot = db.get(TimetableSlot, s_in.slot_id) if s_in.slot_id else None
                 entries.append(
                     FacultyScheduleEntry(
-                        slot_id=s_in.slot_id or s_in.id,
+                        slot_id=s_in.slot_id,
                         offering_id=off.id,
                         subject_code=sub.code,
                         subject_name=sub.name,
@@ -1588,5 +1737,6 @@ class AcademicService:
                     )
                 )
 
+        entries = [entry for entry in entries if anchor <= entry.scheduled_date <= end_window]
         entries.sort(key=lambda e: (e.scheduled_date, e.start_time))
         return entries

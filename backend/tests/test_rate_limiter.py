@@ -75,7 +75,7 @@ def test_old_entries_cleanup():
     ip = "10.0.0.5"
 
     # Inject simulated timestamps older than 60 seconds
-    now = time.time()
+    now = time.monotonic()
     limiter._history[ip] = [now - 70.0, now - 65.0, now]
     limiter._last_cleanup = now - 35.0  # Force cleanup on next call
 

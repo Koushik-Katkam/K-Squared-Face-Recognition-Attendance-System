@@ -23,7 +23,8 @@ BEGIN
 END $$;
 
 -- Schema Permissions (Safe before tables exist)
-GRANT USAGE, CREATE ON SCHEMA public TO k2_app;
+REVOKE CREATE ON SCHEMA public FROM k2_app;
+GRANT USAGE ON SCHEMA public TO k2_app;
 GRANT USAGE ON SCHEMA public TO k2_worker;
 
 -- Default privileges for future tables created by migrations

@@ -35,9 +35,13 @@ class AttendanceSession(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     offering_id: Mapped[str] = mapped_column(String(36), ForeignKey("subject_offerings.id"), nullable=False)
     class_group_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("authorized_class_groups.id"), nullable=True)
+    client_request_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    create_request_digest: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    slot_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("timetable_slots.id"), nullable=True)
     faculty_id: Mapped[str] = mapped_column(String(36), ForeignKey("faculty.id"), nullable=False)
     session_date: Mapped[date] = mapped_column(Date, default=date.today, nullable=False)
     state: Mapped[SessionState] = mapped_column(String(20), default=SessionState.DRAFT, nullable=False)
+    manual_review: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     policy_version_id: Mapped[str] = mapped_column(String(50), default="policy_kucet_k2_default", nullable=False)
     planned_units: Mapped[int] = mapped_column(Integer, default=1, nullable=False)  # 1 to 4 units
     model_version: Mapped[Optional[str]] = mapped_column(String(100), default="yunet_2023mar_sface_2021dec", nullable=True)
@@ -51,6 +55,8 @@ class AttendanceSession(Base):
     attendance_records: Mapped[List["AttendanceRecord"]] = relationship("AttendanceRecord", back_populates="session")
 
     __table_args__ = (
+        UniqueConstraint("faculty_id", "client_request_id", name="uq_attendance_faculty_request"),
+        UniqueConstraint("slot_id", "session_date", name="uq_attendance_slot_date"),
         Index("idx_session_faculty_date", "faculty_id", "session_date", "state"),
     )
 

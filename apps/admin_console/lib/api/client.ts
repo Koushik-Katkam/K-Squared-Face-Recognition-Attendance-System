@@ -7,13 +7,11 @@ const DEFAULT_REMOTE_API =
   process.env.NEXT_PUBLIC_API_URL ||
   (process.env.NODE_ENV === "development" ? "http://localhost:8000/api/v1" : "/api/v1");
 
-export const AUTH_TOKEN_KEY = "kucet_frs_auth_token";
 export const AUTH_USER_KEY = "kucet_frs_auth_user";
-
-let inMemoryToken: string | null = null;
 let inMemoryUser: StoredAuthUser | null = null;
 
 export function getApiBase(): string {
+  if (typeof window !== "undefined") return "/control-plane";
   if (typeof window === "undefined") {
     const internalBase = process.env.BACKEND_INTERNAL_URL || process.env.INTERNAL_API_URL;
     if (internalBase) {
@@ -24,49 +22,16 @@ export function getApiBase(): string {
   if (process.env.NEXT_PUBLIC_API_URL) {
     return process.env.NEXT_PUBLIC_API_URL;
   }
-  if (typeof window !== "undefined") {
-    const host = window.location.hostname;
-    if (process.env.NODE_ENV === "development" && (host === "localhost" || host === "127.0.0.1")) {
-      return "http://localhost:8000/api/v1";
-    }
-  }
   return DEFAULT_REMOTE_API;
-}
-
-export function getAuthToken(): string | null {
-  if (typeof window !== "undefined") {
-    try {
-      return localStorage.getItem(AUTH_TOKEN_KEY) || sessionStorage.getItem(AUTH_TOKEN_KEY) || inMemoryToken;
-    } catch {
-      return inMemoryToken;
-    }
-  }
-  return inMemoryToken;
-}
-
-export function setAuthToken(token: string | null, remember: boolean = false): void {
-  inMemoryToken = token;
-  if (typeof window !== "undefined") {
-    try {
-      if (token) {
-        if (remember) {
-          localStorage.setItem(AUTH_TOKEN_KEY, token);
-        } else {
-          sessionStorage.setItem(AUTH_TOKEN_KEY, token);
-        }
-      } else {
-        localStorage.removeItem(AUTH_TOKEN_KEY);
-        sessionStorage.removeItem(AUTH_TOKEN_KEY);
-      }
-    } catch {
-      // Storage access blocked or unavailable
-    }
-  }
 }
 
 export function getStoredUser(): StoredAuthUser | null {
   if (typeof window !== "undefined") {
     try {
+      for (const storage of [localStorage, sessionStorage]) {
+        storage.removeItem("kucet_frs_auth_token");
+        storage.removeItem("frs_admin_access_token");
+      }
       const raw = localStorage.getItem(AUTH_USER_KEY) || sessionStorage.getItem(AUTH_USER_KEY);
       if (raw) {
         return JSON.parse(raw) as StoredAuthUser;
@@ -83,6 +48,8 @@ export function setStoredUser(user: StoredAuthUser | null, remember: boolean = f
   if (typeof window !== "undefined") {
     try {
       if (user) {
+        localStorage.removeItem(AUTH_USER_KEY);
+        sessionStorage.removeItem(AUTH_USER_KEY);
         const serialized = JSON.stringify(user);
         if (remember) {
           localStorage.setItem(AUTH_USER_KEY, serialized);
@@ -118,8 +85,7 @@ export function extractErrorMessage(body: any, fallback: string): string {
 }
 
 export function buildHeaders(options?: RequestInit, requireToken: boolean = false): Record<string, string> {
-  const token = getAuthToken();
-  if (requireToken && !token) {
+  if (requireToken && !getStoredUser()) {
     throw new Error("Authentication required: Please sign in as an administrator.");
   }
 
@@ -133,9 +99,6 @@ export function buildHeaders(options?: RequestInit, requireToken: boolean = fals
     headers["Content-Type"] = "application/json";
   }
 
-  if (token && !headers["Authorization"]) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
   return headers;
 }
 
@@ -146,7 +109,6 @@ export async function fetchFromApi<T>(endpoint: string, options?: RequestInit): 
       return null;
     }
     const headers = buildHeaders(options, false);
-    const token = getAuthToken();
     const fetchOptions: RequestInit = {
       ...options,
       headers,
@@ -154,7 +116,7 @@ export async function fetchFromApi<T>(endpoint: string, options?: RequestInit): 
         options?.signal ??
         (typeof AbortSignal !== "undefined" && "timeout" in AbortSignal ? AbortSignal.timeout(5000) : undefined),
     };
-    if (token) {
+    if (typeof window !== "undefined") {
       fetchOptions.cache = "no-store";
     }
 
@@ -191,7 +153,8 @@ export async function requestApiOrThrow<T>(
   const body = await res.json().catch(() => null);
   if (!res.ok) {
     if (clearOn401 && res.status === 401) {
-      setAuthToken(null);
+      setStoredUser(null);
+      if (typeof window !== "undefined") window.dispatchEvent(new Event("frs:admin:logout"));
     }
     throw new Error(extractErrorMessage(body, `${fallbackError} (HTTP ${res.status})`));
   }

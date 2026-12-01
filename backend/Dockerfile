@@ -18,11 +18,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 FROM base AS builder
 WORKDIR /app
 
-COPY requirements.lock pyproject.toml README.md ./
+COPY requirements.lock requirements-build.lock pyproject.toml README.md ./
 COPY app ./app
-RUN pip install --upgrade pip && \
-    pip install --no-cache-dir -r requirements.lock && \
-    pip install --no-cache-dir --no-deps .
+RUN python -m pip install --only-binary=:all: -r requirements-build.lock -r requirements.lock && \
+    python -m pip install --no-build-isolation --no-deps .
 
 # Stage 2: Final runner
 FROM base AS runner

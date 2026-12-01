@@ -28,7 +28,7 @@ class ProposalReviewScreen extends ConsumerWidget {
       appBar: AppBar(
         title: const Text('Review Proposals'),
         actions: [
-          IconButton(
+          if (sessionState.selectedOffering?['manual_mode'] != true) IconButton(
             icon: const Icon(Icons.camera_enhance_outlined),
             tooltip: 'Request Recapture',
             onPressed: () {

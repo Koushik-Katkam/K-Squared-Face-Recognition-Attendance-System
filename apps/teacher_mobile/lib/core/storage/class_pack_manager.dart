@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:pointycastle/export.dart' as pc;
 import '../database/local_database_service.dart';
+import '../ai/model_pack_manager.dart';
 import '../network/api_service.dart';
 import 'class_pack.dart';
 
@@ -115,10 +116,7 @@ class ClassPackSignatureVerifier {
 class ClassPackManager extends ChangeNotifier {
   static final ClassPackManager _instance = ClassPackManager._internal();
   factory ClassPackManager() => _instance;
-  ClassPackManager._internal() {
-    _packs = [];
-    _syncWithLocalDatabase();
-  }
+  ClassPackManager._internal();
 
   List<ClassDataPack> _packs = [];
   bool _isLoading = false;
@@ -217,7 +215,8 @@ class ClassPackManager extends ChangeNotifier {
   Future<void> _syncWithLocalDatabase() async {
     try {
       await _localDb.init();
-      final rows = await _localDb.db.query('class_packs');
+      final rows = await _localDb.db.query(
+          'class_packs', where: 'owner_account_id = ?', whereArgs: [_localDb.activeAccountId]);
       final localPacks = <ClassDataPack>[];
       for (final r in rows) {
         final pid = r['id'] as String;
@@ -227,20 +226,9 @@ class ClassPackManager extends ChangeNotifier {
           await _localDb.removePack(pid);
           continue;
         }
-        final isDown = (r['is_downloaded'] as int? ?? 0) == 1;
-        final match = _packs.where((p) => p.id == pid);
-        if (match.isNotEmpty) {
-          match.first.isDownloaded = isDown;
-          if (r['downloaded_at'] != null) {
-            match.first.downloadedAt = DateTime.tryParse(r['downloaded_at'] as String);
-          }
-        } else {
-          localPacks.add(ClassDataPack.fromLocalDbRow(r));
-        }
+        localPacks.add(ClassDataPack.fromLocalDbRow(r));
       }
-      if (_packs.isEmpty && localPacks.isNotEmpty) {
-        _packs = localPacks;
-      }
+      _packs = localPacks;
       notifyListeners();
     } catch (e) {
       debugPrint('[ClassPackManager] Local sync note: $e');
@@ -249,6 +237,8 @@ class ClassPackManager extends ChangeNotifier {
 
   /// Fetches assigned course offerings dynamically from backend and merges with local storage.
   Future<void> fetchAssignedPacks(FrsApiService apiService) async {
+    final owner = _localDb.activeAccountId;
+    _packs = [];
     _isLoading = true;
     _error = null;
     notifyListeners();
@@ -257,15 +247,17 @@ class ClassPackManager extends ChangeNotifier {
       final localDownloadStatus = <String, Map<String, dynamic>>{};
       try {
         await _localDb.init();
-        final localRows = await _localDb.db.query('class_packs');
+        final localRows = await _localDb.db.query(
+          'class_packs', where: 'owner_account_id = ?', whereArgs: [owner]);
         for (final r in localRows) {
           final pid = r['id'] as String;
           final expiresAt = r['expires_at'] != null ? DateTime.tryParse(r['expires_at'] as String) : null;
           if (isPackExpired(expiresAt)) {
-            await _localDb.removePack(pid);
+            await _localDb.removePack(pid, expectedOwner: owner);
             continue;
           }
           localDownloadStatus[pid] = {
+            'expires_at': expiresAt,
             'is_downloaded': (r['is_downloaded'] as int? ?? 0) == 1,
             'downloaded_at': r['downloaded_at'] != null ? DateTime.tryParse(r['downloaded_at'] as String) : null,
           };
@@ -275,17 +267,30 @@ class ClassPackManager extends ChangeNotifier {
       }
 
       final offerings = await apiService.getAssignedOfferings();
+      if (_localDb.activeAccountId != owner ||
+          (owner != null && apiService.currentUserId != owner)) {
+        throw StateError('The active account changed while refreshing class packs.');
+      }
       final fetchedPacks = <ClassDataPack>[];
 
       for (final off in offerings) {
         final pack = ClassDataPack.fromOffering(off);
         if (localDownloadStatus.containsKey(pack.id)) {
           pack.isDownloaded = localDownloadStatus[pack.id]!['is_downloaded'] as bool;
+          pack.expiresAt = localDownloadStatus[pack.id]!['expires_at'] as DateTime?;
           pack.downloadedAt = localDownloadStatus[pack.id]!['downloaded_at'] as DateTime?;
         }
         fetchedPacks.add(pack);
       }
 
+      // A successful server response is authoritative for this account's
+      // offering list. A failed or offline request retains unexpired packs.
+      if (owner != null) {
+        final assignedIds = fetchedPacks.map((pack) => pack.id).toSet();
+        for (final packId in localDownloadStatus.keys.where((id) => !assignedIds.contains(id))) {
+          await _localDb.removePack(packId, expectedOwner: owner);
+        }
+      }
       _packs = fetchedPacks;
       _isLoading = false;
       notifyListeners();
@@ -300,7 +305,6 @@ class ClassPackManager extends ChangeNotifier {
   /// Downloads, cryptographically verifies, and caches an authorized class pack in SQLCipher storage.
   Future<void> downloadClassPack(
     String packId, {
-    void Function(double progress)? onProgress,
     FrsApiService? apiService,
     String? expectedFacultyId,
     String? expectedModelArtifactId,
@@ -308,16 +312,13 @@ class ClassPackManager extends ChangeNotifier {
     final pack = _packs.firstWhere((p) => p.id == packId);
 
     try {
-      onProgress?.call(0.15);
       Map<String, dynamic> packData;
 
       if (pack.assetPath != null) {
-        onProgress?.call(0.45);
         final jsonStr = await rootBundle.loadString(pack.assetPath!);
         packData = json.decode(jsonStr) as Map<String, dynamic>;
       } else if (apiService != null) {
-        onProgress?.call(0.40);
-        packData = await apiService.getClassPack(packId);
+        packData = await apiService.getClassPack(packId, embeddingNamespace: ModelPackManager().activePack.embeddingNamespace);
       } else {
         throw UnsupportedError(
           'Class pack "$packId" requires an active backend connection to download. Please ensure you are logged in.',
@@ -325,22 +326,18 @@ class ClassPackManager extends ChangeNotifier {
       }
 
       // Enforce mandatory metadata, lease expiry, account/model binding, and asymmetric ECDSA verification
-      if (pack.assetPath == null) {
-        validatePackPayload(
-          packId,
-          packData,
-          expectedFacultyId: expectedFacultyId,
-          expectedModelArtifactId: expectedModelArtifactId,
-          requireAccountAndModelBinding: true,
-        );
-      }
-
-      onProgress?.call(0.75);
+      validatePackPayload(
+        packId,
+        packData,
+        expectedFacultyId: expectedFacultyId,
+        expectedModelArtifactId: expectedModelArtifactId,
+        requireAccountAndModelBinding: true,
+      );
       await _localDb.installPackFromJson(packData);
 
+      pack.expiresAt = DateTime.parse(packData['expires_at'] as String);
       pack.isDownloaded = true;
       pack.downloadedAt = DateTime.now();
-      onProgress?.call(1.0);
       notifyListeners();
     } catch (e) {
       debugPrint('[ClassPackManager] Failed to load pack $packId: ${e.runtimeType}');

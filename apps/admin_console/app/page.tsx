@@ -16,7 +16,6 @@ import {
   Database,
 } from "lucide-react";
 import { getAdminDashboardMetrics, AdminDashboardMetrics, getStoredUser } from "@/lib/api";
-import { getStoredAdminToken } from "@/lib/session";
 
 export default function AdminDashboardPage() {
   const router = useRouter();
@@ -46,8 +45,7 @@ export default function AdminDashboardPage() {
 
   useEffect(() => {
     const user = getStoredUser();
-    const token = getStoredAdminToken();
-    if (!user && !token) {
+    if (!user) {
       router.replace("/enroll");
       return;
     }

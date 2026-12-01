@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app.domain.enums import SessionState, EvidenceState, AttendanceStatus
 from app.domain.models.session import AttendanceSession, RosterSnapshot, SnapshotStudentItem
 from app.domain.models.capture import CaptureBatch, Frame, FaceEvidence
-from app.domain.models.student import EnrollmentProfile
+from app.services.consent_service import record_consent
 from app.services.model_registry_service import ModelRegistryService
 from app.services.review_service import ReviewService
 from app.worker.adapters.recognizer_adapter import RecognizerAdapter
@@ -242,22 +242,7 @@ def test_evaluation_non_biometric_fallback_guarantee(db_session: Session, seed_d
     offering = seed_data["offering"]
     students = seed_data["students"]
 
-    # Student 0 has withheld consent
-    profile = db_session.get(EnrollmentProfile, students[0].id)
-    if profile:
-        profile.is_active = False
-    else:
-        profile = EnrollmentProfile(
-            student_id=students[0].id,
-            model_artifact_id="face_recognition_sface_2021dec",
-            embedding_namespace="sface_128d_v1",
-            embedding_dimension=128,
-            vector_data=[0.1] * 128,
-            profile_version=1,
-            is_active=False,
-        )
-        db_session.add(profile)
-    db_session.flush()
+    record_consent(db_session, students[0].id, False, seed_data["admin_user"].id, "TEST_WITHDRAWAL")
 
     session = AttendanceSession(
         offering_id=offering.id,

@@ -109,7 +109,7 @@ class MockClassPackApiService extends FrsApiService {
   Future<List<Map<String, dynamic>>> getAssignedOfferings() async => mockOfferings;
 
   @override
-  Future<Map<String, dynamic>> getClassPack(String offeringId) async {
+  Future<Map<String, dynamic>> getClassPack(String offeringId, {String? embeddingNamespace}) async {
     if (offeringId == 'offering-test-001') {
       return mockPackPayload;
     }

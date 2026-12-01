@@ -65,6 +65,7 @@ def setup_logging():
     formatter = SafePrivacyFormatter(
         fmt="%(asctime)s [%(levelname)s] [%(name)s] [corr_id=%(correlation_id)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
+        defaults={"correlation_id": "none"},
     )
     handler.setFormatter(formatter)
 

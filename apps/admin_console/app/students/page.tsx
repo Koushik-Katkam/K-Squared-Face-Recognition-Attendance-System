@@ -86,7 +86,7 @@ export default function StudentsDirectoryPage() {
   }, []);
 
   const isPrivilegedAdmin = useMemo(() => {
-    return currentUser?.role === "DEVELOPER" || currentUser?.role === "SUPER_ADMIN";
+    return currentUser?.role === "SUPER_ADMIN";
   }, [currentUser]);
 
   const loadDirectory = async () => {
@@ -179,7 +179,7 @@ export default function StudentsDirectoryPage() {
         );
         setFeedback({
           type: "success",
-          text: `Student record ${editRollNumber} successfully updated by Developer in PostgreSQL database.`,
+          text: `Student record ${editRollNumber} was updated.`,
         });
         setEditingStudent(null);
       } else {
@@ -345,7 +345,7 @@ export default function StudentsDirectoryPage() {
               </span>
             </div>
             <p className="mt-0.5 text-emerald-800">
-              Privileged actions are authorized server-side via JWT role validation (`DEVELOPER` / `SUPER_ADMIN`) with mandatory audit logging.
+              The application records principal registry changes in the audit trail.
             </p>
           </div>
         </div>
@@ -582,7 +582,7 @@ export default function StudentsDirectoryPage() {
         </table>
       </div>
 
-      {/* Edit Student Modal (Developer Exclusive) */}
+      {/* Edit Student Modal */}
       {editingStudent && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-lg w-full p-6 space-y-5 border border-slate-200 shadow-2xl">
@@ -721,7 +721,7 @@ export default function StudentsDirectoryPage() {
         </div>
       )}
 
-      {/* Delete Photo Confirmation Modal (Developer Exclusive) */}
+      {/* Delete Photo Confirmation Modal */}
       {deletingPhotoStudent && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 border border-slate-200 shadow-2xl">
@@ -768,7 +768,7 @@ export default function StudentsDirectoryPage() {
         </div>
       )}
 
-      {/* Change / Upload Photo Modal (Developer Exclusive) */}
+      {/* Change / Upload Photo Modal */}
       {changePhotoStudent && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-5 border border-slate-200 shadow-2xl">
@@ -854,7 +854,7 @@ export default function StudentsDirectoryPage() {
         </div>
       )}
 
-      {/* Delete Student Confirmation Modal (Developer Exclusive) */}
+      {/* Delete Student Confirmation Modal */}
       {deletingStudentTarget && (
         <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-4 border border-slate-200 shadow-2xl">

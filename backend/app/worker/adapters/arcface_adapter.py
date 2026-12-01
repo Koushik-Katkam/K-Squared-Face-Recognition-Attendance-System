@@ -14,6 +14,8 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+ort.disable_telemetry_events()
+
 REFERENCE_5_PTS = np.array(
     [
         [38.2946, 51.6963],
@@ -175,6 +177,9 @@ class ArcFaceMobileNetRecognizer:
 
     def __init__(self, model_path: Optional[str] = None, num_threads: int = 2):
         self.model_path = self._resolve_path(model_path)
+        with self.model_path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != self.MODEL_HASH:
+                raise ValueError("MobileFaceNet model does not match the configured artifact digest.")
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = num_threads
         opts.inter_op_num_threads = 1

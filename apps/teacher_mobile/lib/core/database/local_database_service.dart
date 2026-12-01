@@ -47,8 +47,7 @@ class SecureStorageDbKeyProvider implements BiometricDbKeyProvider {
     try {
       return await _storage.read(key: _storageKeyName);
     } catch (e) {
-      debugPrint('SecureStorageDbKeyProvider read error: $e');
-      return null;
+      throw BiometricKeyPersistenceException('Hardware keystore key read failed: $e');
     }
   }
 
@@ -84,7 +83,7 @@ class LocalDatabaseService {
   factory LocalDatabaseService() => _instance;
   LocalDatabaseService._internal();
 
-  static const int _schemaVersion = 5;
+  static const int _schemaVersion = 7;
   static const String _dbFileName = 'kucet_frs_offline.db';
   static final List<int> _sqlitePlaintextMagic = utf8.encode('SQLite format 3\x00');
 
@@ -175,13 +174,8 @@ class LocalDatabaseService {
 
     final legacyDb = await openDatabase(path, readOnly: true);
     List<Map<String, Object?>> packs = const [];
-    List<Map<String, Object?>> students = const [];
-    List<Map<String, Object?>> embeddings = const [];
-
     try {
       packs = await legacyDb.query('class_packs');
-      students = await legacyDb.query('enrolled_students');
-      embeddings = await legacyDb.query('student_embeddings');
     } finally {
       await legacyDb.close();
     }
@@ -196,26 +190,14 @@ class LocalDatabaseService {
       await encryptedDb.transaction((txn) async {
         for (final row in packs) {
           final mutable = Map<String, Object?>.from(row);
-          mutable.putIfAbsent('owner_account_id', () => null);
-          await txn.insert('class_packs', mutable, conflictAlgorithm: ConflictAlgorithm.replace);
-        }
-        for (final row in students) {
-          final mutable = Map<String, Object?>.from(row);
-          mutable.putIfAbsent('owner_account_id', () => null);
-          await txn.insert('enrolled_students', mutable, conflictAlgorithm: ConflictAlgorithm.replace);
-        }
-        for (final row in embeddings) {
-          await txn.insert('student_embeddings', row, conflictAlgorithm: ConflictAlgorithm.replace);
+          mutable['is_downloaded'] = 0;
+          mutable['downloaded_at'] = null;
+          await txn.insert('class_packs', mutable);
         }
       });
 
       final migratedPacks = Sqflite.firstIntValue(await encryptedDb.rawQuery('SELECT COUNT(*) FROM class_packs')) ?? 0;
-      final migratedStudents = Sqflite.firstIntValue(await encryptedDb.rawQuery('SELECT COUNT(*) FROM enrolled_students')) ?? 0;
-      final migratedEmbeddings = Sqflite.firstIntValue(await encryptedDb.rawQuery('SELECT COUNT(*) FROM student_embeddings')) ?? 0;
-
-      if (migratedPacks != packs.length ||
-          migratedStudents != students.length ||
-          migratedEmbeddings != embeddings.length) {
+      if (migratedPacks != packs.length) {
         throw StateError('SQLCipher migration count mismatch; preserving original file without removal.');
       }
     } catch (e) {
@@ -242,7 +224,7 @@ class LocalDatabaseService {
     if (backupFile.existsSync()) {
       await backupFile.delete();
     }
-    debugPrint('[LocalDatabaseService] SQLCipher migration verified (${students.length} students migrated).');
+    debugPrint('[LocalDatabaseService] SQLCipher migration verified (class packs require a fresh signed download).');
   }
 
   /// Explicit user-triggered recovery if Android Keystore key was invalidated.
@@ -260,12 +242,16 @@ class LocalDatabaseService {
     await _keyProvider.deleteKey();
   }
 
-  /// Initializes the encrypted SQLCipher database and seeds bundled packs if needed.
-  Future<void> init({String? accountId}) async {
-    if (accountId != null && _activeAccountId != null && _activeAccountId != accountId && _isInitialized) {
+  Future<void> bindAccount(String accountId) async {
+    if (accountId.trim().isEmpty) throw StateError('Missing authenticated account');
+    if (_activeAccountId != null && _activeAccountId != accountId) {
       await clearAllBiometricCache();
     }
-    _activeAccountId = accountId ?? _activeAccountId;
+    _activeAccountId = accountId;
+  }
+
+  Future<void> init({String? accountId}) async {
+    if (accountId != null) await bindAccount(accountId);
 
     if (_isInitialized) return;
 
@@ -284,24 +270,13 @@ class LocalDatabaseService {
         await _createTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
-        if (oldVersion < 3) {
+        if (oldVersion < 6) {
+          // Older template rows have no authenticated offering of origin.
           await db.execute('DROP TABLE IF EXISTS student_embeddings');
           await db.execute('DROP TABLE IF EXISTS enrolled_students');
           await db.execute('DROP TABLE IF EXISTS class_packs');
-          await _createTables(db);
-        } else {
-          if (oldVersion < 4) {
-            await db.execute('ALTER TABLE class_packs ADD COLUMN owner_account_id TEXT');
-            await db.execute('ALTER TABLE enrolled_students ADD COLUMN owner_account_id TEXT');
-          }
-          if (oldVersion < 5) {
-            await db.execute('ALTER TABLE class_packs ADD COLUMN expires_at TEXT');
-            await db.execute('ALTER TABLE class_packs ADD COLUMN faculty_id TEXT');
-            await db.execute('ALTER TABLE class_packs ADD COLUMN model_artifact_id TEXT');
-            await db.execute('ALTER TABLE class_packs ADD COLUMN embedding_namespace TEXT');
-            await db.execute('ALTER TABLE class_packs ADD COLUMN consent_version TEXT');
-          }
         }
+        await _createTables(db);
       },
     );
 
@@ -310,6 +285,9 @@ class LocalDatabaseService {
   }
 
   Future<void> _createTables(Database db) async {
+    await db.execute('CREATE TABLE IF NOT EXISTS capture_drafts (owner_id TEXT PRIMARY KEY, document TEXT NOT NULL)');
+    await db.execute('CREATE TABLE IF NOT EXISTS capture_draft_frames '
+        '(owner_id TEXT NOT NULL, frame_id TEXT NOT NULL, image BLOB NOT NULL, PRIMARY KEY (owner_id, frame_id))');
     await db.execute('''
       CREATE TABLE IF NOT EXISTS class_packs (
         id TEXT PRIMARY KEY,
@@ -335,7 +313,7 @@ class LocalDatabaseService {
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS enrolled_students (
-        student_id TEXT PRIMARY KEY,
+        student_id TEXT NOT NULL,
         pack_id TEXT NOT NULL,
         roll_number TEXT NOT NULL,
         full_name TEXT NOT NULL,
@@ -344,18 +322,20 @@ class LocalDatabaseService {
         section TEXT NOT NULL,
         portrait_base64 TEXT,
         is_active INTEGER NOT NULL DEFAULT 1,
-        owner_account_id TEXT
+        owner_account_id TEXT NOT NULL,
+        PRIMARY KEY (pack_id, student_id)
       )
     ''');
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS student_embeddings (
-        id TEXT PRIMARY KEY,
+        pack_id TEXT NOT NULL,
         student_id TEXT NOT NULL,
         namespace TEXT NOT NULL,
         dimension INTEGER NOT NULL,
         vector_json TEXT NOT NULL,
-        FOREIGN KEY (student_id) REFERENCES enrolled_students (student_id) ON DELETE CASCADE
+        PRIMARY KEY (pack_id, student_id, namespace),
+        FOREIGN KEY (pack_id, student_id) REFERENCES enrolled_students (pack_id, student_id) ON DELETE CASCADE
       )
     ''');
 
@@ -365,13 +345,13 @@ class LocalDatabaseService {
 
   /// Clears cached student portraits and templates on logout / consent purge / account switch.
   Future<void> clearAllBiometricCache() async {
+    _activeAccountId = null;
     if (_db == null) return;
     await _db!.transaction((txn) async {
       await txn.delete('student_embeddings');
       await txn.delete('enrolled_students');
       await txn.delete('class_packs');
     });
-    _activeAccountId = null;
   }
 
   /// Purges cached biometric vectors & portrait for a single student upon DPDP consent withdrawal.
@@ -393,10 +373,17 @@ class LocalDatabaseService {
   /// Installs or updates a class database pack into encrypted SQLCipher storage.
   Future<void> installPackFromJson(Map<String, dynamic> packData) async {
     final database = db;
-    final packId = packData['pack_id'] as String? ?? 'pack_cse_first_year';
+    final packId = packData['pack_id'] as String;
+    final owner = _activeAccountId;
+    if (owner == null || owner != packData['faculty_id'] || packId != packData['offering_id']) {
+      throw StateError('Class pack does not belong to the authenticated account or offering.');
+    }
     final students = packData['students'] as List<dynamic>? ?? [];
 
     await database.transaction((txn) async {
+      if (_activeAccountId != owner) throw StateError('Account changed during class pack installation.');
+      await txn.delete('student_embeddings', where: 'pack_id = ?', whereArgs: [packId]);
+      await txn.delete('enrolled_students', where: 'pack_id = ?', whereArgs: [packId]);
       await txn.insert(
         'class_packs',
         {
@@ -408,8 +395,8 @@ class LocalDatabaseService {
           'subject_code': packData['subject_code'] ?? 'CS101',
           'subject_name': packData['subject_name'] ?? 'Programming & Problem Solving',
           'enrolled_student_count': students.length,
-          'embeddings_count': students.length * 2,
-          'size_bytes': packData['size_bytes'] ?? 485990,
+          'embeddings_count': packData['embeddings_count'] ?? 0,
+          'size_bytes': packData['size_bytes'] ?? utf8.encode(jsonEncode(packData)).length,
           'is_downloaded': 1,
           'downloaded_at': DateTime.now().toIso8601String(),
           'expires_at': packData['expires_at'],
@@ -417,7 +404,7 @@ class LocalDatabaseService {
           'model_artifact_id': packData['model_artifact_id'],
           'embedding_namespace': packData['embedding_namespace'],
           'consent_version': packData['consent_version'],
-          'owner_account_id': _activeAccountId,
+          'owner_account_id': owner,
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
@@ -445,7 +432,7 @@ class LocalDatabaseService {
             'section': sec,
             'portrait_base64': portrait,
             'is_active': 1,
-            'owner_account_id': _activeAccountId,
+            'owner_account_id': owner,
           },
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
@@ -469,7 +456,7 @@ class LocalDatabaseService {
             await txn.insert(
               'student_embeddings',
               {
-                'id': '${sid}_$ns',
+                'pack_id': packId,
                 'student_id': sid,
                 'namespace': ns,
                 'dimension': dim,
@@ -486,10 +473,19 @@ class LocalDatabaseService {
   }
 
   /// Removes a downloaded class pack from the local database.
-  Future<void> removePack(String packId) async {
+  Future<void> removePack(String packId, {String? expectedOwner}) async {
+    final owner = expectedOwner ?? _activeAccountId;
+    if (owner == null || owner != _activeAccountId) {
+      throw StateError('The active account changed before the class pack could be removed.');
+    }
     final database = db;
     await database.transaction((txn) async {
-      await txn.delete('student_embeddings', where: 'student_id IN (SELECT student_id FROM enrolled_students WHERE pack_id = ?)', whereArgs: [packId]);
+      final matching = await txn.query(
+        'class_packs', columns: ['id'], where: 'id = ? AND owner_account_id = ?',
+        whereArgs: [packId, owner], limit: 1,
+      );
+      if (matching.isEmpty) return;
+      await txn.delete('student_embeddings', where: 'pack_id = ?', whereArgs: [packId]);
       await txn.delete('enrolled_students', where: 'pack_id = ?', whereArgs: [packId]);
       await txn.update(
         'class_packs',
@@ -497,8 +493,8 @@ class LocalDatabaseService {
           'is_downloaded': 0,
           'downloaded_at': null,
         },
-        where: 'id = ?',
-        whereArgs: [packId],
+        where: 'id = ? AND owner_account_id = ?',
+        whereArgs: [packId, owner],
       );
     });
   }
@@ -513,16 +509,13 @@ class LocalDatabaseService {
     final conditions = <String>[
       's.is_active = 1',
       'cp.is_downloaded = 1',
-      'cp.expires_at IS NOT NULL',
+      "julianday(cp.expires_at) > julianday('now')",
+      'cp.faculty_id = cp.owner_account_id',
     ];
     final args = <dynamic>[];
 
-    if (activeAccountId != null && activeAccountId.isNotEmpty) {
-      conditions.add('cp.owner_account_id = ?');
-      conditions.add('s.owner_account_id = ?');
-      args.add(activeAccountId);
-      args.add(activeAccountId);
-    }
+    conditions.addAll(['cp.owner_account_id = ?', 's.owner_account_id = ?']);
+    args.addAll([activeAccountId, activeAccountId]);
 
     if (packId != null && packId.isNotEmpty) {
       conditions.add('s.pack_id = ?');
@@ -550,35 +543,30 @@ class LocalDatabaseService {
   /// Builds the expiry- and account-enforced query for on-device face matching (NEW-50).
   static Map<String, dynamic> buildVectorMatchQuerySpec({
     required String namespace,
-    required String academicYear,
-    String? activeAccountId,
-    String? packId,
+    String? academicYear,
+    required String? activeAccountId,
+    required String packId,
   }) {
-    final conditions = <String>[
+    final conditions = [
       'e.namespace = ?',
-      's.academic_year = ?',
+      'cp.embedding_namespace = e.namespace',
       's.is_active = 1',
       'cp.is_downloaded = 1',
-      'cp.expires_at IS NOT NULL',
+      "julianday(cp.expires_at) > julianday('now')",
+      'cp.owner_account_id = ?',
+      'cp.faculty_id = cp.owner_account_id',
+      's.owner_account_id = ?',
+      's.pack_id = ?',
     ];
-    final args = <dynamic>[namespace, academicYear];
-
-    if (activeAccountId != null && activeAccountId.isNotEmpty) {
-      conditions.add('cp.owner_account_id = ?');
-      conditions.add('s.owner_account_id = ?');
-      args.add(activeAccountId);
-      args.add(activeAccountId);
+    final args = <dynamic>[namespace, activeAccountId, activeAccountId, packId];
+    if (academicYear != null && academicYear != 'ALL') {
+      conditions.add('s.academic_year = ?');
+      args.add(academicYear);
     }
-
-    if (packId != null && packId.isNotEmpty) {
-      conditions.add('s.pack_id = ?');
-      args.add(packId);
-    }
-
     final sql = '''
-      SELECT e.student_id, e.vector_json, s.roll_number, s.full_name, s.portrait_base64, cp.expires_at
+      SELECT e.student_id, e.vector_json, s.roll_number, s.full_name, s.department, s.portrait_base64, cp.expires_at
       FROM student_embeddings e
-      JOIN enrolled_students s ON e.student_id = s.student_id
+      JOIN enrolled_students s ON e.student_id = s.student_id AND e.pack_id = s.pack_id
       JOIN class_packs cp ON s.pack_id = cp.id
       WHERE ${conditions.join(' AND ')}
     ''';
@@ -625,26 +613,48 @@ class LocalDatabaseService {
         .toList();
   }
 
-  /// Performs vector search across local templates from active, unexpired, account-owned packs.
+  /// Identifies the exact signed pack installation for a recognition run.
+  Future<String> matchingLease(String packId, String namespace, String owner) async {
+    final rows = await db.query(
+      'class_packs',
+      columns: ['downloaded_at'],
+      where: "id = ? AND owner_account_id = ? AND faculty_id = ? AND embedding_namespace = ? "
+          "AND is_downloaded = 1 AND julianday(expires_at) > julianday('now')",
+      whereArgs: [packId, owner, owner, namespace],
+    );
+    if (_activeAccountId != owner || rows.isEmpty || rows.single['downloaded_at'] == null) {
+      throw StateError('Download a current class pack for the selected account, offering and model.');
+    }
+    return rows.single['downloaded_at'] as String;
+  }
+
+  Future<List<Map<String, dynamic>>> loadMatchingGallery({
+    required String namespace,
+    required String packId,
+    String? academicYear,
+  }) async {
+    final owner = _activeAccountId;
+    if (owner == null || owner.isEmpty || packId.trim().isEmpty) {
+      throw StateError('Sign in and select a course offering for offline recognition.');
+    }
+    final spec = buildVectorMatchQuerySpec(
+      namespace: namespace, activeAccountId: owner, packId: packId, academicYear: academicYear,
+    );
+    final rows = await db.rawQuery(spec['sql'] as String, spec['args'] as List<dynamic>);
+    if (_activeAccountId != owner) throw StateError('Offline recognition account changed.');
+    return rows;
+  }
+
+  /// Performs vector search across templates from the selected offering.
   Future<Map<String, dynamic>?> matchVector({
     required List<double> queryVector,
     required String namespace,
-    String academicYear = 'First Year',
-    String? packId,
+    required String packId,
+    String? academicYear,
     double matchThreshold = 0.380,
     double marginThreshold = 0.080,
   }) async {
-    final database = db;
-    final spec = buildVectorMatchQuerySpec(
-      namespace: namespace,
-      academicYear: academicYear,
-      activeAccountId: _activeAccountId,
-      packId: packId,
-    );
-    final rawRows = await database.rawQuery(spec['sql'] as String, spec['args'] as List<dynamic>);
-    final now = DateTime.now().toUtc();
-    final rows = rawRows.where((r) => _isRowFromUnexpiredPack(r, nowUtc: now)).toList();
-
+    final rows = await loadMatchingGallery(namespace: namespace, packId: packId, academicYear: academicYear);
     if (rows.isEmpty) return null;
 
     double bestSim = -1.0;

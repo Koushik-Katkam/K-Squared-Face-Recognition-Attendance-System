@@ -19,9 +19,10 @@ fi
 psql -v ON_ERROR_STOP=1 \
      -v app_pwd="$APP_PASSWORD" \
      -v worker_pwd="$WORKER_PASSWORD" \
+     -v target_db="$POSTGRES_DB" \
      --username "$POSTGRES_USER" \
-     --dbname "$POSTGRES_DB" <<-EOSQL
-    DO \$\$
+     --dbname "$POSTGRES_DB" <<-'EOSQL'
+    DO $$
     BEGIN
         -- Application Control Plane Runtime Role
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'k2_app') THEN
@@ -34,17 +35,18 @@ psql -v ON_ERROR_STOP=1 \
             CREATE ROLE k2_worker WITH LOGIN
                 NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
         END IF;
-    END \$\$;
+    END $$;
 
     -- Set passwords securely via ALTER ROLE with escaped literal
-    ALTER ROLE k2_app WITH PASSWORD :'app_pwd';
-    ALTER ROLE k2_worker WITH PASSWORD :'worker_pwd';
+    ALTER ROLE k2_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD :'app_pwd';
+    ALTER ROLE k2_worker WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD :'worker_pwd';
 
     -- Database connection privileges
-    GRANT CONNECT ON DATABASE "$POSTGRES_DB" TO k2_app, k2_worker;
+    GRANT CONNECT ON DATABASE :"target_db" TO k2_app, k2_worker;
 
     -- Schema Permissions (safe before tables exist)
-    GRANT USAGE, CREATE ON SCHEMA public TO k2_app;
+    REVOKE CREATE ON SCHEMA public FROM k2_app;
+    GRANT USAGE ON SCHEMA public TO k2_app;
     GRANT USAGE ON SCHEMA public TO k2_worker;
 
     -- Default Privileges: Automatically grant rights to future tables created by migrations

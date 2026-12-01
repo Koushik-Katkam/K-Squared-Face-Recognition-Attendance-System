@@ -81,6 +81,10 @@ def review_setup(db_session):
     db_session.add_all(snap_items)
     db_session.flush()
 
+    from app.services.consent_service import record_consent
+    for student in (stu1, stu2, stu3, stu4):
+        record_consent(db_session, student.id, True, faculty_user.id, "TEST_REVIEW_FIXTURE")
+
     return {
         "session": session,
         "stu1": stu1,

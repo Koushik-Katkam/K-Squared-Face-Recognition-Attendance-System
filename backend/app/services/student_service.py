@@ -41,15 +41,12 @@ class StudentService:
             ).scalar_one_or_none()
 
         # 2. Institutional email exact match
-        if not student and user.email:
+        if not user.student_id and user.email:
             student = db.execute(
                 select(Student)
                 .options(selectinload(Student.cohort))
                 .where(Student.institutional_email == user.email)
             ).scalar_one_or_none()
-            if student and not user.student_id:
-                user.student_id = student.id
-                db.flush()
 
         if not student:
             raise ResourceNotFoundError(
@@ -300,8 +297,7 @@ class StudentService:
             correlation_id=correlation_id,
         )
         db.add(audit)
-        db.commit()
-        db.refresh(appeal)
+        db.flush()
 
         dept_id = student.cohort.department_id if (student and student.cohort) else None
         event_payload = {
@@ -328,6 +324,8 @@ class StudentService:
                 db=db,
             )
 
+        db.commit()
+        db.refresh(appeal)
         return appeal
 
     @staticmethod
@@ -377,7 +375,7 @@ class StudentService:
     ) -> AttendanceAppeal:
         """Administrative method: reviews and decides an attendance appeal."""
         appeal = db.execute(
-            select(AttendanceAppeal).where(AttendanceAppeal.id == appeal_id)
+            select(AttendanceAppeal).where(AttendanceAppeal.id == appeal_id).with_for_update()
         ).scalar_one_or_none()
 
         if not appeal:
@@ -403,11 +401,29 @@ class StudentService:
                     reason_code="DEPARTMENT_ACCESS_RESTRICTED",
                 )
 
+        if approved or reviewer.role == UserRole.FACULTY:
+            from app.services.academic_service import AcademicService
+
+            attendance_session = db.get(AttendanceSession, appeal.session_id, with_for_update=True)
+            if not attendance_session:
+                raise ResourceNotFoundError("AttendanceSession", appeal.session_id)
+            if reviewer.role == UserRole.FACULTY:
+                faculty_id = db.scalar(select(Faculty.id).where(Faculty.user_id == reviewer.id))
+                if faculty_id != attendance_session.faculty_id:
+                    raise PermissionDeniedError(message="Only the conducting faculty may review this appeal.")
+                AcademicService.verify_faculty_assignment(
+                    db, faculty_id, attendance_session.offering_id,
+                    attendance_session.class_group_id, attendance_session.session_date,
+                )
+            if approved:
+                AcademicService.require_open_term(db, attendance_session.offering_id)
+
         appeal.status = AppealStatus.APPROVED if approved else AppealStatus.REJECTED
         appeal.review_notes = review_notes
         appeal.reviewed_by_user_id = reviewer.id
         appeal.reviewed_at = utc_now()
 
+        receipt_id = None
         if approved:
             # Update the attendance record to EXCUSED
             record = db.execute(
@@ -419,9 +435,15 @@ class StudentService:
                     )
                 )
             ).scalar_one_or_none()
-            if record:
+            if record and record.status != AttendanceStatus.EXCUSED:
                 record.status = AttendanceStatus.EXCUSED
-                record.reason_code = f"APPEAL_APPROVED: {review_notes[:40]}"
+                record.reason_code = "APPEAL_APPROVED"
+                record.finalized_by_user_id = reviewer.id
+                from app.services.commit_service import CommitService
+
+                receipt_id = CommitService.issue_correction_receipt(
+                    db, appeal.session_id, reviewer.id, appeal.reviewed_at,
+                )
 
         appeal_status_val = appeal.status.value if hasattr(appeal.status, "value") else str(appeal.status)
         audit = AuditEvent(
@@ -430,12 +452,11 @@ class StudentService:
             action=AuditAction.APPEAL_PROCESSED,
             reason=f"Appeal {appeal_id} decision: {appeal_status_val}",
             before_state={"appeal_status": AppealStatus.PENDING.value if hasattr(AppealStatus.PENDING, "value") else str(AppealStatus.PENDING)},
-            after_state={"appeal_status": appeal_status_val, "approved": approved},
+            after_state={"appeal_status": appeal_status_val, "approved": approved, "receipt_id": receipt_id},
             correlation_id=correlation_id,
         )
         db.add(audit)
-        db.commit()
-        db.refresh(appeal)
+        db.flush()
 
         dept_id = reviewer.department_id
         event_payload = {
@@ -464,6 +485,8 @@ class StudentService:
                 db=db,
             )
 
+        db.commit()
+        db.refresh(appeal)
         return appeal
 
     @staticmethod
@@ -502,8 +525,7 @@ class StudentService:
             correlation_id=correlation_id,
         )
         db.add(audit)
-        db.commit()
-        db.refresh(correction)
+        db.flush()
 
         dept_id = student.cohort.department_id if (student and student.cohort) else None
         event_payload = {
@@ -531,6 +553,8 @@ class StudentService:
                 db=db,
             )
 
+        db.commit()
+        db.refresh(correction)
         return correction
 
     @staticmethod
@@ -622,8 +646,7 @@ class StudentService:
             correlation_id=correlation_id,
         )
         db.add(audit)
-        db.commit()
-        db.refresh(correction)
+        db.flush()
 
         dept_id = reviewer.department_id
         event_payload = {
@@ -651,4 +674,6 @@ class StudentService:
                 db=db,
             )
 
+        db.commit()
+        db.refresh(correction)
         return correction

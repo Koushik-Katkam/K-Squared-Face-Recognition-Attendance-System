@@ -6,13 +6,15 @@ Rejects malformed uploads, decompression bombs, unbounded streams, and strips EX
 import hashlib
 import io
 import logging
+import uuid
 from pathlib import Path
 from typing import BinaryIO
 from fastapi import HTTPException, status
 from PIL import Image, ImageOps, UnidentifiedImageError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.config import settings
-from app.core.errors import IngressValidationError
+from app.core.errors import IdempotencyConflictError, IngressValidationError, ResourceNotFoundError, StateTransitionError
 from app.domain.enums import JobState, JobType, SessionState
 from app.domain.models.session import AttendanceSession
 from app.domain.models.capture import CaptureBatch, Frame
@@ -141,14 +143,35 @@ class IngressService:
 
         content_hash = hashlib.sha256(clean_bytes).hexdigest()
 
+        session = db.scalar(select(AttendanceSession).where(
+            AttendanceSession.id == session_id
+        ).with_for_update().execution_options(populate_existing=True))
+        if session is None:
+            raise ResourceNotFoundError("AttendanceSession", session_id)
+        if session.manual_review:
+            raise StateTransitionError("Manual roll call does not accept photos.", session.state, "CAPTURING")
+
+        scoped_batch_id = batch_id if session_id in batch_id else f"{batch_id}_{session_id[:12]}"
+        if len(scoped_batch_id) > 36:
+            scoped_batch_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"frs:{session_id}:{batch_id}"))
+        batch = db.get(CaptureBatch, scoped_batch_id)
+        if batch and batch.session_id != session_id:
+            raise IdempotencyConflictError(key=batch_id, message="Batch belongs to another session.")
+        existing = db.scalar(select(Frame).where(
+            Frame.batch_id == scoped_batch_id, Frame.frame_index == frame_index,
+        ))
+        if existing:
+            if existing.content_sha256 != content_hash:
+                raise IdempotencyConflictError(key=f"{batch_id}/{frame_index}",
+                    message="A different photo has already been accepted at this frame index.")
+            return existing
+        if session.state in (SessionState.FINALIZED, SessionState.CANCELLED):
+            raise StateTransitionError("This session no longer accepts captures.", session.state, "CAPTURING")
         frame_url = CloudinaryStorageService.upload_classroom_frame(
             file_bytes=clean_bytes,
             session_id=session_id,
             frame_index=frame_index,
         )
-
-        scoped_batch_id = batch_id if session_id in batch_id else f"{batch_id}_{session_id[:12]}"
-        batch = db.get(CaptureBatch, scoped_batch_id)
         if not batch:
             batch = CaptureBatch(id=scoped_batch_id, session_id=session_id)
             db.add(batch)
@@ -177,8 +200,7 @@ class IngressService:
         )
         db.add(job)
 
-        session = db.get(AttendanceSession, session_id)
-        if session and session.state == SessionState.ROSTER_FROZEN:
+        if session.state == SessionState.ROSTER_FROZEN:
             session.state = SessionState.CAPTURING
 
         db.flush()

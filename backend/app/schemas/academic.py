@@ -74,6 +74,7 @@ class TermCreate(BaseModel):
 
 
 class TermUpdate(BaseModel):
+    status_reason: Optional[str] = Field(None, min_length=5, max_length=255)
     term_type: Optional[AcademicTerm] = None
     start_date: Optional[date] = None
     end_date: Optional[date] = None
@@ -251,7 +252,7 @@ class TimetableExceptionResponse(BaseModel):
 
 
 class FacultyScheduleEntry(BaseModel):
-    slot_id: str
+    slot_id: Optional[str] = None
     offering_id: str
     subject_code: str
     subject_name: str

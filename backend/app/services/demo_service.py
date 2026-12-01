@@ -1,7 +1,7 @@
 """
 K² FRS — Universal Demo Testing & Ground-Truth Analysis Service.
 Executes real YuNet detection, 5-landmark alignment, and SFace 128-D embedding matching
-against registered students in the database with optional department filtering and
+against explicitly enabled synthetic fixtures with optional department filtering and
 resolution-adaptive open-set thresholding.
 """
 
@@ -17,14 +17,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
-from sqlalchemy import select
-from sqlalchemy.orm import Session
-
-from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubmission
-from app.domain.models.academic import Cohort, Department
-from app.domain.enums import EnrollmentSubmissionStatus
-from app.services.storage_service import CloudinaryStorageService
+from PIL import Image, ImageDraw, ImageOps
+from app.core.config import settings
 from app.core.telemetry import flush_langfuse, trace_attributes, trace_observation
 from app.worker.adapters.detector_adapter import DetectorAdapter
 from app.worker.adapters.recognizer_adapter import RecognizerAdapter
@@ -98,18 +92,6 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
 
 class DemoService:
     _ACTIVE_MODEL_ID: str = os.getenv("FRS_ACTIVE_MODEL", "finetuned_v2")
-    _REF_PHOTO_THUMB_CACHE: Dict[str, str] = {}
-    _REF_DETECTOR: Optional[DetectorAdapter] = None
-
-    @classmethod
-    def _get_ref_detector(cls) -> Optional[DetectorAdapter]:
-        if cls._REF_DETECTOR is None:
-            try:
-                cls._REF_DETECTOR = DetectorAdapter(strict_mode=False)
-            except Exception:
-                cls._REF_DETECTOR = None
-        return cls._REF_DETECTOR
-
     @classmethod
     def get_active_model_id(cls) -> str:
         return cls._ACTIVE_MODEL_ID
@@ -212,188 +194,23 @@ class DemoService:
         draw.text((44, 48), initials, fill=(248, 250, 252))
         return DemoService._pil_to_base64_jpeg(img)
 
-    @classmethod
-    def _crop_and_center_face(cls, pil_img: Image.Image) -> Image.Image:
-        """
-        Extracts a centered, passport-quality face portrait from student registration photos.
-        Uses real YuNet detector with 40% margin when available, with a top-focused
-        portrait fallback that ensures the face and hair are centered rather than the neck/chest.
-        """
-        w, h = pil_img.size
-        detector = cls._get_ref_detector()
-        if detector is not None:
-            try:
-                detections = detector.detect_faces(pil_img)
-                if detections:
-                    best_det = max(
-                        detections,
-                        key=lambda d: (d.box[2] - d.box[0]) * (d.box[3] - d.box[1])
-                    )
-                    fx1 = int(best_det.box[0] * w)
-                    fy1 = int(best_det.box[1] * h)
-                    fx2 = int(best_det.box[2] * w)
-                    fy2 = int(best_det.box[3] * h)
-
-                    fw = max(1, fx2 - fx1)
-                    fh = max(1, fy2 - fy1)
-                    cx = (fx1 + fx2) // 2
-                    cy = (fy1 + fy2) // 2
-
-                    side = int(max(fw, fh) * 1.85)
-                    crop_cx = cx
-                    crop_cy = int(cy - fh * 0.10)
-
-                    x1 = max(0, crop_cx - side // 2)
-                    y1 = max(0, crop_cy - side // 2)
-                    x2 = min(w, x1 + side)
-                    y2 = min(h, y1 + side)
-
-                    if (x2 - x1) < side and x1 > 0:
-                        x1 = max(0, x2 - side)
-                    if (y2 - y1) < side and y1 > 0:
-                        y1 = max(0, y2 - side)
-
-                    if x2 > x1 and y2 > y1:
-                        crop = pil_img.crop((x1, y1, x2, y2))
-                        return crop.resize((160, 160), Image.Resampling.BILINEAR)
-            except Exception as e:
-                logger.debug("Face detector on reference photo failed, using fallback: %s", e)
-
-        # Smart fallback for portrait orientation:
-        # In institutional registration photos (h > w), the face is located in the upper 4% - 60%
-        if h > w:
-            crop_size = min(w, int(h * 0.72))
-            x1 = (w - crop_size) // 2
-            y1 = max(0, int(h * 0.04))
-            x2 = x1 + crop_size
-            y2 = min(h, y1 + crop_size)
-            crop = pil_img.crop((x1, y1, x2, y2))
-            return crop.resize((160, 160), Image.Resampling.BILINEAR)
-        else:
-            crop_size = min(w, h)
-            x1 = (w - crop_size) // 2
-            y1 = 0
-            crop = pil_img.crop((x1, y1, x1 + crop_size, y1 + crop_size))
-            return crop.resize((160, 160), Image.Resampling.BILINEAR)
-
-    @classmethod
-    def _load_reference_photo_base64(cls, photo_path: Optional[str], full_name: str, roll_number: str) -> str:
-        """Loads, face-centers and crops the student reference portrait into base64 thumbnail."""
-        if photo_path:
-            if photo_path in cls._REF_PHOTO_THUMB_CACHE:
-                return cls._REF_PHOTO_THUMB_CACHE[photo_path]
-            try:
-                raw_bytes = CloudinaryStorageService.load_image_bytes(photo_path)
-                ref_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-                ref_img = ImageOps.exif_transpose(ref_img)
-                centered_crop = cls._crop_and_center_face(ref_img)
-                result_b64 = cls._pil_to_base64_jpeg(centered_crop, quality=88)
-                cls._REF_PHOTO_THUMB_CACHE[photo_path] = result_b64
-                return result_b64
-            except (OSError, ValueError, RuntimeError) as exc:
-                logger.warning("Reference portrait load failed for roll=%s: %s", roll_number, exc)
-        return cls._create_fallback_avatar(full_name, roll_number)
-
-    @staticmethod
-    def _mask_name(full_name: Optional[str]) -> str:
-        """Sanitizes student full name into privacy-preserving masked format for unauthenticated callers."""
-        if not full_name:
-            return "Enrolled Student"
-        parts = full_name.strip().split()
-        if len(parts) == 1:
-            return parts[0][:2] + "***" if len(parts[0]) > 2 else "Student"
-        return f"{parts[0]} {parts[1][:1]}***"
-
-    @staticmethod
-    def _derive_academic_year(admission_year: Optional[int], roll_number: str) -> int:
-        """Derives academic year 1-4 based on admission year or roll number prefix (2026-2027 academic session)."""
-        current_year = 2026
-        if admission_year:
-            calc = current_year - admission_year + 1
-            return max(1, min(4, calc))
-        if roll_number and len(roll_number) >= 2 and roll_number[:2].isdigit():
-            prefix = int(roll_number[:2])
-            if 20 <= prefix <= 30:
-                calc = current_year - (2000 + prefix) + 1
-                return max(1, min(4, calc))
-        return 1
-
     @staticmethod
     def list_enrolled_demo_students(
-        db: Session,
-        department_code: Optional[str] = None,
-        academic_year: Optional[int] = None,
-        cohort_mode: Optional[str] = None,
-        is_authorized: bool = True,
-        model_id: Optional[str] = None,
+        department_code: Optional[str] = None, academic_year: Optional[int] = None,
+        cohort_mode: Optional[str] = None, is_authorized: bool = True, model_id: Optional[str] = None,
     ) -> List[DemoEnrolledStudentSummary]:
-        """
-        Lists real enrolled students with active face profiles from PostgreSQL.
-        Guarantees zero fake or synthetic mock identities (SEC-02 / Zero-Fake Policy).
-        Supports department, academic year (1-4), and cohort mode filtering ('standard', 'mixed', 'all').
-        """
-        stmt = (
-            select(Student, EnrollmentSubmission.photo_storage_path, Department.code, Cohort.name, Cohort.admission_year)
-            .join(EnrollmentProfile, Student.id == EnrollmentProfile.student_id)
-            .outerjoin(Cohort, Student.cohort_id == Cohort.id)
-            .outerjoin(Department, Cohort.department_id == Department.id)
-            .outerjoin(
-                EnrollmentSubmission,
-                (Student.roll_number == EnrollmentSubmission.roll_number)
-                & (EnrollmentSubmission.status == EnrollmentSubmissionStatus.APPROVED),
+        """Only opt-in synthetic identities exist in the visualizer's gallery."""
+        if not settings.DEMO_SYNTHETIC_GALLERY:
+            return []
+        return [
+            DemoEnrolledStudentSummary(
+                student_id=f"synthetic-{year}", roll_number=f"FIXTURE-{year}",
+                full_name=f"Synthetic fixture {year}", is_active=True, has_reference_photo=False,
+                department_code="FIXTURE", cohort_name="Synthetic gallery", academic_year=year,
+                cohort_mode=cohort_mode,
             )
-            .where(Student.is_active == True)
-        )
-        if model_id:
-            model_info = DemoService.resolve_model_info(model_id)
-            stmt = stmt.where(EnrollmentProfile.embedding_namespace == model_info["namespace"])
-        else:
-            stmt = stmt.where(EnrollmentProfile.is_active == True)
-
-        clean_mode = (cohort_mode or "all").strip().lower()
-        clean_dept = department_code.strip().upper() if (department_code and department_code.strip().upper() not in ("ALL", "")) else None
-
-        if clean_mode != "mixed" and clean_dept:
-            stmt = stmt.where(Department.code == clean_dept)
-
-        stmt = stmt.order_by(Student.roll_number)
-        rows = db.execute(stmt).all()
-        seen_ids = set()
-        results: List[DemoEnrolledStudentSummary] = []
-        for student, photo_path, dept_code, cohort_name, adm_year in rows:
-            if student.id in seen_ids:
-                continue
-            seen_ids.add(student.id)
-
-            derived_year = DemoService._derive_academic_year(adm_year, student.roll_number)
-            if academic_year is not None and academic_year in (1, 2, 3, 4) and derived_year != academic_year:
-                continue
-
-            display_roll = student.roll_number if is_authorized else (student.roll_number[:4] + "***" if len(student.roll_number) > 4 else student.roll_number[:2] + "***")
-            display_name = student.full_name if is_authorized else DemoService._mask_name(student.full_name)
-            display_id = student.id if is_authorized else f"anon_{student.id[:8]}"
-            display_photo = (
-                photo_path
-                if (is_authorized and photo_path and (photo_path.startswith("http://") or photo_path.startswith("https://") or os.path.exists(photo_path)))
-                else None
-            )
-            results.append(
-                DemoEnrolledStudentSummary(
-                    student_id=display_id,
-                    roll_number=display_roll,
-                    full_name=display_name,
-                    is_active=student.is_active,
-                    has_reference_photo=bool(photo_path and (photo_path.startswith("http") or os.path.exists(photo_path))),
-                    photo_url=display_photo,
-                    department_code=dept_code,
-                    academic_year=derived_year,
-                    cohort_name=cohort_name,
-                    cohort_mode=clean_mode,
-                )
-            )
-        return results
-
-    get_demo_enrolled_students = list_enrolled_demo_students
+            for year in range(1, 5) if academic_year in (None, year)
+        ]
 
     @staticmethod
     def _run_demo_detection_and_matching(
@@ -564,7 +381,6 @@ class DemoService:
 
     @staticmethod
     def analyze_demo_photo(
-        db: Session,
         image_bytes: bytes,
         match_threshold: float = 0.363,
         margin_threshold: float = 0.10,
@@ -582,20 +398,13 @@ class DemoService:
         3. Assesses per-face image quality (Laplacian variance and size).
         4. Calculates face pixel resolution and applies resolution-adaptive cosine thresholding.
         5. Extracts 512-D ArcFace or 128-D SFace embeddings with 5-landmark alignment.
-        6. Matches against enrolled student profiles in PostgreSQL (optionally filtered by department, year, or cohort mode).
+        6. Optionally exercises matching against a synthetic fixture gallery isolated from attendance.
         7. Enforces two-pass mutual exclusivity to eliminate duplicate face collisions.
         8. Computes attendance breakdown: Granted, Not Granted (Absent), and Unidentified Strangers.
         """
-        if model_id:
-            model_info = DemoService.resolve_model_info(model_id)
-            target_namespace = model_info["namespace"]
-            target_dim = model_info["dimension"]
-            target_model_id = model_info["id"]
-        else:
-            model_info = None
-            target_namespace = None
-            target_dim = None
-            target_model_id = None
+        model_info = DemoService.resolve_model_info(model_id or "option_3")
+        target_model_id = model_info["id"]
+        target_dim = model_info["dimension"]
 
         calibrated_margin = model_info.get("default_margin_threshold", 0.10) if model_info else 0.10
         is_default_margin = margin_threshold is None or math.isclose(margin_threshold, 0.10, rel_tol=1e-5)
@@ -615,62 +424,17 @@ class DemoService:
         if w < 64 or h < 64:
             raise ValueError(f"Image resolution too low ({w}x{h} px).")
 
-        # 2. Fetch enrolled gallery vectors and metadata
         clean_mode = (cohort_mode or "all").strip().lower()
-        normalized_dept = department_code.strip().upper() if (department_code and department_code.strip().upper() not in ("ALL", "")) else None
-        stmt = (
-            select(Student, EnrollmentProfile, EnrollmentSubmission.photo_storage_path, Department.code, Cohort.name, Cohort.admission_year)
-            .join(EnrollmentProfile, Student.id == EnrollmentProfile.student_id)
-            .outerjoin(Cohort, Student.cohort_id == Cohort.id)
-            .outerjoin(Department, Cohort.department_id == Department.id)
-            .outerjoin(
-                EnrollmentSubmission,
-                (Student.roll_number == EnrollmentSubmission.roll_number)
-                & (EnrollmentSubmission.status == EnrollmentSubmissionStatus.APPROVED),
-            )
-            .where(Student.is_active == True)
-        )
-        if target_namespace:
-            stmt = stmt.where(EnrollmentProfile.embedding_namespace == target_namespace)
-        else:
-            stmt = stmt.where(EnrollmentProfile.is_active == True)
-
-        if clean_mode != "mixed" and normalized_dept:
-            stmt = stmt.where(Department.code == normalized_dept)
-
-        enrolled_rows = db.execute(stmt).all()
-
-        if target_dim is None:
-            target_dim = 128
-            for _, profile, _, _, _, _ in enrolled_rows:
-                if profile.vector_data:
-                    target_dim = len(profile.vector_data)
-                    break
-            if target_dim == 512:
-                model_info = MODEL_REGISTRY["option_1"]
-                target_model_id = "option_1"
-            else:
-                model_info = MODEL_REGISTRY["option_3"]
-                target_model_id = "option_3"
-
-        enrolled_gallery: Dict[str, List[float]] = {}
-        student_metadata: Dict[str, Dict[str, Any]] = {}
-
-        for student, profile, photo_path, dept_code, cohort_name, adm_year in enrolled_rows:
-            derived_yr = DemoService._derive_academic_year(adm_year, student.roll_number)
-            if academic_year is not None and academic_year in (1, 2, 3, 4) and derived_yr != academic_year:
-                continue
-
-            if profile.vector_data and len(profile.vector_data) == target_dim:
-                enrolled_gallery[student.id] = profile.vector_data
-                student_metadata[student.id] = {
-                    "roll_number": student.roll_number,
-                    "full_name": student.full_name,
-                    "photo_path": photo_path,
-                    "department_code": dept_code,
-                    "academic_year": derived_yr,
-                    "cohort_name": cohort_name,
-                }
+        normalized_dept = department_code.strip().upper() if department_code else None
+        fixtures = DemoService.list_enrolled_demo_students(academic_year=academic_year, cohort_mode=cohort_mode)
+        enrolled_gallery = {}
+        student_metadata = {}
+        for fixture in fixtures:
+            # Deterministic, non-biometric vectors exercise the gallery code only.
+            rng = np.random.default_rng(target_dim + fixture.academic_year)
+            vector = rng.normal(size=target_dim)
+            enrolled_gallery[fixture.student_id] = (vector / np.linalg.norm(vector)).tolist()
+            student_metadata[fixture.student_id] = fixture.model_dump()
 
         # 3. Detect and extract faces
         recognizer = RecognizerAdapter(strict_mode=False)
@@ -801,9 +565,7 @@ class DemoService:
             if f_idx in winning_faces and candidate.student_id in student_metadata:
                 s_meta = student_metadata[candidate.student_id]
                 if is_authorized:
-                    ref_b64 = DemoService._load_reference_photo_base64(
-                        s_meta["photo_path"], s_meta["full_name"], s_meta["roll_number"]
-                    )
+                    ref_b64 = DemoService._create_fallback_avatar(s_meta["full_name"], s_meta["roll_number"])
                     display_roll = s_meta["roll_number"]
                     display_name = s_meta["full_name"]
                     display_id = candidate.student_id
@@ -939,9 +701,7 @@ class DemoService:
 
         for s_id, s_meta in student_metadata.items():
             if is_authorized:
-                ref_b64 = DemoService._load_reference_photo_base64(
-                    s_meta["photo_path"], s_meta["full_name"], s_meta["roll_number"]
-                )
+                ref_b64 = DemoService._create_fallback_avatar(s_meta["full_name"], s_meta["roll_number"])
                 display_roll = s_meta["roll_number"]
                 display_name = s_meta["full_name"]
                 display_id = s_id
@@ -991,6 +751,7 @@ class DemoService:
         attendance_not_granted_list.sort(key=lambda s: s.roll_number)
 
         return DemoAnalysisResponse(
+            gallery_source="SYNTHETIC_FIXTURES" if settings.DEMO_SYNTHETIC_GALLERY else "EMPTY",
             total_detected_faces=len(extracted_faces),
             total_enrolled_students=len(student_metadata),
             present_count=len(attendance_granted_list),

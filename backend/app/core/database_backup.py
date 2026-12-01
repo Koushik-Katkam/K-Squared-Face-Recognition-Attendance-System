@@ -163,7 +163,6 @@ class DatabaseBackupManager:
                 pg_dump_bin,
                 "--format=custom",
                 "--no-owner",
-                "--no-acl",
                 "--file",
                 str(tmp_dump_path),
             ]
@@ -195,6 +194,8 @@ class DatabaseBackupManager:
         backup_path: Path,
         target_database_url: Optional[str] = None,
         verify_only: bool = False,
+        *,
+        restore_privileges: bool = False,
     ) -> Dict[str, Any]:
         """
         Decrypts an AES-256-GCM pg_dump archive and runs `pg_restore` into `target_database_url`
@@ -213,16 +214,14 @@ class DatabaseBackupManager:
         if hashlib.sha256(raw_dump).hexdigest() != pkg.get("plaintext_sha256"):
             raise ValueError("Decrypted pg_dump SHA-256 checksum mismatch")
 
-        with tempfile.NamedTemporaryFile(suffix=".dump", delete=False) as tmp:
-            tmp_dump_path = Path(tmp.name).resolve()
+        with tempfile.TemporaryDirectory(prefix="k2-restore-") as scratch:
+            tmp_dump_path = Path(scratch) / "archive.dump"
             tmp_dump_path.write_bytes(raw_dump)
-
-        try:
             if verify_only:
                 cmd = [pg_restore_bin, "--list", "--", str(tmp_dump_path)]
                 proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
                 if proc.returncode != 0:
-                    raise RuntimeError(f"pg_restore --list failed: {proc.stderr.strip()}")
+                    raise RuntimeError(f"pg_restore --list failed (exit {proc.returncode}).")
                 toc_entries = [l for l in proc.stdout.splitlines() if l.strip() and not l.startswith(";")]
                 return {
                     "status": "ARCHIVE_VERIFIED",
@@ -234,12 +233,32 @@ class DatabaseBackupManager:
                 raise ValueError("target_database_url is required when executing full pg_restore.")
 
             pg_env = self._build_safe_pg_env(target_database_url)
+            if pg_env["PGDATABASE"] in {"postgres", "template0", "template1"}:
+                raise ValueError("Restore requires an empty application database, not a maintenance database.")
+
+            # Require a fresh destination, including for legacy archives without source metadata.
+            psql_bin = shutil.which("psql")
+            if not psql_bin:
+                raise RuntimeError("psql is required to verify the restore target is empty.")
+            inspect_target = (
+                "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname <> 'public' "
+                "AND nspname <> 'information_schema' AND left(nspname, 3) <> 'pg_') OR "
+                "EXISTS (SELECT 1 FROM pg_depend WHERE refclassid = 'pg_namespace'::regclass "
+                "AND refobjid = 'public'::regnamespace)"
+            )
+            preflight = subprocess.run(
+                [psql_bin, "-XAtw", "--command", inspect_target],
+                env=pg_env, capture_output=True, text=True, check=False,
+            )
+            if preflight.returncode != 0 or preflight.stdout.strip() != "f":
+                raise ValueError("Restore target must be a verified empty application database.")
+
             cmd = [
                 pg_restore_bin,
-                "--clean",
-                "--if-exists",
+                "--single-transaction",
+                "--exit-on-error",
                 "--no-owner",
-                "--no-acl",
+                *([] if restore_privileges else ["--no-acl"]),
                 "--dbname",
                 pg_env["PGDATABASE"],
                 "--",
@@ -247,15 +266,13 @@ class DatabaseBackupManager:
             ]
             proc = subprocess.run(cmd, env=pg_env, capture_output=True, text=True, check=False)
             if proc.returncode != 0:
-                raise RuntimeError(f"pg_restore failed (exit {proc.returncode}): {proc.stderr.strip()}")
+                raise RuntimeError(f"pg_restore failed (exit {proc.returncode}); PostgreSQL aborted the restore transaction.")
             return {
                 "status": "POSTGRES_RESTORED",
                 "duration_ms": round((time.time() - start) * 1000, 2),
                 "integrity_verified": True,
+                "privileges_requested": restore_privileges,
             }
-        finally:
-            if tmp_dump_path.exists():
-                tmp_dump_path.unlink()
 
     # ------------------------------------------------------------------
     # Structured Snapshot Serialization (AES-256-GCM, Test & Export Helper)

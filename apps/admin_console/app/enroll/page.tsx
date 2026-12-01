@@ -9,9 +9,6 @@ import {
   AlertCircle,
   FileText,
   User,
-  Mail,
-  Building,
-  Calendar,
   Lock,
   ArrowRight,
   Info,
@@ -24,33 +21,15 @@ import {
   ShieldCheck,
   Database,
 } from "lucide-react";
-import { submitStudentEnrollment, EnrollmentSubmissionItem, getStoredUser } from "@/lib/api";
-import { getStoredAdminToken } from "@/lib/session";
-
-const DEPARTMENTS = [
-  { code: "CSE", name: "Computer Science & Engineering" },
-  { code: "ECE", name: "Electronics & Communication Engineering" },
-  { code: "EEE", name: "Electrical & Electronics Engineering" },
-  { code: "MECH", name: "Mechanical Engineering" },
-  { code: "CIVIL", name: "Civil Engineering" },
-  { code: "IT", name: "Information Technology" },
-  { code: "CSD", name: "Computer Science & Engineering (Data Science)" },
-];
-
-const ACADEMIC_YEARS = [
-  "2026-2030 (First Year)",
-  "2025-2029 (Second Year)",
-  "2024-2028 (3rd Year)",
-  "2023-2027 (Fourth Year)",
-];
+import { submitStudentEnrollment, EnrollmentSubmissionItem, getStoredUser, getStudentProfile } from "@/lib/api";
 
 export default function StudentEnrollmentPage() {
   const [rollNumber, setRollNumber] = useState("");
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
-  const [department, setDepartment] = useState("CSE");
-  const [academicYear, setAcademicYear] = useState(ACADEMIC_YEARS[0]);
-  const [sectionCohort, setSectionCohort] = useState("");
+  const [department, setDepartment] = useState("");
+  const [academicYear, setAcademicYear] = useState("");
+  const [accountLoaded, setAccountLoaded] = useState(false);
   const [consentAcknowledged, setConsentAcknowledged] = useState(false);
   const [isLoggedIn, setIsLoggedIn] = useState(false);
 
@@ -77,8 +56,20 @@ export default function StudentEnrollmentPage() {
 
   useEffect(() => {
     const user = getStoredUser();
-    const token = getStoredAdminToken();
-    setIsLoggedIn(!!(user || token));
+    let mounted = true;
+    getStudentProfile().then((profile) => {
+      if (!mounted) return;
+      if (profile) {
+        setRollNumber(profile.roll_number);
+        setFullName(profile.full_name);
+        setEmail(profile.institutional_email || user?.email || "");
+        setDepartment(profile.department_code);
+        setAcademicYear(profile.academic_year);
+      }
+      setIsLoggedIn(Boolean(profile));
+      setAccountLoaded(true);
+    });
+    return () => { mounted = false; };
   }, []);
 
   // Clean up camera stream on unmount
@@ -311,9 +302,6 @@ export default function StudentEnrollmentPage() {
       formData.append("institutional_email", email.trim().toLowerCase());
       formData.append("department", department);
       formData.append("academic_year", academicYear);
-      if (sectionCohort.trim()) {
-        formData.append("cohort_id", sectionCohort.trim());
-      }
       formData.append("consent_acknowledged", "true");
       formData.append("photo", photoFile);
 
@@ -334,15 +322,20 @@ export default function StudentEnrollmentPage() {
   };
 
   const handleReset = () => {
-    setRollNumber("");
-    setFullName("");
-    setEmail("");
-    setSectionCohort("");
     clearPhoto();
     setConsentAcknowledged(false);
     setSubmittedData(null);
     setErrorMessage(null);
   };
+
+  if (!accountLoaded) return <p role="status" className="p-8">Loading student profile…</p>;
+  if (!isLoggedIn) return (
+    <section className="mx-auto max-w-lg p-8">
+      <h1 className="text-xl font-semibold">Student biometric enrollment</h1>
+      <p className="my-4">Sign in with the institutional account linked to your student record. You can also use manual roll-call.</p>
+      <Link href="/login" className="underline">Sign in</Link>
+    </section>
+  );
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -366,11 +359,11 @@ export default function StudentEnrollmentPage() {
             {isLoggedIn ? (
               <div className="flex items-center space-x-2">
                 <Link
-                  href="/students"
+                  href="/student"
                   className="inline-flex items-center space-x-1.5 px-3 py-1.5 text-xs font-bold rounded-xl text-emerald-800 bg-emerald-100 border border-emerald-300 hover:bg-emerald-200 transition-all shadow-2xs"
                 >
                   <Database className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>Developer Database Control</span>
+                  <span>Student portal</span>
                 </Link>
                 <Link
                   href="/"
@@ -517,127 +510,11 @@ export default function StudentEnrollmentPage() {
             )}
 
             <form onSubmit={handleSubmit} className="space-y-6">
-              {/* Personal Identification Details */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-                {/* Roll Number */}
-                <div>
-                  <label htmlFor="rollNumber" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
-                    Roll Number / Student ID <span className="text-red-500">*</span>
-                  </label>
-                  <div className="relative">
-                    <User className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
-                    <input
-                      id="rollNumber"
-                      type="text"
-                      value={rollNumber}
-                      onChange={(e) => setRollNumber(e.target.value.toUpperCase())}
-                      placeholder="e.g., 00622501"
-                      className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm font-mono focus:outline-hidden focus:ring-2 focus:ring-institutional-navy focus:bg-white transition-all uppercase"
-                      required
-                    />
-                  </div>
-                  <p className="text-[11px] text-slate-500 mt-1">Official University Roll Number (8 alphanumeric characters).</p>
-                </div>
-
-                {/* Full Student Name */}
-                <div>
-                  <label htmlFor="fullName" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
-                    Full Legal Name <span className="text-red-500">*</span>
-                  </label>
-                  <input
-                    id="fullName"
-                    type="text"
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="e.g., Katkam Koushik"
-                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-institutional-navy focus:bg-white transition-all"
-                    required
-                  />
-                  <p className="text-[11px] text-slate-500 mt-1">As listed in the university admission register.</p>
-                </div>
-              </div>
-
-              {/* Email Address */}
-              <div>
-                <label htmlFor="email" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
-                  Institutional / Student Email <span className="text-red-500">*</span>
-                </label>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
-                  <input
-                    id="email"
-                    type="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="e.g., student@kucet.ac.in"
-                    className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-institutional-navy focus:bg-white transition-all"
-                    required
-                  />
-                </div>
-                <p className="text-[11px] text-slate-500 mt-1">Confirmation and review notifications will be sent here.</p>
-              </div>
-
-              {/* Academic Hierarchy */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
-                {/* Department */}
-                <div>
-                  <label htmlFor="department" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
-                    Academic Department <span className="text-red-500">*</span>
-                  </label>
-                  <div className="relative">
-                    <Building className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
-                    <select
-                      id="department"
-                      value={department}
-                      onChange={(e) => setDepartment(e.target.value)}
-                      className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-institutional-navy focus:bg-white transition-all"
-                    >
-                      {DEPARTMENTS.map((d) => (
-                        <option key={d.code} value={d.code}>
-                          {d.code} — {d.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Academic Year */}
-                <div>
-                  <label htmlFor="academicYear" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
-                    Academic Year / Batch <span className="text-red-500">*</span>
-                  </label>
-                  <div className="relative">
-                    <Calendar className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
-                    <select
-                      id="academicYear"
-                      value={academicYear}
-                      onChange={(e) => setAcademicYear(e.target.value)}
-                      className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-institutional-navy focus:bg-white transition-all"
-                    >
-                      {ACADEMIC_YEARS.map((y) => (
-                        <option key={y} value={y}>
-                          {y}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Section / Cohort */}
-                <div>
-                  <label htmlFor="sectionCohort" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-1.5">
-                    Section / Cohort ID (Optional)
-                  </label>
-                  <input
-                    id="sectionCohort"
-                    type="text"
-                    value={sectionCohort}
-                    onChange={(e) => setSectionCohort(e.target.value)}
-                    placeholder="e.g., Section A or Cohort UUID"
-                    className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm focus:outline-hidden focus:ring-2 focus:ring-institutional-navy focus:bg-white transition-all"
-                  />
-                </div>
-              </div>
+              <dl className="grid gap-4 sm:grid-cols-2">
+                {Object.entries({ Student: fullName, "Roll number": rollNumber, Email: email, Department: department, Cohort: academicYear }).map(([label, value]) => (
+                  <div key={label}><dt className="text-xs text-slate-600">{label}</dt><dd>{value}</dd></div>
+                ))}
+              </dl>
 
               {/* Photograph Section: Web Camera or Gallery Upload */}
               <div className="pt-2">

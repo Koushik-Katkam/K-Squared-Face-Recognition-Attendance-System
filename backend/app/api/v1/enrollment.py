@@ -6,7 +6,7 @@ Public route for student selfie registration + protected admin routes for verifi
 from pathlib import Path
 from typing import List, Optional
 from fastapi import APIRouter, Depends, Form, File, UploadFile, HTTPException, status
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db, get_current_user, get_optional_current_user, require_roles, get_correlation_id
@@ -30,7 +30,7 @@ router = APIRouter(prefix="/enrollment", tags=["Student Biometric Enrollment & L
 
 def _check_submission_department_access(db: Session, sub: EnrollmentSubmission, current_user: User) -> None:
     """Enforces strict department isolation on student enrollment review operations."""
-    if current_user.role in (UserRole.SUPER_ADMIN, UserRole.DEVELOPER):
+    if current_user.role == UserRole.SUPER_ADMIN:
         return
     if current_user.role in (UserRole.ADMIN, UserRole.FACULTY, UserRole.SUB_ADMIN):
         if not current_user.department_id:
@@ -41,12 +41,13 @@ def _check_submission_department_access(db: Session, sub: EnrollmentSubmission, 
         dept = db.get(Department, current_user.department_id)
         dept_code = dept.code.upper() if dept else ""
         sub_dept = (sub.department or "").upper()
-        is_same_dept = (sub_dept == dept_code) or (sub.cohort is not None and sub.cohort.department_id == current_user.department_id)
-        if not is_same_dept:
-            raise PermissionDeniedError(
-                message="Access denied: Cannot review or modify enrollment submissions from another department.",
-                reason_code="DEPARTMENT_ACCESS_RESTRICTED",
-            )
+        is_same_dept = (sub.cohort.department_id == current_user.department_id
+                        if sub.cohort is not None else bool(dept_code) and sub_dept == dept_code)
+        if is_same_dept:
+            return
+    raise PermissionDeniedError(
+        "Enrollment submission is outside the authorized department.", "DEPARTMENT_ACCESS_RESTRICTED",
+    )
 
 
 @router.post("/submit", response_model=ResponseEnvelope[EnrollmentSubmissionResponse], status_code=status.HTTP_201_CREATED)
@@ -59,11 +60,12 @@ def submit_student_enrollment(
     cohort_id: Optional[str] = Form(None),
     consent_acknowledged: bool = Form(...),
     photo: UploadFile = File(...),
+    current_user: User = Depends(require_roles([UserRole.STUDENT])),
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """
-    Public student endpoint: submits details and portrait for biometric attendance enrollment.
+    Linked student account submits details and portrait for biometric attendance enrollment.
     Enforces bounded streaming upload size, format decoding, EXIF stripping, and YuNet face verification.
     """
     file_bytes = read_upload_bounded(photo.file)
@@ -89,6 +91,7 @@ def submit_student_enrollment(
             data=create_data,
             file_bytes=file_bytes,
             mime_type=photo.content_type or "image/jpeg",
+            actor=current_user,
         )
         return ResponseEnvelope(
             data=EnrollmentSubmissionResponse.model_validate(sub),
@@ -166,11 +169,10 @@ def mobile_direct_enroll_student(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(ve),
         ) from ve
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Direct enrollment failed: {exc}",
-        ) from exc
+        raise HTTPException(status_code=500, detail="Direct enrollment failed.") from exc
 
 
 @router.get("/submissions", response_model=ResponseEnvelope[List[EnrollmentSubmissionResponse]])
@@ -231,13 +233,16 @@ def get_submission_photo(
     sub = EnrollmentService.get_submission_by_id(db, submission_id)
     _check_submission_department_access(db, sub, current_user)
 
-    if not sub.photo_storage_path:
+    if not sub.photo_storage_path or sub.photo_storage_path.startswith("[") or sub.status == EnrollmentSubmissionStatus.WITHDRAWN:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo file not found.")
 
     if sub.photo_storage_path.startswith("http://") or sub.photo_storage_path.startswith("https://"):
-        from app.services.storage_service import _validate_safe_remote_url
-        _validate_safe_remote_url(sub.photo_storage_path)
-        return RedirectResponse(url=sub.photo_storage_path, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+        from app.services.storage_service import CloudinaryStorageService
+        try:
+            data = CloudinaryStorageService.load_image_bytes(sub.photo_storage_path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=503, detail="Private portrait unavailable.") from exc
+        return Response(content=data, media_type=sub.photo_mime, headers={"Cache-Control": "private, no-store"})
 
     from app.core.config import settings
     storage_root = Path(settings.STORAGE_DIR).resolve()
@@ -249,7 +254,7 @@ def get_submission_photo(
     return FileResponse(
         path=photo_path,
         media_type=sub.photo_mime or "image/jpeg",
-        filename=f"{sub.roll_number}_portrait.jpg",
+        headers={"Cache-Control": "private, no-store"},
     )
 
 

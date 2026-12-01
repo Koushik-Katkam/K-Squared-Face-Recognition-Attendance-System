@@ -8,7 +8,6 @@ import '../../logic/session_provider.dart';
 import 'attendance_history_screen.dart';
 import 'capture_gallery_screen.dart';
 import 'class_pack_screen.dart';
-import 'developer_student_manager_screen.dart';
 import 'model_manager_screen.dart';
 import 'proposal_review_screen.dart';
 import 'secure_storage_recovery_screen.dart';
@@ -32,6 +31,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     Future.microtask(() async {
+      try {
+        await ref.read(sessionProvider.notifier).restoreDraft();
+      } catch (e) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      }
+      if (!mounted) return;
       final journal = ref.read(offlineSyncJournalProvider);
       _syncCoordinator = OfflineSyncCoordinator(
         journal: journal,
@@ -81,6 +86,33 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
     }
   }
 
+  Future<void> _startOffering(Map<String, dynamic> offering) async {
+    try {
+      await ref.read(sessionProvider.notifier).selectOffering(offering, register: false);
+      if (mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const SessionSetupScreen()));
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+    }
+  }
+
+  Future<void> _discardDraft() async {
+    final confirmed = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('Discard this local draft?'),
+      content: const Text('Saved photos and review edits on this device will be removed. Previously uploaded photos and queued commits remain on record.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Keep draft')),
+        TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Discard draft')),
+      ],
+    ));
+    if (confirmed == true && mounted) {
+      try {
+        await ref.read(sessionProvider.notifier).resetSession();
+      } catch (e) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -88,6 +120,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
     final journal = ref.watch(offlineSyncJournalProvider);
     final sessionState = ref.watch(sessionProvider);
     final auth = ref.watch(authProvider);
+    final accountPending = auth.userId == null
+        ? 0
+        : journal.getPendingMutationsForAccount(auth.userId!).length;
+    final failed = journal.getFailedMutationsForAccount(auth.userId ?? '');
     final facultyDisplayName = auth.email ?? 'Faculty Member';
     final facultyDisplayDesignation = 'Faculty & Academic Instructor';
     final facultyDisplayDept = auth.role != null ? '${auth.role} Access' : 'Department Faculty';
@@ -96,19 +132,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
       appBar: AppBar(
         title: const Text('KUCET Faculty Portal'),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.badge_outlined, color: AppTheme.accentGold),
-            tooltip: 'Student Directory & Profiles',
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => const DeveloperStudentManagerScreen(),
-                ),
-              );
-            },
-          ),
-          IconButton(
+          if (auth.role == 'ADMIN' || auth.role == 'SUPER_ADMIN')
+            IconButton(
             icon: const Icon(Icons.person_add_alt_1_rounded),
             tooltip: 'Direct Student Enrollment',
             onPressed: () {
@@ -257,84 +282,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
 
                 const SizedBox(height: 16),
 
-                // Student Directory & Profiles Card
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(16),
-                  decoration: BoxDecoration(
-                    color: AppTheme.accentGold.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: AppTheme.accentGold.withValues(alpha: 0.4), width: 1.5),
-                  ),
-                  child: Row(
-                    children: [
-                      CircleAvatar(
-                        radius: 24,
-                        backgroundColor: AppTheme.primaryNavy,
-                        child: const Icon(Icons.school_rounded, color: AppTheme.accentGold, size: 26),
-                      ),
-                      const SizedBox(width: 14),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                const Flexible(
-                                  child: Text(
-                                    'Class Directory & Student Profiles',
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5, color: AppTheme.primaryNavy),
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
-                                  decoration: BoxDecoration(
-                                    color: AppTheme.primaryNavy,
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  child: const Text(
-                                    'OFFLINE DB',
-                                    style: TextStyle(color: AppTheme.accentGold, fontSize: 9, fontWeight: FontWeight.bold),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 3),
-                            const Text(
-                              'Local SQLite Database & Cloud Sync · Manage student identities, portraits, and cohort records.',
-                              style: TextStyle(fontSize: 11.5, color: AppTheme.textMainLight),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton.icon(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: AppTheme.primaryNavy,
-                          foregroundColor: AppTheme.accentGold,
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                        ),
-                        icon: const Icon(Icons.tune_rounded, size: 16),
-                        label: const Text('Manage', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
-                        onPressed: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => const DeveloperStudentManagerScreen(),
-                            ),
-                          );
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 12),
-
-                // Student Direct Enrollment Quick Action Card
-                Container(
+                if (auth.role == 'ADMIN' || auth.role == 'SUPER_ADMIN')
+                  Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
@@ -565,6 +514,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                             ],
                           ),
                         ),
+                        IconButton(onPressed: _discardDraft, tooltip: 'Discard local draft', icon: const Icon(Icons.delete_outline)),
                         ElevatedButton(
                           style: ElevatedButton.styleFrom(
                             backgroundColor: Colors.indigo.shade700,
@@ -590,8 +540,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                   ),
                 ],
 
+                for (final mutation in failed)
+                  ListTile(
+                    leading: const Icon(Icons.report_problem_outlined),
+                    title: Text('Attendance needs review · ${mutation.sessionId}'),
+                    subtitle: Text(mutation.lastErrorMessage ?? 'Synchronization attempts exhausted.'),
+                  ),
+
                 // Offline Sync Pending / Retry Banner
-                if (journal.pendingCount > 0) ...[
+                if (accountPending > 0) ...[
                   const SizedBox(height: 16),
                   Container(
                     width: double.infinity,
@@ -616,7 +573,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '${journal.pendingCount} Pending Offline Mutation(s)',
+                                '$accountPending Pending Offline Mutation(s)',
                                 style: TextStyle(
                                   fontWeight: FontWeight.bold,
                                   color: Colors.amber.shade900,
@@ -644,7 +601,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                                   content: Text(
                                     count > 0
                                         ? 'Synchronized $count mutation(s) with control plane.'
-                                        : 'Server unreachable. Changes remain queued in journal.',
+                                        : 'No new receipt. Check pending items or review the session.',
                                   ),
                                 ),
                               );
@@ -703,6 +660,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                               ],
                             ),
                           ),
+                          if (!isCancelled && statusStr != 'SUBSTITUTED_OUT')
+                            IconButton(tooltip: 'Start this scheduled session',
+                              onPressed: () => _startOffering({...slot, 'name': slot['subject_name'], 'code': slot['subject_code']}),
+                              icon: const Icon(Icons.play_arrow)),
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                             decoration: BoxDecoration(
@@ -919,7 +880,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                                           const Icon(Icons.people_outline, size: 18, color: AppTheme.textMutedLight),
                                           const SizedBox(width: 6),
                                           Text(
-                                            '${offering['enrolledCount'] ?? 42} Enrolled Students',
+                                            '${offering['enrolledCount'] ?? offering['enrolled_count'] ?? '—'} Enrolled Students',
                                             style: theme.textTheme.bodyMedium,
                                           ),
                                         ],
@@ -927,15 +888,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                                       ElevatedButton.icon(
                                         icon: const Icon(Icons.camera_alt_outlined, size: 18),
                                         label: const Text('Start Session'),
-                                        onPressed: () {
-                                          ref.read(sessionProvider.notifier).selectOffering(offering);
-                                          Navigator.push(
-                                            context,
-                                            MaterialPageRoute(
-                                              builder: (_) => const SessionSetupScreen(),
-                                            ),
-                                          );
-                                        },
+                                        onPressed: () => _startOffering(offering),
                                       ),
                                     ],
                                   ),

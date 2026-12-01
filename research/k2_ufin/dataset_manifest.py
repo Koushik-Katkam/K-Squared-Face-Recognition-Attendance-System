@@ -4,11 +4,12 @@ Produces reproducible dataset manifests with file SHA-256 digests and 64-bit dHa
 perceptual hashes to detect cross-identity or train/val near-duplicate leaks before training.
 """
 
+from collections import defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List
 from PIL import Image
 
 
@@ -37,6 +38,40 @@ def hamming_distance(a: int, b: int) -> int:
     return (a ^ b).bit_count()
 
 
+class NearDuplicateIndex:
+    """Exact Hamming-radius lookup: at least one of radius+1 disjoint chunks must match."""
+    def __init__(self, radius=4):
+        if not 0 <= radius <= 64:
+            raise ValueError("dHash radius must be in [0,64]")
+        self.radius = radius
+        self.hashes = []
+        self.buckets = defaultdict(list)
+        # With wide radii a linear scan costs less than mostly occupied tiny buckets.
+        count = radius + 1 if radius < 8 else 0
+        self.chunks = [(start, (1 << (end-start))-1)
+                       for start, end in ((64*i//count, 64*(i+1)//count) for i in range(count))]
+
+    def keys(self, value):
+        for start, mask in self.chunks:
+            yield start, (value >> start) & mask
+
+    def matches(self, value):
+        if self.chunks:
+            candidates = sorted({i for key in self.keys(value) for i in self.buckets.get(key, ())})
+        else:
+            candidates = range(len(self.hashes))
+        for i in candidates:
+            distance = hamming_distance(self.hashes[i], value)
+            if distance <= self.radius:
+                yield i, distance
+
+    def add(self, value):
+        index = len(self.hashes)
+        self.hashes.append(value)
+        for key in self.keys(value):
+            self.buckets[key].append(index)
+
+
 def build_dataset_manifest(
     dataset_root: str | Path,
     near_dup_hamming_threshold: int = 4,
@@ -49,7 +84,7 @@ def build_dataset_manifest(
     valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
     records: List[Dict] = []
     sha_seen: Dict[str, str] = {}
-    dhash_list: List[Tuple[str, str, int]] = []
+    hash_index = NearDuplicateIndex(near_dup_hamming_threshold)
     exact_duplicates: List[Dict] = []
     near_duplicates: List[Dict] = []
 
@@ -68,18 +103,17 @@ def build_dataset_manifest(
             else:
                 sha_seen[sha] = rel
 
-            for prev_id, prev_rel, prev_dh in dhash_list:
-                dist = hamming_distance(dh, prev_dh)
-                if dist <= near_dup_hamming_threshold:
-                    near_duplicates.append({
-                        "file_a": prev_rel,
-                        "identity_a": prev_id,
-                        "file_b": rel,
-                        "identity_b": identity,
-                        "hamming_distance": dist,
-                    })
+            for index, distance in hash_index.matches(dh):
+                previous = records[index]
+                near_duplicates.append({
+                    "file_a": previous["relative_path"],
+                    "identity_a": previous["identity"],
+                    "file_b": rel,
+                    "identity_b": identity,
+                    "hamming_distance": distance,
+                })
 
-            dhash_list.append((identity, rel, dh))
+            hash_index.add(dh)
             records.append({
                 "identity": identity,
                 "relative_path": rel,

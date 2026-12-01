@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import hmac
 import json
+import uuid
 from sqlalchemy import select, and_, func
 from sqlalchemy.orm import selectinload, Session
 from app.core.config import settings
@@ -19,7 +20,7 @@ from app.core.errors import (
 )
 from app.domain.enums import SessionState, UnitStatus, AuditAction, AttendanceStatus, UserRole
 from app.domain.models.academic import User, Faculty
-from app.domain.models.session import AttendanceSession, AttendanceUnit, RosterSnapshot
+from app.domain.models.session import AttendanceSession, AttendanceUnit, RosterSnapshot, SnapshotStudentItem
 from app.domain.models.attendance import AttendanceRecord
 from app.domain.models.audit import CommitReceipt, AuditEvent
 from app.schemas.attendance import (
@@ -96,6 +97,23 @@ class CommitService:
         6. Issues durable cryptographically anchored receipt.
         7. Emits append-only audit event.
         """
+        decisions = sorted(
+            (decision.model_dump(mode="json") for decision in request.decisions),
+            key=lambda decision: (decision["student_id"], decision["unit_index"]),
+        )
+        request_hash = hashlib.sha256(json.dumps({
+            "conducted_units": request.conducted_unit_indices,
+            "decisions": decisions,
+        }, sort_keys=True).encode("utf-8")).hexdigest()
+
+        # Serialize callers before the first receipt lookup. Concurrent retries
+        # then observe the committed receipt in PostgreSQL READ COMMITTED.
+        if db.get_bind().dialect.name == "postgresql":
+            db.execute(select(func.pg_advisory_xact_lock(16309, func.hashtext(request.idempotency_key))))
+        db.execute(select(AttendanceSession.id).where(
+            AttendanceSession.id == session_id
+        ).with_for_update())
+
         # 1. Idempotency Check
         receipt_stmt = select(CommitReceipt).where(
             CommitReceipt.idempotency_key == request.idempotency_key
@@ -115,7 +133,18 @@ class CommitService:
                     message="Only the conducting faculty member may access this commit receipt.",
                     reason_code="FACULTY_MISMATCH",
                 )
-            return existing_receipt  # Return original durable receipt safely
+            commit_event = db.scalar(select(AuditEvent).where(
+                AuditEvent.session_id == session_id,
+                AuditEvent.action == AuditAction.ATTENDANCE_COMMITTED,
+            ).limit(1))
+            recorded_hash = ((commit_event.after_state or {}).get("request_hash")
+                             if commit_event else None)
+            if existing_receipt.receipt_version != 1 or (recorded_hash and recorded_hash != request_hash):
+                raise IdempotencyConflictError(
+                    key=request.idempotency_key,
+                    message="Idempotency key was previously used with a different attendance request.",
+                )
+            return existing_receipt
 
         # 2. Fetch session and validate faculty ownership for new commit
         session_stmt = (
@@ -125,6 +154,7 @@ class CommitService:
                 selectinload(AttendanceSession.snapshot).selectinload(RosterSnapshot.items),
             )
             .where(AttendanceSession.id == session_id)
+            .execution_options(populate_existing=True)
         )
         session = db.execute(session_stmt).scalar_one_or_none()
         if not session:
@@ -143,7 +173,14 @@ class CommitService:
             offering_id=session.offering_id,
             class_group_id=session.class_group_id,
             check_date=session.session_date,
+            slot_id=session.slot_id,
         )
+
+        AcademicService.require_open_term(db, session.offering_id)
+
+        if session.slot_id:
+            from app.services.session_service import SessionService
+            SessionService.resolve_scheduled_slot(db, faculty_id, session.offering_id, session.session_date, session.slot_id)
 
         # 3. State Machine Guardrail
         current_state_str = session.state.value if hasattr(session.state, "value") else str(session.state)
@@ -288,7 +325,7 @@ class CommitService:
             action=AuditAction.ATTENDANCE_COMMITTED,
             reason="Faculty explicitly confirmed and committed instructional unit attendance.",
             before_state={"state": SessionState.IN_REVIEW.value},
-            after_state={"state": SessionState.FINALIZED.value, "receipt_hash": receipt_hash},
+            after_state={"state": SessionState.FINALIZED.value, "receipt_hash": receipt_hash, "request_hash": request_hash},
             correlation_id=correlation_id,
         )
         db.add(audit)
@@ -385,10 +422,13 @@ class CommitService:
             select(AttendanceSession)
             .options(selectinload(AttendanceSession.units))
             .where(AttendanceSession.id == session_id)
+            .with_for_update()
         )
         session = db.execute(session_stmt).scalar_one_or_none()
         if not session:
             raise ResourceNotFoundError(resource="AttendanceSession", identifier=session_id)
+
+        from app.services.academic_service import AcademicService
 
         # 1. Authorization Guard
         if user.role not in (UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER):
@@ -400,14 +440,16 @@ class CommitService:
                     message="Only the conducting faculty member or an administrator may apply attendance corrections.",
                     reason_code="FACULTY_MISMATCH",
                 )
-            from app.services.academic_service import AcademicService
             AcademicService.verify_faculty_assignment(
                 db=db,
                 faculty_id=faculty.id,
                 offering_id=session.offering_id,
                 class_group_id=session.class_group_id,
                 check_date=session.session_date,
+                slot_id=session.slot_id,
             )
+
+        AcademicService.require_open_term(db, session.offering_id)
 
         # 2. State Guard
         curr_state_val = session.state.value if hasattr(session.state, "value") else str(session.state)
@@ -453,6 +495,7 @@ class CommitService:
         action = AuditAction.POST_COMMIT_OVERRIDE if action_type == "OVERRIDE" else AuditAction.APPEAL_PROCESSED
 
         # 5. Mutate record with audit lineage
+        previous_reason_code = record.reason_code
         record.status = request.new_status
         record.finalized_by_user_id = user.id
         record.reason_code = f"AUDIT_{action_type}"
@@ -467,65 +510,27 @@ class CommitService:
             session_id=session_id,
             actor_id=user.id,
             action=action,
-            reason=f"[{action_type}] {request.reason}" + (f" (Ref: {request.reference_document})" if request.reference_document else ""),
-            before_state={"status": prev_val, "reason_code": "FACULTY_COMMIT"},
-            after_state={"status": new_val, "reference_document": request.reference_document},
+            reason=f"[{action_type}] {request.reason}"[:255],
+            before_state={"status": prev_val, "reason_code": previous_reason_code},
+            after_state={
+                "status": new_val,
+                "reason_code": record.reason_code,
+                "reason": request.reason,
+                "reference_document": request.reference_document,
+                "student_id": record.student_id,
+                "unit_id": record.unit_id,
+            },
             correlation_id=correlation_id,
             timestamp=now,
         )
-        db.add(audit_event)
         db.flush()
 
-        # 7. Preserve existing CommitReceipt immutably and issue signed versioned correction receipt (NEW-58)
-        latest_receipt_stmt = (
-            select(CommitReceipt)
-            .where(CommitReceipt.session_id == session_id)
-            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
-            .limit(1)
-        )
-        latest_receipt = db.execute(latest_receipt_stmt).scalar_one_or_none()
-        if latest_receipt:
-            new_present = latest_receipt.total_present_records
-            new_absent = latest_receipt.total_absent_records
-            if previous_status == AttendanceStatus.PRESENT_CONFIRMED:
-                new_present = max(0, new_present - 1)
-            elif previous_status == AttendanceStatus.ABSENT_CONFIRMED:
-                new_absent = max(0, new_absent - 1)
+        receipt_id = CommitService.issue_correction_receipt(db, session_id, user.id, now)
+        if receipt_id:
+            audit_event.after_state = {**audit_event.after_state, "receipt_id": receipt_id}
 
-            if request.new_status == AttendanceStatus.PRESENT_CONFIRMED:
-                new_present += 1
-            elif request.new_status == AttendanceStatus.ABSENT_CONFIRMED:
-                new_absent += 1
-
-            next_version = (latest_receipt.receipt_version or 1) + 1
-            correction_key = f"{latest_receipt.idempotency_key.split('#v')[0]}#v{next_version}"
-            correction_payload = CommitService.compute_receipt_payload(
-                session_id=session_id,
-                idempotency_key=correction_key,
-                user_id=user.id,
-                total_conducted=latest_receipt.total_conducted_units,
-                total_present=new_present,
-                total_absent=new_absent,
-                committed_at=now,
-                receipt_version=next_version,
-                parent_receipt_id=latest_receipt.id,
-            )
-            correction_receipt = CommitReceipt(
-                session_id=session_id,
-                idempotency_key=correction_key,
-                committed_by_user_id=user.id,
-                total_conducted_units=latest_receipt.total_conducted_units,
-                total_present_records=new_present,
-                total_absent_records=new_absent,
-                receipt_hash=CommitService.compute_receipt_signature(correction_payload),
-                receipt_version=next_version,
-                parent_receipt_id=latest_receipt.id,
-                model_version=latest_receipt.model_version,
-                calibration_threshold=latest_receipt.calibration_threshold,
-                committed_at=now,
-            )
-            db.add(correction_receipt)
-            db.flush()
+        db.add(audit_event)
+        db.flush()
 
         broadcaster.publish_sync(
             EventMessage(
@@ -553,6 +558,57 @@ class CommitService:
             audit_event_id=audit_event.id,
             updated_at=now,
         )
+
+    @staticmethod
+    def issue_correction_receipt(db: Session, session_id: str, actor_id: str, now: datetime) -> str | None:
+        """Issue a signed successor after locking the session and updating its ledger."""
+        db.flush()
+        latest_receipt_stmt = (
+            select(CommitReceipt)
+            .where(CommitReceipt.session_id == session_id)
+            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
+            .limit(1)
+        )
+        latest_receipt = db.execute(latest_receipt_stmt).scalar_one_or_none()
+        if latest_receipt is None:
+            return None
+        counts = dict(db.execute(
+            select(AttendanceRecord.status, func.count(AttendanceRecord.id))
+            .where(AttendanceRecord.session_id == session_id)
+            .group_by(AttendanceRecord.status)
+        ).all())
+        new_present = counts.get(AttendanceStatus.PRESENT_CONFIRMED, 0)
+        new_absent = counts.get(AttendanceStatus.ABSENT_CONFIRMED, 0)
+        next_version = (latest_receipt.receipt_version or 1) + 1
+        correction_key = f"correction-{uuid.uuid4()}"
+        correction_payload = CommitService.compute_receipt_payload(
+            session_id=session_id,
+            idempotency_key=correction_key,
+            user_id=actor_id,
+            total_conducted=latest_receipt.total_conducted_units,
+            total_present=new_present,
+            total_absent=new_absent,
+            committed_at=now,
+            receipt_version=next_version,
+            parent_receipt_id=latest_receipt.id,
+        )
+        correction_receipt = CommitReceipt(
+            session_id=session_id,
+            idempotency_key=correction_key,
+            committed_by_user_id=actor_id,
+            total_conducted_units=latest_receipt.total_conducted_units,
+            total_present_records=new_present,
+            total_absent_records=new_absent,
+            receipt_hash=CommitService.compute_receipt_signature(correction_payload),
+            receipt_version=next_version,
+            parent_receipt_id=latest_receipt.id,
+            model_version=latest_receipt.model_version,
+            calibration_threshold=latest_receipt.calibration_threshold,
+            committed_at=now,
+        )
+        db.add(correction_receipt)
+        db.flush()
+        return correction_receipt.id
 
     @staticmethod
     def verify_session_receipt(
@@ -602,23 +658,32 @@ class CommitService:
         expected_hmac = CommitService.compute_receipt_signature(payload)
         signature_verified = hmac.compare_digest(receipt.receipt_hash or "", expected_hmac)
 
-        # 2. Check ledger consistency against actual database rows
-        present_count = db.execute(
-            select(func.count(AttendanceRecord.id)).where(
-                AttendanceRecord.session_id == session_id,
-                AttendanceRecord.status == AttendanceStatus.PRESENT_CONFIRMED,
+        # A complete ledger has exactly one allowed status for each roster
+        # member in each conducted unit, including excused decisions.
+        students = set(db.scalars(
+            select(SnapshotStudentItem.student_id)
+            .join(RosterSnapshot, SnapshotStudentItem.snapshot_id == RosterSnapshot.id)
+            .where(RosterSnapshot.session_id == session_id)
+        ))
+        units = set(db.scalars(
+            select(AttendanceUnit.id).where(
+                AttendanceUnit.session_id == session_id, AttendanceUnit.is_conducted.is_(True),
             )
-        ).scalar() or 0
-
-        absent_count = db.execute(
-            select(func.count(AttendanceRecord.id)).where(
-                AttendanceRecord.session_id == session_id,
-                AttendanceRecord.status == AttendanceStatus.ABSENT_CONFIRMED,
-            )
-        ).scalar() or 0
-
+        ))
+        ledger = db.execute(select(
+            AttendanceRecord.unit_id, AttendanceRecord.student_id, AttendanceRecord.status,
+        ).where(AttendanceRecord.session_id == session_id)).all()
+        allowed_statuses = set(AttendanceStatus)
         ledger_matched = (
-            present_count == receipt.total_present_records and absent_count == receipt.total_absent_records
+            bool(students and units)
+            and len(units) == receipt.total_conducted_units
+            and len(ledger) == len(students) * len(units)
+            and all(unit in units and student in students and status in allowed_statuses
+                    for unit, student, status in ledger)
+            and sum(status == AttendanceStatus.PRESENT_CONFIRMED for _, _, status in ledger)
+                == receipt.total_present_records
+            and sum(status == AttendanceStatus.ABSENT_CONFIRMED for _, _, status in ledger)
+                == receipt.total_absent_records
         )
 
         return ReceiptVerificationResponse(

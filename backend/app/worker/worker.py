@@ -8,6 +8,7 @@ import io
 import logging
 import os
 import time
+import threading
 from typing import Dict, List
 import numpy as np
 import cv2
@@ -84,31 +85,32 @@ class VisionWorker:
         processed_count = 0
 
         for job in jobs:
+            job_id, lease_token = job.id, job.lease_token
             try:
-                self.process_job(db, job)
+                with db.begin_nested():
+                    self.process_job(db, job, lease_token)
                 processed_count += 1
             except Exception as e:
                 try:
                     QueueService.record_job_failure(
                         db,
-                        job.id,
+                        job_id,
                         error_message=str(e),
                         retryable=True,
                         worker_id=self.worker_id,
-                        lease_token=job.lease_token,
+                        lease_token=lease_token,
                     )
                 except ValueError as fence_exc:
                     logger.warning("Skipping failure record for fenced job %s: %s", job.id, fence_exc)
 
         return processed_count
 
-    def process_job(self, db: Session, job: VisionJob):
+    def process_job(self, db: Session, job: VisionJob, lease_token: str):
         """Processes a single vision job through the fenced state machine pipeline."""
-        QueueService.assert_active_lease(db, job.id, self.worker_id, lease_token=job.lease_token)
-        self.execute_job(db, job)
-        QueueService.complete_job(db, job.id, self.worker_id, success=True, lease_token=job.lease_token)
+        self.execute_job(db, job, lease_token)
+        QueueService.complete_job(db, job.id, self.worker_id, success=True, lease_token=lease_token)
 
-    def execute_job(self, db: Session, job: VisionJob):
+    def execute_job(self, db: Session, job: VisionJob, lease_token: str):
         """Executes full pipeline for one classroom frame."""
         frame = db.get(Frame, job.frame_id)
         if not frame:
@@ -137,14 +139,22 @@ class VisionWorker:
         pad_thresh = policy.pad_threshold if policy else 0.85
 
         # Fetch enrolled profile vectors for eligible students (BIO-01: strict namespace & dimension invariant)
+        from app.services.consent_service import consenting_students, lock_consent_revisions
         profiles_stmt = select(EnrollmentProfile).where(
+            EnrollmentProfile.student_id.in_(consenting_students()),
+            EnrollmentProfile.model_artifact_id == self.recognizer.model_hash,
             EnrollmentProfile.student_id.in_(eligible_student_ids),
             EnrollmentProfile.is_active == True,
             EnrollmentProfile.embedding_dimension == self.recognizer.embedding_dim,
             EnrollmentProfile.embedding_namespace == self.recognizer.namespace,
         )
         profiles = list(db.execute(profiles_stmt).scalars().all())
-        roster_gallery: Dict[str, List[float]] = {p.student_id: p.vector_data for p in profiles}
+        profile_by_student = {profile.student_id: profile for profile in profiles}
+        roster_gallery: Dict[str, List[float]] = {
+            student_id: profile.vector_data for student_id, profile in profile_by_student.items()
+        }
+
+        prepared_roster = RecognizerAdapter.prepare_roster(roster_gallery)
 
         # 2. Open frame image from Cloudinary or shared storage
         try:
@@ -155,6 +165,7 @@ class VisionWorker:
                 f"Frame image not found at storage path: {frame.storage_path}. Error: {e}"
             )
 
+        evidence = []
         with trace_observation(
             "process-classroom-frame",
             as_type="span",
@@ -223,7 +234,7 @@ class VisionWorker:
                             state_counts[EvidenceState.INSUFFICIENT_EVIDENCE.value] = (
                                 state_counts.get(EvidenceState.INSUFFICIENT_EVIDENCE.value, 0) + 1
                             )
-                            db.add(
+                            evidence.append(
                                 FaceEvidence(
                                     frame_id=frame.id,
                                     box_x1=det.box[0],
@@ -294,7 +305,7 @@ class VisionWorker:
                             eff_match_thresh = (match_thresh + 0.02) if (0 < face_w < 50) else match_thresh
                             candidate = self.recognizer.search_exact_roster(
                                 query_vector=emb.vector,
-                                enrolled_profiles=roster_gallery,
+                                enrolled_profiles=prepared_roster,
                                 match_threshold=eff_match_thresh,
                                 margin_threshold=margin_thresh,
                             )
@@ -328,7 +339,7 @@ class VisionWorker:
                                     else (EvidenceState.SECURITY_UNCERTAIN if sec.status == "UNCERTAIN" else EvidenceState.PIPELINE_ERROR)
                                 )
                                 state_counts[pad_state.value] = state_counts.get(pad_state.value, 0) + 1
-                                db.add(
+                                evidence.append(
                                     FaceEvidence(
                                         frame_id=frame.id,
                                         box_x1=det.box[0],
@@ -356,7 +367,7 @@ class VisionWorker:
                                 state = EvidenceState.UNKNOWN
                             state_counts[state.value] = state_counts.get(state.value, 0) + 1
 
-                            db.add(
+                            evidence.append(
                                 FaceEvidence(
                                     frame_id=frame.id,
                                     box_x1=det.box[0],
@@ -385,10 +396,37 @@ class VisionWorker:
                 )
 
         # 10. Re-verify active worker lease fence before persisting evidence or updating frame/session state (NEW-57)
-        if job.status in (JobState.LEASED, JobState.RUNNING, "LEASED", "RUNNING") or job.lease_token is not None:
-            QueueService.assert_active_lease(db, job.id, self.worker_id, lease_token=job.lease_token)
+        QueueService.assert_active_lease(db, job.id, self.worker_id, lease_token=lease_token)
 
-        # 11. Update frame and session status
+        # A consent revision may have changed while the model was running.
+        candidate_ids = {face.candidate_student_id for face in evidence if face.candidate_student_id}
+        if candidate_ids:
+            lock_consent_revisions(db, candidate_ids, exclusive=False)
+            consulted_profiles = {
+                profile_by_student[student_id].id for student_id in candidate_ids
+                if student_id in profile_by_student
+            }
+            still_granted = set(db.scalars(
+                profiles_stmt.with_only_columns(EnrollmentProfile.student_id)
+                .where(EnrollmentProfile.id.in_(consulted_profiles))
+            ))
+            for face in evidence:
+                if face.candidate_student_id and face.candidate_student_id not in still_granted:
+                    face.candidate_student_id = None
+                    face.similarity_score = None
+                    face.score_margin = None
+                    if face.evidence_state in (EvidenceState.CANDIDATE, EvidenceState.REVIEW):
+                        face.evidence_state = EvidenceState.UNKNOWN
+                        face.reason_code = "BIOMETRIC_CONSENT_WITHDRAWN"
+
+        db.add_all(evidence)
+
+        # Serialize the final frame count so simultaneous completions cannot each
+        # see the other as pending and leave a finished session in PROCESSING.
+        session = db.scalars(
+            select(AttendanceSession).where(AttendanceSession.id == session.id)
+            .with_for_update().execution_options(populate_existing=True)
+        ).one()
         frame.status = "PROCESSED"
 
         # R14: Verify batch completion: check if other sweep frames remain pending for this session
@@ -411,7 +449,51 @@ class VisionWorker:
             if session.state in [SessionState.ROSTER_FROZEN, SessionState.CAPTURING]:
                 session.state = SessionState.PROCESSING
 
+        from app.schemas.events import EventMessage, RealtimeEventType
+        from app.services.event_broadcaster import broadcaster
+
+        broadcaster.publish_sync(EventMessage(
+            channel=f"session:{session.id}",
+            event_type=RealtimeEventType.FRAME_PROCESSED,
+            payload={"frame_id": frame.id, "session_id": session.id, "state": session.state},
+        ), db=db)
         db.flush()
+
+    def process_committed_claim(self, db, job, token, session_factory, *, renewal_interval=None):
+        """Renew a committed claim in its own DB session while inference uses the original one."""
+        from app.core.config import settings
+        from app.core.database import set_rls_session_context
+
+        done = threading.Event()
+        job_id = job.id
+        interval = renewal_interval or min(10.0, settings.JOB_LEASE_TIMEOUT_SECONDS / 3)
+
+        def renew():
+            while not done.wait(interval):
+                try:
+                    with session_factory() as lease_db:
+                        set_rls_session_context(lease_db, user_id=self.worker_id, role="WORKER")
+                        if not QueueService.heartbeat(lease_db, job_id, self.worker_id, token):
+                            return
+                        self.record_heartbeat(lease_db, status="ACTIVE")
+                        lease_db.commit()
+                except SQLAlchemyError:
+                    # Final publication still checks this exact, unexpired claim.
+                    logger.warning("Could not renew worker claim for job %s", job_id)
+
+        thread = threading.Thread(target=renew, name="vision-lease-renewal", daemon=True)
+        thread.start()
+        try:
+            self.process_job(db, job, token)
+            self.record_heartbeat(db, status="ACTIVE", processed_delta=1)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            # Release result locks before joining a heartbeat waiting on the same row.
+            done.set()
+            thread.join()
 
 
 def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float = 2.0):
@@ -456,14 +538,8 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
 
     while running:
         db = SessionLocal()
-        set_rls_session_context(
-            db,
-            user_id=worker_id,
-            role="WORKER",
-            department_id="",
-            bypass_rls=False,
-        )
         try:
+            set_rls_session_context(db, user_id=worker_id, role="WORKER")
             worker.record_heartbeat(db, status="ACTIVE")
             db.commit()
 
@@ -476,7 +552,7 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                     from app.domain.models.academic import User
 
                     sys_admin = db.execute(
-                        select(User).where(User.role.in_([UserRole.SUPER_ADMIN, UserRole.DEVELOPER]))
+                        select(User).where(User.role == UserRole.SUPER_ADMIN)
                     ).scalars().first()
                     if sys_admin is not None:
                         purge_res = GovernanceService.purge_raw_frames(
@@ -520,19 +596,18 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
             if reaped > 0:
                 db.commit()
 
-            claimed_jobs = QueueService.claim_jobs(db, worker_id=worker_id, limit=5)
+            claimed_jobs = QueueService.claim_jobs(db, worker_id=worker_id, limit=1)
             if claimed_jobs:
+                claims = [(job, job.id, job.lease_token) for job in claimed_jobs]
                 db.commit()
                 from app.core.slo import slo_registry
-                for job in claimed_jobs:
+                for job, job_id, lease_token in claims:
                     if not running:
                         break
-                    logger.info(f"Processing vision job {job.id} (type={job.job_type.value}, frame={job.frame_id})...")
+                    logger.info(f"Processing vision job {job.id} (type={job.job_type}, frame={job.frame_id})...")
                     t_job_start = time.monotonic()
                     try:
-                        worker.process_job(db, job)
-                        worker.record_heartbeat(db, status="ACTIVE", processed_delta=1)
-                        db.commit()
+                        worker.process_committed_claim(db, job, lease_token, SessionLocal)
                         elapsed_ms = (time.monotonic() - t_job_start) * 1000.0
                         slo_registry.record_event("sweep_latency_p95", is_bad=(elapsed_ms > 2500.0))
                         logger.info(f"Job {job.id} SUCCEEDED in {elapsed_ms:.1f}ms.")
@@ -544,11 +619,11 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                         try:
                             QueueService.record_job_failure(
                                 db,
-                                job.id,
+                                job_id,
                                 str(exc),
                                 retryable=True,
                                 worker_id=worker_id,
-                                lease_token=job.lease_token,
+                                lease_token=lease_token,
                             )
                             db.commit()
                         except ValueError as fence_exc:
@@ -556,6 +631,7 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
                             logger.warning("Skipping failure update for fenced job %s: %s", job.id, fence_exc)
                 flush_langfuse()
             else:
+                db.rollback()
                 time.sleep(poll_interval_seconds)
         except Exception as exc:
             db.rollback()
@@ -569,14 +645,8 @@ def run_worker_loop(worker_id: str | None = None, poll_interval_seconds: float =
 
     # Mark worker stopped cleanly on shutdown
     stop_db = SessionLocal()
-    set_rls_session_context(
-        stop_db,
-        user_id=worker_id,
-        role="WORKER",
-        department_id="",
-        bypass_rls=False,
-    )
     try:
+        set_rls_session_context(stop_db, user_id=worker_id, role="WORKER")
         worker.record_heartbeat(stop_db, status="STOPPED")
         stop_db.commit()
     except SQLAlchemyError as stop_exc:

@@ -3,11 +3,12 @@ K² FRS — Typed Environment Configuration and Secret Boundaries.
 Adheres to Pydantic V2 and Clean Architecture principles.
 """
 
+import base64
 from pathlib import Path
 import tempfile
 from typing import List, Literal, Optional
 from urllib.parse import urlsplit, urlunsplit
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _default_db_path = Path(tempfile.gettempdir()) / "frs_dev.db"
@@ -35,6 +36,7 @@ class Settings(BaseSettings):
     ENVIRONMENT: Literal["development", "staging", "production", "test"] = "development"
     DEBUG: bool = False
     API_V1_STR: str = "/api/v1"
+    DEMO_SYNTHETIC_GALLERY: bool = False
     DEMO_ENABLED: bool = Field(
         default=True,
         description="Enable demo routes. Disabled by default in production; enabled only for dev/test",
@@ -62,7 +64,11 @@ class Settings(BaseSettings):
         description="Cryptographic secret key for signing JWT tokens",
     )
     ALGORITHM: str = "HS256"
+    JWT_AUDIENCE: str = "frs-control-plane"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    AUTH_SESSION_MAX_HOURS: int = Field(default=168, ge=1)
+    AUTH_MFA_ENCRYPTION_KEY: SecretStr = SecretStr("")
+    AUTH_REQUIRE_PRIVILEGED_MFA: bool = False
 
     # Persistence Store (Authoritative PostgreSQL in production; SQLite in dev/test)
     DATABASE_URL: str = Field(
@@ -72,6 +78,8 @@ class Settings(BaseSettings):
     DATABASE_POOL_SIZE: int = 20
     DATABASE_MAX_OVERFLOW: int = 10
     DATABASE_TIMEOUT_SECONDS: int = 30
+    DATABASE_CONNECT_TIMEOUT_SECONDS: int = Field(default=5, ge=1)
+    DATABASE_STATEMENT_TIMEOUT_MS: int = Field(default=60_000, ge=0)
     DATABASE_POOL_RECYCLE: int = 1800
     DATABASE_POOL_PRE_PING: bool = True
 
@@ -184,7 +192,15 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_boundaries(self):
-        """Enforce production/staging security constraints: disable demo routes and scrub dev tunnels/loopbacks."""
+        """Validate deployment security settings before starting the API."""
+        mfa_key = self.AUTH_MFA_ENCRYPTION_KEY.get_secret_value()
+        if mfa_key or self.AUTH_REQUIRE_PRIVILEGED_MFA:
+            try:
+                key_bytes = base64.b64decode(mfa_key, altchars=b"-_", validate=True)
+            except ValueError as exc:
+                raise ValueError("AUTH_MFA_ENCRYPTION_KEY must encode 32 bytes using URL-safe base64.") from exc
+            if len(key_bytes) != 32:
+                raise ValueError("AUTH_MFA_ENCRYPTION_KEY must encode 32 bytes using URL-safe base64.")
         if self.ENVIRONMENT in ("production", "staging"):
             if self.ENVIRONMENT == "production":
                 self.DEMO_ENABLED = False

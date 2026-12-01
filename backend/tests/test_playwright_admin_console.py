@@ -5,6 +5,7 @@ Validates DOM structure, navigation, accessibility, responsive viewports,
 and the non-negotiable domain invariant displays (denominator N/A, biometric redaction).
 """
 
+from base64 import b32decode
 import os
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,7 +16,9 @@ import threading
 import time
 import urllib.request
 import pytest
+from cryptography.fernet import Fernet
 from playwright.sync_api import sync_playwright, Page, Browser
+from app.services.mfa_service import totp_at_step
 
 ADMIN_CONSOLE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "apps", "admin_console"))
 TEST_PORT = 3099
@@ -25,42 +28,40 @@ pytestmark = pytest.mark.playwright
 
 
 @pytest.fixture(scope="session")
-def admin_server():
+def admin_server(live_backend_port):
     """Starts the Next.js production server on TEST_PORT for the duration of the test session."""
     node_bin = "node"
     next_cli = os.path.join("node_modules", "next", "dist", "bin", "next")
 
-    proc = subprocess.Popen(
-        [node_bin, next_cli, "start", "-p", str(TEST_PORT)],
-        cwd=ADMIN_CONSOLE_DIR,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    # Poll server readiness
-    ready = False
-    start_time = time.time()
-    while time.time() - start_time < 20.0:
+    with tempfile.TemporaryFile(mode="w+b") as server_log:
+        proc = subprocess.Popen(
+            [node_bin, next_cli, "start", "--hostname", "127.0.0.1", "-p", str(TEST_PORT)],
+            cwd=ADMIN_CONSOLE_DIR,
+            env={**os.environ, "BACKEND_INTERNAL_URL": f"http://127.0.0.1:{live_backend_port}"},
+            stdout=server_log,
+            stderr=subprocess.STDOUT,
+        )
         try:
-            with urllib.request.urlopen(f"{BASE_URL}/", timeout=2.0) as resp:
-                if resp.status == 200:
-                    ready = True
-                    break
-        except Exception:
-            time.sleep(0.5)
+            deadline = time.monotonic() + 20
+            while proc.poll() is None and time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"{BASE_URL}/", timeout=2) as resp:
+                        if resp.status == 200:
+                            break
+                except OSError:
+                    time.sleep(0.5)
+            else:
+                server_log.seek(0)
+                pytest.fail(f"Next.js server startup failed: {server_log.read().decode(errors='replace')}")
 
-    if not ready:
-        proc.terminate()
-        stdout, stderr = proc.communicate(timeout=5.0)
-        pytest.fail(f"Next.js test server failed to start within 20s. Stderr: {stderr.decode('utf-8', errors='ignore')}")
-
-    yield BASE_URL
-
-    proc.terminate()
-    try:
-        proc.wait(timeout=5.0)
-    except Exception:
-        proc.kill()
+            yield BASE_URL
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 @pytest.fixture(scope="session")
@@ -84,13 +85,10 @@ def page(browser: Browser) -> Page:
     """Provides an authenticated admin browser tab/page for administrative console tests."""
     context = browser.new_context(viewport={"width": 1280, "height": 800})
     context.add_init_script("""
-        window.localStorage.setItem('kucet_frs_auth_token', 'mock-developer-token');
-        window.localStorage.setItem('frs_admin_access_token', 'mock-developer-token');
         window.localStorage.setItem('kucet_frs_auth_user', JSON.stringify({
-            id: 'USR-DEV-001',
-            email: 'developer@kucet.ac.in',
-            full_name: 'Lead System Developer',
-            role: 'DEVELOPER'
+            user_id: 'USR-PRINCIPAL-FIXTURE',
+            email: 'principal@example.test',
+            role: 'SUPER_ADMIN'
         }));
     """)
     p = context.new_page()
@@ -303,12 +301,17 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, browser: Browser):
+@pytest.fixture(scope="session")
+def live_backend_port():
+    return _find_free_port()
+
+
+def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, browser: Browser, live_backend_port):
     """
     Executes true browser authentication through /login against a live local FastAPI backend
     behind a same-origin /api/v1 reverse proxy without mocking browser localStorage tokens.
     """
-    backend_port = _find_free_port()
+    backend_port = live_backend_port
     proxy_port = _find_free_port()
     _, db_path = tempfile.mkstemp(prefix="k2_pw_e2e_", suffix=".db")
     backend_proc = None
@@ -320,6 +323,7 @@ def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, brows
         env["ENVIRONMENT"] = "test"
         env["DATABASE_URL"] = db_url
         env["SECRET_KEY"] = "playwright_local_e2e_secret_key_min_32_bytes_len"
+        env["AUTH_MFA_ENCRYPTION_KEY"] = Fernet.generate_key().decode("ascii")
 
         # Seed isolated SQLite DB via Alembic/metadata + institutional seeder
         seed_script = (
@@ -386,7 +390,8 @@ def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, brows
                     k: v for k, v in self.headers.items()
                     if k.lower() not in ("host", "connection", "accept-encoding")
                 }
-                fwd_headers["Host"] = f"127.0.0.1:{target_port}"
+                fwd_headers["Host"] = (self.headers["Host"] if target_port == TEST_PORT
+                                       else f"127.0.0.1:{target_port}")
                 conn = http.client.HTTPConnection("127.0.0.1", target_port, timeout=10)
                 try:
                     conn.request(self.command, self.path, body=body, headers=fwd_headers)
@@ -419,15 +424,68 @@ def test_e2e_real_fastapi_auth_login_and_students_navigation(admin_server, brows
 
         # 2. Valid institutional login -> real JWT issued -> redirect to /
         real_page.locator('input[type="password"]').fill("KucetFaculty@2026")
-        real_page.locator('button[type="submit"]').click()
+        with real_page.expect_response("**/control-plane/auth/login?*") as login_response:
+            real_page.locator('button[type="submit"]').click()
+        assert "access_token" not in login_response.value.json()["data"]
         real_page.wait_for_url(f"{proxy_base}/", timeout=10000)
-        token_in_storage = real_page.evaluate("window.localStorage.getItem('kucet_frs_auth_token')")
-        assert token_in_storage and len(token_in_storage.split(".")) == 3
+        session_cookie = next(cookie for cookie in context.cookies() if cookie["name"] == "frs_web_session")
+        assert session_cookie["httpOnly"] and session_cookie["secure"]
+        assert session_cookie["sameSite"] == "Lax"
+        assert real_page.evaluate("""() => ![localStorage, sessionStorage].some(
+            (storage) => storage.getItem('kucet_frs_auth_token') || storage.getItem('frs_admin_access_token')
+        )""")
+        forged = context.request.post(
+            f"{proxy_base}/control-plane/auth/logout", headers={"Origin": "https://other.example"}
+        )
+        assert forged.status == 403
 
         # 3. Authenticated navigation loads real seeded students from FastAPI
         real_page.goto(f"{proxy_base}/students")
         real_page.wait_for_selector("text=Katkam Koushik", timeout=10000)
         assert "00622501" in real_page.content()
+        real_page.goto(f"{proxy_base}/account")
+        real_page.get_by_text("Current session", exact=True).wait_for(timeout=10000)
+        invitation_form = real_page.get_by_role("heading", name="Invite an account").locator("..")
+        invitation_form.get_by_label("Institutional email").fill("browser-invite@example.org")
+        invitation_form.get_by_label("Full name").fill("Browser Fixture Faculty")
+        invitation_form.locator('select[name="department_id"]').select_option(index=1)
+        invitation_form.get_by_label("Employee ID").fill("BROWSER-INVITE-01")
+        invitation_form.get_by_label("Your current password").fill("KucetFaculty@2026")
+        invitation_form.get_by_role("button", name="Issue invitation code").click()
+        issued = real_page.get_by_role("region", name="One-time account code").get_by_label("One-time code")
+        issued.wait_for()
+        invitation_code = issued.input_value()
+        real_page.goto(f"{proxy_base}/login/account-code")
+        real_page.get_by_label("One-time code").fill(invitation_code)
+        real_page.get_by_label("New password").fill("BrowserFixtureSetup2026!")
+        real_page.get_by_role("button", name="Set password").click()
+        real_page.get_by_text("Password set. You can sign in", exact=False).wait_for()
+
+        real_page.goto(f"{proxy_base}/account")
+        authenticator = real_page.get_by_role("heading", name="Authenticator", exact=True).locator("..")
+        authenticator.get_by_label("Current password", exact=True).fill("KucetFaculty@2026")
+        authenticator.get_by_role("button", name="Generate setup key").click()
+        setup_key = authenticator.get_by_label("Authenticator setup key").inner_text()
+        code = totp_at_step(b32decode(setup_key), int(time.time()) // 30)
+        authenticator.get_by_label("Six-digit authenticator code").fill(code)
+        authenticator.get_by_role("button", name="Confirm authenticator").click()
+        recovery_code = authenticator.get_by_role("listitem").first.inner_text()
+        assert len(recovery_code) == 32
+        authenticator.get_by_role("button", name="Return to sign-in").click()
+        real_page.wait_for_url(f"{proxy_base}/login")
+        real_page.locator('input[type="email"]').fill("principal.kucet@gmail.com")
+        real_page.locator('input[type="password"]').fill("KucetFaculty@2026")
+        real_page.get_by_role("button", name="Sign In to Admin Console").click()
+        real_page.get_by_label("Authenticator or recovery code").fill(recovery_code)
+        real_page.get_by_role("button", name="Sign In to Admin Console").click()
+        real_page.wait_for_url(f"{proxy_base}/")
+
+        assert real_page.evaluate("""async () => {
+            const result = await fetch('/control-plane/auth/logout', {method: 'POST'});
+            return result.ok;
+        }""")
+        assert not any(cookie["name"] == "frs_web_session" for cookie in context.cookies())
+        assert context.request.get(f"{proxy_base}/control-plane/auth/me").status == 401
         context.close()
     finally:
         if proxy_server is not None:

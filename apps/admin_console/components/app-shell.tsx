@@ -5,8 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { AdminSidebar } from "@/components/sidebar";
 import { AdminHeader } from "@/components/header";
 import { ThemeToggle } from "@/components/theme-toggle";
-import { getAuthToken, getStoredUser } from "@/lib/api";
-import { getStoredAdminToken } from "@/lib/session";
+import { getStoredUser } from "@/lib/api";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -15,6 +14,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const isPublicRoute =
     pathname === "/login" ||
+    pathname === "/login/account-code" ||
     pathname === "/admin/login" ||
     pathname === "/enroll" ||
     pathname === "/enrollment" ||
@@ -24,8 +24,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const checkAuth = () => {
       const user = getStoredUser();
-      const token = getAuthToken() || getStoredAdminToken();
-      const authed = !!(token && user);
+      const authed = Boolean(user);
       setIsAuth(authed);
 
       if (!authed && !isPublicRoute) {

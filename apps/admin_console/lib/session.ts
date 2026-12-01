@@ -7,20 +7,6 @@ const TOKEN_KEY = "frs_admin_access_token";
 const USER_KEY = "frs_admin_user_profile";
 const DIRECTORY_CACHE_KEY = "frs_admin_student_directory_cache";
 
-export function getStoredAdminToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY);
-}
-
-export function setStoredAdminToken(token: string, persist: boolean = false): void {
-  if (typeof window === "undefined") return;
-  if (persist) {
-    localStorage.setItem(TOKEN_KEY, token);
-  } else {
-    sessionStorage.setItem(TOKEN_KEY, token);
-  }
-}
-
 /**
  * Completely purges all administrative tokens, cached rosters, and student
  * directory records from both localStorage and sessionStorage on logout.

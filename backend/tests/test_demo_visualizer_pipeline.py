@@ -17,7 +17,9 @@ from app.domain.enums import EnrollmentSubmissionStatus
 
 
 @pytest.fixture
-def client(db_session, seed_data):
+def client(db_session, seed_data, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "DEMO_SYNTHETIC_GALLERY", True)
     app = create_application()
     app.dependency_overrides[get_db] = lambda: db_session
 
@@ -181,7 +183,7 @@ def test_demo_privacy_sanitization_for_unauthenticated_callers(client: TestClien
     assert res_anon.status_code == 200
     anon_students = res_anon.json()["data"]
     assert len(anon_students) > 0
-    assert anon_students[0]["student_id"].startswith("anon_")
+    assert {row["student_id"] for row in anon_students} == {f"synthetic-{year}" for year in range(1, 5)}
     assert anon_students[0]["photo_url"] is None
 
     # 2. Authenticated Admin request -> full roll, unmasked name, real ID, and photo_url preserved

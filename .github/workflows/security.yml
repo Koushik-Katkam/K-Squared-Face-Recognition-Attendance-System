@@ -55,8 +55,7 @@ jobs:
 
       - name: Audit Backend Dependencies (Lockfile)
         run: |
-          python -m pip install --upgrade pip
-          pip install pip-audit
+          python -m pip install --only-binary=:all: -r backend/requirements-audit.lock
           pip-audit -r backend/requirements.lock --desc
 
   # ============================================================================
@@ -73,17 +72,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check tracked biometric artifacts without logging personal data
+        run: python3 scripts/scan_biometric_artifacts.py
+
       - name: Scan Repository for Sensitive Private Keys & Credentials
         run: |
           echo "Scanning tracked files for private keys, AWS tokens, or exposed secrets..."
           # Scan for RSA/ED25519 private keys excluding workflow configs and examples
-          if grep -rn --exclude-dir={.git,node_modules,.next,build} --exclude="*.example" --exclude="*.yml" --exclude="*.md" "BEGIN OPENSSH PRIVATE KEY\|BEGIN RSA PRIVATE KEY\|BEGIN PRIVATE KEY" .; then
+          if grep -rq --exclude-dir={.git,node_modules,.next,build} --exclude="*.example" --exclude="*.yml" --exclude="*.md" "BEGIN OPENSSH PRIVATE KEY\|BEGIN RSA PRIVATE KEY\|BEGIN PRIVATE KEY" .; then
             echo "::error::CRITICAL: Private cryptographic key detected in source tree!"
             exit 1
           fi
 
           # Scan for accidental AWS/Stripe tokens
-          if grep -rn --exclude-dir={.git,node_modules,.next,build} --exclude="*.example" --exclude="*.yml" --exclude="*.md" "AKIA[0-9A-Z]\{16\}\|sk_live_[0-9a-zA-Z]\{24\}" .; then
+          if grep -rq --exclude-dir={.git,node_modules,.next,build} --exclude="*.example" --exclude="*.yml" --exclude="*.md" "AKIA[0-9A-Z]\{16\}\|sk_live_[0-9a-zA-Z]\{24\}" .; then
             echo "::error::CRITICAL: Live cloud/payment API credentials detected in source tree!"
             exit 1
           fi

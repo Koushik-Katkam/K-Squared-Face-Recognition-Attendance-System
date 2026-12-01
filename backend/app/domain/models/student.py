@@ -13,6 +13,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     UniqueConstraint,
+    CheckConstraint,
     Index,
     JSON,
     Integer,
@@ -78,6 +79,7 @@ class EnrollmentProfile(Base):
     model_artifact_id: Mapped[str] = mapped_column(String(64), nullable=False)  # e.g., SHA256 of recognizer
     embedding_namespace: Mapped[str] = mapped_column(String(50), nullable=False)  # e.g., "sface_128d_v1"
     embedding_dimension: Mapped[int] = mapped_column(default=128, nullable=False)
+    provenance_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Normalized L2 embedding coordinates stored safely as JSON list of floats
     vector_data: Mapped[List[float]] = mapped_column(JSON, nullable=False)
     profile_version: Mapped[int] = mapped_column(default=1, nullable=False)
@@ -114,6 +116,7 @@ class EnrollmentSubmission(Base):
     status: Mapped[EnrollmentSubmissionStatus] = mapped_column(
         String(30), default=EnrollmentSubmissionStatus.PENDING_REVIEW, nullable=False
     )
+    consent_revision: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     consent_acknowledged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     rejection_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
@@ -167,12 +170,13 @@ class BiometricDeletionRecord(Base):
     __tablename__ = "biometric_deletion_records"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    student_id: Mapped[str] = mapped_column(String(36), ForeignKey("students.id"), nullable=False, index=True)
+    student_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("students.id"), nullable=True, index=True)
     roll_number: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
     target_type: Mapped[str] = mapped_column(String(50), nullable=False)  # "ENROLLMENT_PORTRAIT", "RAW_FRAME", "PROFILE_VECTORS"
     target_id: Mapped[str] = mapped_column(String(64), nullable=False)
-    storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(512), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default=BiometricDeletionStatus.PENDING.value, nullable=False, index=True)
+    claim_token: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_attempts: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     last_error: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
@@ -185,7 +189,22 @@ class BiometricDeletionRecord(Base):
     requested_by = relationship("User")
 
     __table_args__ = (
+        CheckConstraint("student_id IS NOT NULL OR target_type = 'RAW_FRAME'", name="ck_del_student_or_frame"),
         Index("idx_biometric_del_status_attempt", "status", "attempt_count"),
         Index("idx_biometric_del_student", "student_id"),
     )
 
+
+
+class BiometricConsentRevision(Base):
+    """Immutable record of an individual grant or withdrawal for attendance recognition."""
+    __tablename__ = "biometric_consent_revisions"
+
+    student_id: Mapped[str] = mapped_column(ForeignKey("students.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    granted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    notice_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    purpose: Mapped[str] = mapped_column(String(64), nullable=False)
+    recorded_by: Mapped[str] = mapped_column(String(36), nullable=False)
+    source: Mapped[str] = mapped_column(String(100), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)

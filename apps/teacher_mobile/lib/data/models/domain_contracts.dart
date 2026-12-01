@@ -363,15 +363,14 @@ class CandidateProposalItem {
   }
 
   factory CandidateProposalItem.fromJson(Map<String, dynamic> json) {
-    Map<int, AttendanceStatus> unitMap = const {};
+    final unitMap = <int, AttendanceStatus>{};
     if (json['unit_attendance'] is Map) {
-      final rawMap = json['unit_attendance'] as Map<String, dynamic>;
-      unitMap = rawMap.map(
-        (k, v) => MapEntry(
-          int.tryParse(k) ?? 1,
-          AttendanceStatusWireExtension.fromWire(v as String?) ?? AttendanceStatus.presentConfirmed,
-        ),
-      );
+      for (final entry in (json['unit_attendance'] as Map).entries) {
+        final unit = int.tryParse(entry.key.toString());
+        final value = entry.value;
+        final status = value is String ? AttendanceStatusWireExtension.fromWire(value) : null;
+        if (unit != null && unit >= 1 && unit <= 4 && status != null) unitMap[unit] = status;
+      }
     }
     return CandidateProposalItem(
       studentId: json['student_id'] as String,

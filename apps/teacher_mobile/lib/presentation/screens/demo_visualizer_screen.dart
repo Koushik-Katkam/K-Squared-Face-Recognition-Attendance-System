@@ -6,12 +6,7 @@ import 'package:image_picker/image_picker.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/domain_contracts.dart';
 import '../../logic/session_provider.dart';
-import '../../core/ai/on_device_vision_service.dart';
-import '../../core/database/local_database_service.dart';
-import 'class_pack_screen.dart';
-import 'student_enrollment_screen.dart';
 import 'model_manager_screen.dart';
-import 'developer_student_manager_screen.dart';
 import 'demo_visualizer/face_boxes_painter.dart';
 import 'demo_visualizer/sweep_models.dart';
 
@@ -334,27 +329,10 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         cohortMode: _selectedPoolMode,
         modelId: _selectedModel,
       );
-      if (mounted) {
-        setState(() {
-          _totalEnrolledStudents = students.length;
-        });
-        return;
-      }
-    } catch (_) {}
-
-    // Fallback: Read directly from Phone Local SQLite Database in Mobile RAM
-    try {
-      final localStudents = await LocalDatabaseService().getLocalEnrolledStudents(
-        departmentCode: _selectedDepartment,
-        academicYear: _selectedYear,
-        modelNamespace: OnDeviceVisionService.resolveNamespace(_selectedModel),
-      );
-      if (mounted) {
-        setState(() {
-          _totalEnrolledStudents = localStudents.length;
-        });
-      }
-    } catch (_) {}
+      if (mounted) setState(() => _totalEnrolledStudents = students.length);
+    } catch (_) {
+      if (mounted) setState(() => _totalEnrolledStudents = 0);
+    }
   }
 
   Future<void> _pickImage(ImageSource source) async {
@@ -514,31 +492,12 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         });
       }
     } catch (e) {
-      // Laptop backend is offline -> Run 100% on-device vision pipeline on mobile processors and RAM
-      try {
-        final localResult = await OnDeviceVisionService().analyzeFrameLocally(
-          imageBytes: frame.bytes,
-          filename: frame.name,
-          modelId: _selectedModel,
-          matchThreshold: _matchThreshold,
-          marginThreshold: _marginThreshold,
-          departmentCode: _selectedDepartment,
-        );
-
-        if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
-          setState(() {
-            frame.analysis = localResult;
-            frame.isAnalyzing = false;
-            _totalEnrolledStudents = localResult.totalEnrolledStudents;
-          });
-        }
-      } catch (localError) {
-        if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
-          setState(() {
-            frame.error = localError.toString().replaceFirst("Exception: ", "");
-            frame.isAnalyzing = false;
-          });
-        }
+      if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
+        setState(() {
+          frame.analysis = null;
+          frame.error = 'Demo inference is unavailable. $e';
+          frame.isAnalyzing = false;
+        });
       }
     }
   }
@@ -1140,59 +1099,6 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           ),
         ),
         actions: [
-          IconButton(
-            icon: const Icon(Icons.badge_outlined, color: Color(0xFF10B981), size: 21),
-            tooltip: 'Student Directory & Profiles',
-            visualDensity: VisualDensity.compact,
-            padding: const EdgeInsets.all(6),
-            constraints: const BoxConstraints(),
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => const DeveloperStudentManagerScreen(),
-                ),
-              ).then((_) {
-                _loadEnrolledGalleryCount();
-                _reanalyzeAllFrames();
-              });
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.person_add_alt_1_rounded, size: 21),
-            tooltip: 'Direct Student Enrollment',
-            visualDensity: VisualDensity.compact,
-            padding: const EdgeInsets.all(6),
-            constraints: const BoxConstraints(),
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => const StudentEnrollmentScreen(),
-                ),
-              ).then((_) {
-                _loadEnrolledGalleryCount();
-              });
-            },
-          ),
-          IconButton(
-            icon: const Icon(Icons.folder_shared_outlined, size: 21, color: Color(0xFF34D399)),
-            tooltip: 'Offline Database Packs',
-            visualDensity: VisualDensity.compact,
-            padding: const EdgeInsets.all(6),
-            constraints: const BoxConstraints(),
-            onPressed: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(
-                  builder: (_) => const ClassPackScreen(),
-                ),
-              ).then((_) {
-                _loadEnrolledGalleryCount();
-                _reanalyzeAllFrames();
-              });
-            },
-          ),
           IconButton(
             icon: const Icon(Icons.refresh, size: 21),
             tooltip: 'Refresh Gallery & Re-Analyze',

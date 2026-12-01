@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/database/local_database_service.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/network/offline_sync_journal.dart';
 import '../../logic/auth_provider.dart';
 import '../../logic/session_provider.dart';
 
@@ -27,30 +28,6 @@ class _SecureStorageRecoveryScreenState extends ConsumerState<SecureStorageRecov
   bool _isError = false;
 
   Future<void> _executeCleanWipeAndReinit() async {
-    final journal = ref.read(offlineSyncJournalProvider);
-    final pendingCount = journal.pendingCount;
-    if (pendingCount > 0) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Unsynced Attendance Warning'),
-          content: Text(
-            'There are $pendingCount pending offline mutation(s) queued on this device. '
-            'Resetting secure storage will permanently clear unreadable local caches.',
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.errorRed, foregroundColor: Colors.white),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Proceed With Reset'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true) return;
-    }
-
     setState(() {
       _isResetting = true;
       _statusMessage = null;
@@ -58,10 +35,48 @@ class _SecureStorageRecoveryScreenState extends ConsumerState<SecureStorageRecov
     });
 
     try {
+      final provider = ref.read(journalKeyProvider);
+      final journalFile = OfflineSyncJournal.defaultJournalFile();
+      // A temporary platform/storage error must not be interpreted as a lost key.
+      // If hardware access fails, keep all local work and allow a later retry.
+      if (provider is! SecureStorageJournalKeyProvider) {
+        throw StateError('Hardware journal key provider unavailable.');
+      }
+      bool journalNeedsReset = false;
+      try {
+        await provider.initialize();
+      } on SecureStorageUnavailableException {
+        if (!await journalFile.exists()) rethrow;
+        // Re-read the hardware entry directly. Only a confirmed missing key
+        // permits a destructive journal reset. All platform errors propagate.
+        if (!await provider.isKeyMissing()) rethrow;
+        journalNeedsReset = true;
+      }
+      if (!mounted) return;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Reset encrypted storage?'),
+          content: Text(journalNeedsReset
+              ? 'The offline journal key is missing. Resetting will permanently delete queued attendance on this device and its cached class packs.'
+              : 'Resetting will remove downloaded class packs. Queued attendance will be preserved.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Reset storage')),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+      if (journalNeedsReset) {
+        await journalFile.delete();
+        await provider.deleteKey();
+        await provider.initialize();
+      }
       await LocalDatabaseService().wipeUnrecoverableDatabase();
-      journal.purgeOnLogout();
       await LocalDatabaseService().init();
-
+      ref.invalidate(offlineSyncJournalProvider);
+      final reopened = ref.read(offlineSyncJournalProvider);
+      if (!reopened.isStorageAvailable) throw StateError('Offline journal requires recovery.');
       if (!mounted) return;
       setState(() {
         _isResetting = false;
@@ -76,6 +91,8 @@ class _SecureStorageRecoveryScreenState extends ConsumerState<SecureStorageRecov
         _statusMessage = 'Keystore re-initialization failed: $e';
         _isError = true;
       });
+    } finally {
+      if (mounted) setState(() => _isResetting = false);
     }
   }
 

@@ -33,21 +33,22 @@ interface NavItem {
 }
 
 const allNavigationItems: NavItem[] = [
-  { name: "Executive Overview", href: "/", icon: LayoutDashboard, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
-  { name: "Developer Database Control", href: "/students", icon: Database, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
-  { name: "Vision Inspector", href: "/demo", icon: Camera, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
-  { name: "Biometric Queue", href: "/admin/enrollment", icon: ShieldAlert, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
-  { name: "Attendance Appeals", href: "/admin/appeals", icon: FileText, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
-  { name: "Academic Structure", href: "/academic/structure", icon: Building2, allowedRoles: ["DEVELOPER", "SUPER_ADMIN"] },
-  { name: "Course Offerings", href: "/academic/offerings", icon: BookOpen, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
-  { name: "Timetable & Substitutions", href: "/academic/timetable", icon: CalendarClock, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
-  { name: "Joint-Class Groups", href: "/academic/joint-groups", icon: GitMerge, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN"] },
-  { name: "Live Roster Preview", href: "/roster-preview", icon: Eye, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
-  { name: "Attendance Analytics", href: "/reports/attendance", icon: BarChart3, allowedRoles: ["DEVELOPER", "SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
-  { name: "Governance & Privacy", href: "/governance", icon: ShieldCheck, allowedRoles: ["DEVELOPER", "SUPER_ADMIN"] },
-  { name: "Controlled Pilot", href: "/pilot", icon: FlaskConical, allowedRoles: ["DEVELOPER", "SUPER_ADMIN"] },
-  { name: "Audit Trail Browser", href: "/audit/logs", icon: FileCheck2, allowedRoles: ["DEVELOPER", "SUPER_ADMIN"] },
-  { name: "System Readiness", href: "/system/readiness", icon: Activity, allowedRoles: ["DEVELOPER"] },
+  { name: "Executive Overview", href: "/", icon: LayoutDashboard, allowedRoles: ["SUPER_ADMIN", "ADMIN"] },
+  { name: "Student Directory", href: "/students", icon: Database, allowedRoles: ["SUPER_ADMIN", "ADMIN"] },
+  { name: "Vision Inspector", href: "/demo", icon: Camera, allowedRoles: ["SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
+  { name: "Biometric Queue", href: "/admin/enrollment", icon: ShieldAlert, allowedRoles: ["SUPER_ADMIN", "ADMIN"] },
+  { name: "Attendance Appeals", href: "/admin/appeals", icon: FileText, allowedRoles: ["SUPER_ADMIN", "ADMIN"] },
+  { name: "Academic Structure", href: "/academic/structure", icon: Building2, allowedRoles: ["SUPER_ADMIN"] },
+  { name: "Course Offerings", href: "/academic/offerings", icon: BookOpen, allowedRoles: ["SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
+  { name: "Timetable & Substitutions", href: "/academic/timetable", icon: CalendarClock, allowedRoles: ["SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
+  { name: "Joint-Class Groups", href: "/academic/joint-groups", icon: GitMerge, allowedRoles: ["SUPER_ADMIN", "ADMIN"] },
+  { name: "Live Roster Preview", href: "/roster-preview", icon: Eye, allowedRoles: ["SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
+  { name: "Attendance Analytics", href: "/reports/attendance", icon: BarChart3, allowedRoles: ["SUPER_ADMIN", "ADMIN", "SUB_ADMIN", "FACULTY"] },
+  { name: "Governance & Privacy", href: "/governance", icon: ShieldCheck, allowedRoles: ["SUPER_ADMIN"] },
+  { name: "Controlled Pilot", href: "/pilot", icon: FlaskConical, allowedRoles: ["SUPER_ADMIN"] },
+  { name: "Audit Trail Browser", href: "/audit/logs", icon: FileCheck2, allowedRoles: ["SUPER_ADMIN"] },
+  { name: "System Readiness", href: "/system/readiness", icon: Activity, allowedRoles: ["DEVELOPER", "SUPER_ADMIN"] },
+  { name: "Account Security", href: "/account", icon: ShieldCheck },
   { name: "Student Portal", href: "/student/login", icon: LogIn },
 ];
 
@@ -55,16 +56,16 @@ function getRoleDisplay(user: StoredAuthUser | null) {
   if (!user) return { title: "Role: Academic Administrator", subtitle: "Public Institutional Preview" };
   switch (user.role) {
     case "DEVELOPER":
-      return { title: "Tier 1: Developer", subtitle: "System Root & Diagnostics" };
+      return { title: "Technical operator", subtitle: "System health and account security" };
     case "SUPER_ADMIN":
-      return { title: "Tier 2: Super Admin", subtitle: "Institutional Authority" };
+      return { title: "Principal", subtitle: "Institutional Authority" };
     case "ADMIN":
-      return { title: "Tier 3: Department Admin", subtitle: user.department_id ? "Department Scoped" : "Department Head" };
+      return { title: "Department Admin", subtitle: user.department_id ? "Department Scoped" : "Department Head" };
     case "SUB_ADMIN":
     case "FACULTY":
-      return { title: "Tier 4: Sub-Admin (Faculty)", subtitle: "Teaching Class Scope" };
+      return { title: "Faculty", subtitle: "Teaching Class Scope" };
     case "STUDENT":
-      return { title: "Tier 5: Student", subtitle: "Self-Service Identity" };
+      return { title: "Student", subtitle: "Self-Service Identity" };
     default:
       return { title: `Role: ${user.role}`, subtitle: user.email };
   }
@@ -81,6 +82,7 @@ export function AdminSidebar() {
 
   if (
     pathname === "/login" ||
+    pathname === "/login/account-code" ||
     pathname === "/admin/login" ||
     pathname === "/enroll" ||
     pathname === "/enrollment" ||

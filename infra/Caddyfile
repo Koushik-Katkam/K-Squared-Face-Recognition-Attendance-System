@@ -35,6 +35,7 @@
 
     # 3. Direct Health & Observability Routes
     handle /health/* {
+        rewrite * /api/v1{uri}
         reverse_proxy backend-api:8000 {
             header_up Host {host}
             header_up X-Real-IP {remote_host}

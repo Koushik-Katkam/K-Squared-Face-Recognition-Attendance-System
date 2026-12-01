@@ -10,7 +10,6 @@ export interface StoredAuthUser {
 }
 
 export interface LoginResponse {
-  access_token: string;
   token_type: string;
   expires_in_minutes: number;
   user_id: string;
@@ -139,7 +138,7 @@ export interface CohortItem {
 export interface TermItem {
   id: string;
   academic_year_id: string;
-  name: string;
+  term_type: string;
   start_date: string;
   end_date: string;
   is_active: boolean;
@@ -228,6 +227,8 @@ export interface StudentProfile {
   institutional_email?: string;
   cohort_name: string;
   department_name: string;
+  department_code: string;
+  academic_year: string;
 }
 
 export interface StudentAttendanceItem {

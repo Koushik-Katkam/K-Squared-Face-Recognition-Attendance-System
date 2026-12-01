@@ -34,6 +34,21 @@ def test_scrub_sentry_event_removes_biometrics_pii_and_tokens():
     assert cleaned["extra"]["frame_count"] == 3
 
 
+def test_scrub_sentry_event_protects_authenticator_material():
+    cleaned = scrub_sentry_event({
+        "request": {"data": {"one_time_code": "098765", "code": "012345"}},
+        "extra": {
+            "setup_key": "test-only-material",
+            "recovery_codes": ["a1" * 16],
+            "error": {"code": "AUTHENTICATION_FAILED", "reason_code": "MFA_CODE_INVALID"},
+        },
+    })
+    assert cleaned["request"]["data"] == {"one_time_code": "[REDACTED]", "code": "[REDACTED]"}
+    assert cleaned["extra"]["setup_key"] == "[REDACTED]"
+    assert cleaned["extra"]["recovery_codes"] == "[REDACTED]"
+    assert cleaned["extra"]["error"]["code"] == "AUTHENTICATION_FAILED"
+
+
 def test_scrub_sentry_event_scrubs_exceptions_breadcrumbs_and_stack_frames():
     raw_event = {
         "exception": {
@@ -82,11 +97,9 @@ def test_scrub_sentry_event_scrubs_exceptions_breadcrumbs_and_stack_frames():
     assert "sk-live-12345" not in exc_val
     assert "[REDACTED_TOKEN]" in exc_val
 
-    # Verify stack trace vars
-    frame_vars = cleaned["exception"]["values"][0]["stacktrace"]["frames"][0]["vars"]
-    assert frame_vars["password"] == "[REDACTED]"
-    assert frame_vars["user_email"] == "[REDACTED]"
-    assert frame_vars["safe_var"] == 42
+    frame = cleaned["exception"]["values"][0]["stacktrace"]["frames"][0]
+    assert frame["filename"] == "auth_service.py"
+    assert "vars" not in frame
 
     # Verify breadcrumbs
     bc = cleaned["breadcrumbs"]["values"][0]

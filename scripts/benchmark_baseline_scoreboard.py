@@ -11,7 +11,7 @@ Measures empirical baseline numbers for the current production YuNet + SFace pip
 Reference: K2_FRS_V8_Production_Upgrade_Blueprint.md §11 & §14.3
 """
 
-import os
+import hashlib
 import sys
 import time
 import json
@@ -45,13 +45,17 @@ def compute_roc_metrics(
     if len(genuine_scores) == 0 or len(impostor_scores) == 0:
         return {"error": "Insufficient comparison pairs"}
 
-    thresholds = np.linspace(-0.2, 0.9, 1101)
+    if not np.isfinite(genuine_scores).all() or not np.isfinite(impostor_scores).all():
+        raise ValueError("Non-finite similarity score")
+    # Evaluate every attainable empirical operating point, including reject-all.
+    scores = np.unique(np.concatenate((genuine_scores, impostor_scores))).astype(np.float64)
+    thresholds = np.append(scores, np.nextafter(scores[-1], np.inf))
     n_gen = len(genuine_scores)
     n_imp = len(impostor_scores)
 
     def _eval_curves(gen: np.ndarray, imp: np.ndarray):
-        tars = np.array([np.sum(gen >= tau) / len(gen) for tau in thresholds])
-        fars = np.array([np.sum(imp >= tau) / len(imp) for tau in thresholds])
+        tars = (len(gen) - np.searchsorted(np.sort(gen), thresholds)) / len(gen)
+        fars = (len(imp) - np.searchsorted(np.sort(imp), thresholds)) / len(imp)
         frr = 1.0 - tars
         eer_idx = np.argmin(np.abs(fars - frr))
         eer_val = float((fars[eer_idx] + frr[eer_idx]) / 2.0)
@@ -149,6 +153,9 @@ def benchmark_pipeline(
     print(f"Output artifact: {output_report}")
     print("=" * 70)
 
+    if max_photos < 1:
+        raise ValueError("max_photos must be positive")
+
     # Initialize baseline production models
     detector = DetectorAdapter(strict_mode=True)
     recognizer = RecognizerAdapter(strict_mode=True)
@@ -164,8 +171,12 @@ def benchmark_pipeline(
     embeddings_by_id: Dict[str, List[np.ndarray]] = {}
 
     image_extensions = {".jpg", ".jpeg", ".png", ".webp"}
-    student_dirs = [d for d in dataset_dir.iterdir() if d.is_dir()] if dataset_dir.exists() else []
+    student_dirs = sorted(d for d in dataset_dir.iterdir() if d.is_dir()) if dataset_dir.exists() else []
     is_synthetic = False
+    attempted_photos = 0
+    skipped_no_face = 0
+    failed_photos = 0
+    processed_photos = 0
 
     if not student_dirs:
         if not allow_synthetic_test_simulation:
@@ -195,24 +206,25 @@ def benchmark_pipeline(
         # EVAL-02: Do NOT fabricate randomized latency values for release evidence
     else:
         print(f"[Processing] Found {len(student_dirs)} student identity directories.")
-        processed_photos = 0
-
         for student_dir in student_dirs:
             sid = student_dir.name
             embeddings_by_id[sid] = []
-            image_files = [f for f in student_dir.iterdir() if f.suffix.lower() in image_extensions]
+            image_files = sorted(f for f in student_dir.iterdir() if f.is_file() and f.suffix.lower() in image_extensions)
 
             for img_file in image_files:
-                if processed_photos >= max_photos:
+                if attempted_photos >= max_photos:
                     break
+                attempted_photos += 1
                 try:
-                    pil_img = Image.open(img_file).convert("RGB")
+                    with Image.open(img_file) as source:
+                        pil_img = source.convert("RGB")
                     t0 = time.perf_counter()
                     detections = detector.detect_faces(pil_img)
                     t_det = (time.perf_counter() - t0) * 1000.0
                     detection_latencies_ms.append(t_det)
 
                     if not detections:
+                        skipped_no_face += 1
                         continue
 
                     # Pick largest detected face in individual enrollment photo
@@ -235,38 +247,29 @@ def benchmark_pipeline(
                     embeddings_by_id[sid].append(np.array(emb.vector, dtype=np.float32))
                     processed_photos += 1
                 except Exception as exc:
-                    print(f"[Warning] Failed to process {img_file.name}: {exc}")
+                    failed_photos += 1
+                    print(f"[Warning] Image processing failed ({type(exc).__name__})")
 
-    # Generate genuine (same identity) and impostor (different identity) comparison pairs
-    genuine_pairs: List[float] = []
-    impostor_pairs: List[float] = []
+    # Use bounded matrices per identity pair. The cap on attempted photos bounds
+    # total pair storage and keeps the benchmark reproducible across filesystems.
+    matrices = [np.asarray(vectors, dtype=np.float32) for vectors in embeddings_by_id.values() if vectors]
+    genuine_scores = []
+    impostor_scores = []
+    for index, vectors in enumerate(matrices):
+        rows, cols = np.triu_indices(len(vectors), k=1)
+        genuine_scores.append((vectors @ vectors.T)[rows, cols])
+        for other_vectors in matrices[index + 1:]:
+            impostor_scores.append((vectors @ other_vectors.T).ravel())
 
-    identities = list(embeddings_by_id.keys())
-
-    # Genuine comparisons
-    for sid, vectors in embeddings_by_id.items():
-        n = len(vectors)
-        for i in range(n):
-            for j in range(i + 1, n):
-                sim = float(np.dot(vectors[i], vectors[j]))
-                genuine_pairs.append(sim)
-
-    # Impostor comparisons (between different students)
-    for idx_a in range(len(identities)):
-        for idx_b in range(idx_a + 1, len(identities)):
-            vecs_a = embeddings_by_id[identities[idx_a]]
-            vecs_b = embeddings_by_id[identities[idx_b]]
-            for va in vecs_a:
-                for vb in vecs_b:
-                    sim = float(np.dot(va, vb))
-                    impostor_pairs.append(sim)
-
-    gen_arr = np.array(genuine_pairs, dtype=np.float32)
-    imp_arr = np.array(impostor_pairs, dtype=np.float32)
+    gen_arr = np.concatenate(genuine_scores) if genuine_scores else np.empty(0, dtype=np.float32)
+    imp_arr = np.concatenate(impostor_scores) if impostor_scores else np.empty(0, dtype=np.float32)
 
     print(f"[Pairs] Evaluated {len(gen_arr):,} Genuine Comparisons and {len(imp_arr):,} Impostor Comparisons.")
 
     metrics = compute_roc_metrics(gen_arr, imp_arr)
+
+    if "error" in metrics:
+        raise ValueError(metrics["error"])
 
     # Compute latency percentiles
     det_p50 = float(np.percentile(detection_latencies_ms, 50)) if detection_latencies_ms else 0.0
@@ -281,17 +284,30 @@ def benchmark_pipeline(
         "benchmark_timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         "provenance": {
             "is_synthetic_simulation": is_synthetic,
-            "production_release_acceptable": not is_synthetic and len(student_dirs) > 0,
-            "dataset_path": str(dataset_dir),
+            "production_release_acceptable": False,
+            "meets_v8_pair_count_minimum": (
+                not is_synthetic and len(gen_arr) >= 1500 and len(imp_arr) >= 50000
+            ),
+            "photo_counts": None if is_synthetic else {
+                "attempted": attempted_photos,
+                "embedded": processed_photos,
+                "no_face": skipped_no_face,
+                "failed": failed_photos,
+            },
             "notes": (
                 "Synthetic metric validation simulation only. NOT acceptable as institutional recognition evidence."
                 if is_synthetic else
-                f"Empirical evaluation against {len(student_dirs)} real classroom student directories."
+                f"Evaluated images from {len(student_dirs)} directories. Physical provenance, consent, "
+                "disjoint holdout and institutional approval require separate evidence."
             ),
         },
         "baseline_models": {
             "detector": detector.model_path.name,
             "recognizer": recognizer.model_path.name,
+            "model_sha256": {
+                "detector": hashlib.sha256(detector.model_path.read_bytes()).hexdigest(),
+                "recognizer": hashlib.sha256(recognizer.model_path.read_bytes()).hexdigest(),
+            },
             "embedding_dimension": recognizer.embedding_dim,
             "namespace": recognizer.namespace,
         },

@@ -14,10 +14,13 @@ from app.core.security import create_access_token
 from app.domain.enums import UserRole
 from app.domain.models.academic import User
 from app.domain.models.job import WorkerHeartbeat
+from app.domain.models.model_registry import ModelArtifact
 from app.domain.models.outbox import OutboxEvent
 from app.main import create_application
 from app.services.model_registry_service import ModelRegistryService
 from app.api.v1.health import reset_health_model_cache
+from app.worker.adapters.detector_adapter import DetectorAdapter
+from app.worker.adapters.recognizer_adapter import RecognizerAdapter
 
 
 def test_sse_releases_db_session_before_streaming_and_supports_ticket(db_session: Session, seed_data):
@@ -79,6 +82,8 @@ def test_readiness_fails_closed_for_missing_or_stale_worker_and_corrupted_models
             status="ACTIVE",
             last_heartbeat_at=datetime.now(timezone.utc) - timedelta(seconds=120),
             models_verified=True,
+            detector_hash=DetectorAdapter.MODEL_HASH,
+            recognizer_hash=RecognizerAdapter.MODEL_HASH,
         )
         db_session.add(stale_hb)
         db_session.commit()
@@ -94,6 +99,22 @@ def test_readiness_fails_closed_for_missing_or_stale_worker_and_corrupted_models
         assert res_ok.status_code == 200
         assert res_ok.json()["data"]["status"] == "READY"
         assert res_ok.json()["data"]["worker_queue"] == "ACTIVE"
+
+        # A registered alternate recognizer cannot authorize the loaded baseline.
+        baseline = db_session.query(ModelArtifact).filter_by(sha256_hash=RecognizerAdapter.MODEL_HASH).one()
+        baseline.approval_status = "REVOKED"
+        db_session.commit()
+        wrong_registry = client.get("/api/v1/health/readiness")
+        assert wrong_registry.status_code == 503
+        assert wrong_registry.json()["data"]["model_registry"]["recognizer_approved"] is False
+        baseline.approval_status = "APPROVED"
+
+        # An independently healthy worker must actually run the matching models.
+        stale_hb.recognizer_hash = "f" * 64
+        db_session.commit()
+        wrong_worker = client.get("/api/v1/health/readiness")
+        assert wrong_worker.status_code == 503
+        assert wrong_worker.json()["data"]["worker_queue"] == "MODEL_MISMATCH"
 
         # 4. Simulated tampered/corrupted model hash -> 503 DEGRADED
         reset_health_model_cache()
@@ -128,6 +149,8 @@ def test_prometheus_metrics_reflect_real_worker_and_registry_state(db_session: S
             status="ACTIVE",
             last_heartbeat_at=datetime.now(timezone.utc),
             models_verified=True,
+            detector_hash=DetectorAdapter.MODEL_HASH,
+            recognizer_hash=RecognizerAdapter.MODEL_HASH,
         )
     )
     db_session.commit()
@@ -154,11 +177,9 @@ def test_outbox_dispatcher_deduplicates_duplicate_ids(db_session: Session):
 
     assert b.dispatch_pending_outbox_events(db_session) == 1
     db_session.commit()
-    assert len(b._history) == 1
-
-    # Simulate stale re-read by resetting flag cleanly -> seen_ids deduplicates memory emission
-    ev_row.is_published = False
-    db_session.commit()
-    assert b.dispatch_pending_outbox_events(db_session) == 1
-    db_session.commit()
-    assert len(b._history) == 1
+    assert not b._history  # Durable dispatch never inserts into process-local queues.
+    replica = EventBroadcaster(buffer_size=10)
+    events, cursor = replica.read_published_page(db_session, {"session:s1"}, None)
+    assert [event.event_id for event in events] == ["dup-evt-1"]
+    assert replica.read_published_page(db_session, {"session:s1"}, cursor)[0] == []
+    assert b.dispatch_pending_outbox_events(db_session) == 0

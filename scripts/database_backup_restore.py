@@ -4,7 +4,7 @@ K² FRS — Production PostgreSQL Backup, AES-256-GCM Encryption, and Restoratio
 Usage:
     BACKUP_ENCRYPTION_KEY=... DATABASE_URL=postgresql://... python scripts/database_backup_restore.py pg-backup --out backups/prod.k2bak
     BACKUP_ENCRYPTION_KEY=... python scripts/database_backup_restore.py pg-verify --in backups/prod.k2bak
-    BACKUP_ENCRYPTION_KEY=... python scripts/database_backup_restore.py pg-restore --in backups/prod.k2bak --target-db-url postgresql://...
+    BACKUP_ENCRYPTION_KEY=... RESTORE_DATABASE_URL=... python scripts/database_backup_restore.py pg-restore --in backups/prod.k2bak
     BACKUP_ENCRYPTION_KEY=... DATABASE_URL=... python scripts/database_backup_restore.py snapshot-backup --out backups/snapshot.json
 """
 
@@ -82,8 +82,11 @@ def main():
     # Restore pg_dump archive into target database
     pg_restore_parser = subparsers.add_parser("pg-restore", help="Decrypt and execute pg_restore into target DB")
     pg_restore_parser.add_argument("--in", dest="input_file", type=str, required=True)
-    pg_restore_parser.add_argument("--target-db-url", type=str, required=True)
+    pg_restore_parser.add_argument("--target-db-url", default=os.getenv("RESTORE_DATABASE_URL"),
+                                   help="Empty recovery database (defaults to RESTORE_DATABASE_URL)")
     pg_restore_parser.add_argument("--key", type=str, default=None)
+    pg_restore_parser.add_argument("--restore-privileges", action="store_true",
+                                   help="Restore archived grants into a database with the same approved role topology")
 
     # Live SQLAlchemy snapshot export (no hardcoded demo records)
     snap_backup_parser = subparsers.add_parser("snapshot-backup", help="Export live SQL tables and encrypt with AES-256-GCM")
@@ -112,10 +115,14 @@ def main():
         print(f"[PASS] Archive decrypted and verified via pg_restore --list: {res}")
 
     elif args.command == "pg-restore":
+        if not args.target_db_url:
+            parser.error("pg-restore requires RESTORE_DATABASE_URL or --target-db-url")
         safe_in = _validate_safe_path(args.input_file)
         if not safe_in.is_file():
             raise FileNotFoundError(f"Backup archive not found: {safe_in}")
-        res = mgr.restore_pg_dump_backup(safe_in, target_database_url=args.target_db_url, verify_only=False)
+        res = mgr.restore_pg_dump_backup(
+            safe_in, target_database_url=args.target_db_url, restore_privileges=args.restore_privileges,
+        )
         print(f"[PASS] Full PostgreSQL restore completed in {res['duration_ms']} ms")
 
     elif args.command == "snapshot-backup":

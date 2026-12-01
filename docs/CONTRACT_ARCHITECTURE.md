@@ -99,6 +99,14 @@ D:\k^2\
 2. **OpenAPI Generation**: FastAPI automatically publishes OpenAPI 3.1 specification at `/openapi.json` and interactive docs at `/docs`.
 3. **No Frontend Contamination**: The frontend clients must never invent endpoints, DTOs, or domain states not published in this contract.
 
+Regenerate the development OpenAPI snapshot from `backend/` when an API route or schema changes.
+
+```sh
+ENVIRONMENT=development DEMO_ENABLED=true python -c 'import json; from app.main import app; print(json.dumps(app.openapi(), indent=2))' > ../packages/contracts/openapi.json
+```
+
+The backend contract test compares this snapshot with FastAPI's generated schema.
+
 ---
 
 ## 3. Standard Response & Error Envelope

@@ -5,7 +5,7 @@ Conforms to strict enrollment pipeline contracts.
 
 from datetime import datetime
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_serializer
 from app.domain.enums import EnrollmentSubmissionStatus
 
 
@@ -37,6 +37,12 @@ class EnrollmentSubmissionResponse(BaseModel):
     reviewed_by_user_id: Optional[str] = None
     reviewed_at: Optional[datetime] = None
     created_at: datetime
+
+    @field_serializer("photo_storage_path")
+    def protected_photo_path(self, value: Optional[str]) -> Optional[str]:
+        if not value or value.startswith("[") or self.status == EnrollmentSubmissionStatus.WITHDRAWN:
+            return None
+        return f"/api/v1/enrollment/submissions/{self.id}/photo"
 
 
 class EnrollmentReviewActionRequest(BaseModel):

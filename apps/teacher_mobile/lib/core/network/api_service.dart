@@ -13,6 +13,26 @@ class SessionExpiredException implements Exception {
   String toString() => message;
 }
 
+class CommitRejectedException implements Exception {
+  final int statusCode;
+  const CommitRejectedException(this.statusCode);
+
+  @override
+  String toString() => 'Attendance commit rejected (HTTP $statusCode). Refresh and review the session.';
+}
+
+class SignInRejectedException implements Exception {
+  final String message;
+  final String? reason;
+  const SignInRejectedException(this.message, this.reason);
+
+  bool get requestAuthenticatorCode =>
+      reason == 'MFA_CODE_REQUIRED' || reason == 'MFA_CODE_INVALID';
+
+  @override
+  String toString() => message;
+}
+
 class FrsApiService {
   static const String defaultBaseUrl = String.fromEnvironment(
     'API_URL',
@@ -128,13 +148,16 @@ class FrsApiService {
   Future<Map<String, dynamic>?> login({
     required String email,
     required String password,
+    String? oneTimeCode,
   }) async {
+    final code = oneTimeCode?.trim();
     final res = await _client.post(
       Uri.parse('$baseUrl/auth/login'),
       headers: _headers(),
       body: jsonEncode({
         'email': email,
         'password': password,
+        if (code != null && code.isNotEmpty) 'one_time_code': code,
       }),
     ).timeout(const Duration(seconds: 8));
 
@@ -149,26 +172,22 @@ class FrsApiService {
       }
     }
 
-    String detail = 'HTTP ${res.statusCode}';
-    try {
-      final err = jsonDecode(res.body);
-      if (err is Map && err.containsKey('detail')) {
-        detail = err['detail'].toString();
-      }
-    } catch (_) {}
-    throw Exception('Login rejected ($detail)');
+    throw _signInError(res);
   }
 
   /// POST /auth/firebase
   /// Exchanges a verified Firebase ID token for an institutional JWT access token.
   Future<Map<String, dynamic>?> loginWithFirebase({
     required String firebaseIdToken,
+    String? oneTimeCode,
   }) async {
+    final code = oneTimeCode?.trim();
     final res = await _client.post(
       Uri.parse('$baseUrl/auth/firebase'),
       headers: _headers(),
       body: jsonEncode({
         'id_token': firebaseIdToken,
+        if (code != null && code.isNotEmpty) 'one_time_code': code,
       }),
     ).timeout(const Duration(seconds: 8));
 
@@ -183,14 +202,26 @@ class FrsApiService {
       }
     }
 
-    String detail = 'HTTP ${res.statusCode}';
+    throw _signInError(res);
+  }
+
+  SignInRejectedException _signInError(http.Response response) {
+    final fallback = 'Sign-in rejected (HTTP ${response.statusCode}).';
     try {
-      final err = jsonDecode(res.body);
-      if (err is Map && err.containsKey('detail')) {
-        detail = err['detail'].toString();
+      final body = jsonDecode(response.body);
+      final error = body is Map ? body['error'] : null;
+      if (error is Map) {
+        final message = error['message'];
+        final reason = error['reason_code'];
+        return SignInRejectedException(
+          message is String ? message : fallback,
+          reason is String ? reason : null,
+        );
       }
-    } catch (_) {}
-    throw Exception('Firebase authentication rejected ($detail)');
+    } on FormatException {
+      // A gateway may return HTML or an empty response body.
+    }
+    return SignInRejectedException(fallback, null);
   }
 
   /// POST /auth/refresh
@@ -254,9 +285,11 @@ class FrsApiService {
   }
 
   /// GET /academic/offerings/{offering_id}/class-pack
-  Future<Map<String, dynamic>> getClassPack(String offeringId) async {
+  Future<Map<String, dynamic>> getClassPack(String offeringId, {String? embeddingNamespace}) async {
     final res = await _client.get(
-      Uri.parse('$baseUrl/academic/offerings/$offeringId/class-pack'),
+      Uri.parse('$baseUrl/academic/offerings/$offeringId/class-pack').replace(
+        queryParameters: embeddingNamespace == null ? null : {'embedding_namespace': embeddingNamespace},
+      ),
       headers: _headers(),
     ).timeout(const Duration(seconds: 15));
     _checkAuthError(res);
@@ -274,6 +307,9 @@ class FrsApiService {
   Future<String?> createSession({
     required String offeringId,
     required int plannedUnits,
+    String? slotId,
+    String? sessionDate,
+    String? clientRequestId,
   }) async {
     final res = await _client.post(
       Uri.parse('$baseUrl/sessions'),
@@ -281,6 +317,9 @@ class FrsApiService {
       body: jsonEncode({
         'offering_id': offeringId,
         'planned_units': plannedUnits,
+        if (slotId != null) 'slot_id': slotId,
+        if (sessionDate != null) 'session_date': sessionDate,
+        if (clientRequestId != null) 'client_request_id': clientRequestId,
       }),
     ).timeout(const Duration(seconds: 8));
     _checkAuthError(res);
@@ -302,6 +341,7 @@ class FrsApiService {
     required int frameIndex,
     required List<int> imageBytes,
     required String filename,
+    void Function(int sent, int total)? onBytesSent,
   }) async {
     final uri = Uri.parse('$baseUrl/sessions/$sessionId/batches/$batchId/frames');
     final request = http.MultipartRequest('POST', uri);
@@ -310,21 +350,42 @@ class FrsApiService {
     }
     request.headers['Accept'] = 'application/json';
     request.fields['frame_index'] = frameIndex.toString();
-    request.files.add(
-      http.MultipartFile.fromBytes(
-        'file',
-        imageBytes,
-        filename: filename,
-      ),
-    );
+    Stream<List<int>> chunks() async* {
+      const chunkSize = 64 * 1024;
+      for (var start = 0; start < imageBytes.length; start += chunkSize) {
+        final end = (start + chunkSize).clamp(0, imageBytes.length);
+        yield imageBytes.sublist(start, end);
+        onBytesSent?.call(end, imageBytes.length);
+      }
+    }
+    request.files.add(http.MultipartFile('file', chunks(), imageBytes.length, filename: filename));
 
     final streamedResponse = await _client.send(request).timeout(const Duration(seconds: 20));
     final res = await http.Response.fromStream(streamedResponse);
     _checkAuthError(res);
     if (res.statusCode == 200 || res.statusCode == 201) {
+      final frame = _unwrap(res);
+      if (frame is! Map || frame['id'] is! String || (frame['id'] as String).isEmpty ||
+          frame['frame_index'] != frameIndex || frame['content_sha256'] is! String) {
+        throw StateError('Server did not acknowledge this frame.');
+      }
       return true;
     }
     throw Exception('Photo upload rejected by server on $uri (HTTP ${res.statusCode}): ${res.body}');
+  }
+
+  Future<Map<String, dynamic>> startManualReview(String sessionId) async {
+    final response = await _client.post(Uri.parse('$baseUrl/sessions/$sessionId/manual-review'),
+      headers: _headers(), body: '{}').timeout(const Duration(seconds: 8));
+    _checkAuthError(response);
+    if (response.statusCode == 200) {
+      final proposal = _unwrap(response);
+      if (proposal is Map<String, dynamic> && proposal['session_id'] == sessionId &&
+          proposal['candidates'] is List) {
+        return proposal;
+      }
+    }
+    throw StateError('Manual roster unavailable (HTTP ${response.statusCode}).');
   }
 
   /// GET /sessions/{id}/proposal
@@ -449,7 +510,10 @@ class FrsApiService {
         return CommitReceiptResponse.fromJson(payload);
       }
     }
-    throw Exception('Session commit failed on $baseUrl (HTTP ${res.statusCode}): ${res.body}');
+    if (res.statusCode >= 400 && res.statusCode < 500 && res.statusCode != 408 && res.statusCode != 429) {
+      throw CommitRejectedException(res.statusCode);
+    }
+    throw Exception('Session commit failed (HTTP ${res.statusCode})');
   }
 
   /// GET /sessions/{id}/receipt

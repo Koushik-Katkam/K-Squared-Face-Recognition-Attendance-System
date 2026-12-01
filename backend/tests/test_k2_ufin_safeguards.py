@@ -148,6 +148,7 @@ def test_stage_b_pytorch_to_onnx_numerical_equivalence(tmp_path: Path):
         dynamo=False,
     )
 
+    onnxruntime.disable_telemetry_events()
     sess = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     ort_emb, ort_qual, ort_pad = sess.run(None, {"input": sample.numpy()})
 
@@ -155,3 +156,129 @@ def test_stage_b_pytorch_to_onnx_numerical_equivalence(tmp_path: Path):
     assert np.max(np.abs(pt_emb.numpy() - ort_emb)) < 1e-4
     assert np.max(np.abs(pt_qual.numpy() - ort_qual)) < 1e-4
     assert np.max(np.abs(pt_pad.numpy() - ort_pad)) < 1e-4
+
+
+def test_stage_a_targets_decode_and_negative_frame():
+    from train_stage_a import assign, decode, loss_for_image, make_anchors
+    anchors = make_anchors(64, "cpu")
+    faces = torch.tensor([[.2,.2,.8,.8,.3,.4,.7,.4,.5,.5,.4,.7,.6,.7]])
+    labels, boxes, points = assign(anchors, faces)
+    positive = labels == 1
+    logits = torch.full((len(anchors), 1), -100.0)
+    logits[positive] = 100
+    box_output, kps_output = torch.zeros(len(anchors),4), torch.zeros(len(anchors),10)
+    box_output[positive], kps_output[positive] = boxes, points
+    result, landmarks = decode((logits, box_output, kps_output), anchors, .5)
+    torch.testing.assert_close(result, faces[:, :4])
+    torch.testing.assert_close(landmarks.flatten(1), faces[:, 4:])
+    assert torch.isfinite(loss_for_image((logits, box_output, kps_output), anchors, faces[:0]))
+
+
+def test_frozen_identification_policy_rejects_overlap_and_counts_unknowns():
+    from calibrate_identification import calibrate, evaluate
+    def rows(prefix):
+        return [dict(probe_id=prefix+"1", capture_group=prefix, truth="A", candidate="A", score=.8, second_score=.2),
+                dict(probe_id=prefix+"2", capture_group=prefix, truth=None, candidate="A", score=.79, second_score=.21)]
+    data = dict(model_sha256="a"*64, gallery_protocol="two members", label_version="v1", probes=rows("cal"))
+    policy = calibrate(data, "digest-1", 0, [0., .1])
+    with pytest.raises(ValueError, match="overlap"):
+        evaluate(policy, dict(data, split="holdout"), "digest-2")
+    report = evaluate(policy, dict(data, probes=rows("hold"), split="holdout"), "digest-3")
+    assert report["counts"]["correct"] == 1
+    assert report["counts"]["unknown_false_identification_rate"] == 0.0
+
+
+def test_stage_a_multiscale_resume_replays_uninterrupted_weights(tmp_path):
+    import argparse
+    from train_stage_a import run
+    args = argparse.Namespace(epochs=2, batch_size=2, sizes=[64,96], seed=12, score_threshold=.5,
+                              synthetic_smoke=True, variant="nano", device="cpu", output=tmp_path/"full", resume=False)
+    run(args)
+    args.output = tmp_path/"resumed"
+    args.epochs = 1
+    run(args)
+    args.resume, args.epochs = True, 2
+    run(args)
+    filename = "synthetic-stage-a.pt"
+    full = torch.load(tmp_path/"full"/filename, weights_only=True)
+    resumed = torch.load(args.output/filename, weights_only=True)
+    for name, weights in full["model"].items():
+        torch.testing.assert_close(weights, resumed["model"][name], atol=0, rtol=0)
+    assert full["validation"] == resumed["validation"]
+    assert not resumed["production_approved"]
+
+
+def test_stage_a_manifest_detects_tamper_and_capture_group_leakage(tmp_path):
+    import hashlib
+    import json
+    import numpy as np
+    from train_stage_a import read_manifest
+    rng = np.random.default_rng(42)
+    records = []
+    for split in ("train", "validation"):
+        path = tmp_path / (split + ".png")
+        Image.fromarray(rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)).save(path)
+        records.append(dict(image=path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                            split=split, capture_group=split,
+                            faces=[[.2,.2,.8,.8,.3,.4,.7,.4,.5,.5,.4,.7,.6,.7]]))
+    path = tmp_path/"annotations.json"
+    def write_manifest():
+        path.write_text(json.dumps({"authorization_reference":"TEST_FIXTURE","samples":records}))
+    write_manifest()
+    splits, _ = read_manifest(path)
+    assert len(splits["validation"]) == 1
+    records[1]["capture_group"] = "train"
+    write_manifest()
+    with pytest.raises(ValueError, match="Capture group"):
+        read_manifest(path)
+    records[1]["capture_group"] = "validation"
+    records[1]["sha256"] = "0"*64
+    write_manifest()
+    with pytest.raises(ValueError, match="hash mismatch"):
+        read_manifest(path)
+
+
+def test_stage_b_resumes_optimizer_and_rng_after_interruption(tmp_path, monkeypatch):
+    import os
+    from functools import partial
+    monkeypatch.setattr(ufin_train, "SyntheticSmokeDataset",
+                        partial(ufin_train.SyntheticSmokeDataset, num_identities=3, samples_per_id=2))
+    config = dict(epochs=2, batch_size=5, synthetic_smoke_test=True, embedding_dim=256, seed=99)
+    full = ufin_train.train_stage_b(output_dir=tmp_path/"full", **config)
+    replace = os.replace
+    def interrupt_after_checkpoint(source, target):
+        replace(source, target)
+        raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(ufin_train.os, "replace", interrupt_after_checkpoint)
+        with pytest.raises(KeyboardInterrupt):
+            ufin_train.train_stage_b(output_dir=tmp_path/"resumed", **config)
+    resumed = ufin_train.train_stage_b(output_dir=tmp_path/"resumed", resume=True, **config)
+    expected = torch.load(full, weights_only=True)
+    actual = torch.load(resumed, weights_only=True)
+    assert actual["epoch"] == 2 and actual["embedding_dim"] == 256
+    for name in ("model_state_dict","arcface_state_dict"):
+        for key, tensor in expected[name].items():
+            torch.testing.assert_close(actual[name][key], tensor, rtol=0, atol=0)
+
+
+def test_dhash_index_matches_exhaustive_scan():
+    import random
+    from dataset_manifest import NearDuplicateIndex
+    rng = random.Random(123)
+    originals = [rng.getrandbits(64) for _ in range(40)]
+    values = originals + [v ^ 0x2000000000000001 for v in originals] + [originals[0]]
+    for radius in (0, 1, 2, 4, 8, 64):
+        index = NearDuplicateIndex(radius)
+        for i, value in enumerate(values):
+            expected = [(j, (prev ^ value).bit_count()) for j, prev in enumerate(values[:i])
+                        if (prev ^ value).bit_count() <= radius]
+            assert list(index.matches(value)) == expected
+            index.add(value)
+
+
+@pytest.mark.parametrize("quality,spoof", [("nan", "0"), ("1.01", ""), (".8", "3")])
+def test_invalid_auxiliary_labels_fail_closed(tmp_path, quality, spoof):
+    (tmp_path / "labels_manifest.csv").write_text(f"rel_path,quality_score,is_spoof\nidentity/crop.png,{quality},{spoof}\n")
+    with pytest.raises(ValueError):
+        ufin_train._load_annotations_manifest(tmp_path)

@@ -30,6 +30,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        AttendanceSyncJob.attach(this, flutterEngine)
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, connectivityChannelName)
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -150,5 +151,10 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        AttendanceSyncJob.detach(flutterEngine)
+        super.cleanUpFlutterEngine(flutterEngine)
     }
 }

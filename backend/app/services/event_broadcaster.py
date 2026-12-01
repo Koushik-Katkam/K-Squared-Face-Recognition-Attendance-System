@@ -6,15 +6,18 @@ and authenticated fan-out without leaking database connections.
 
 import asyncio
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 from typing import AsyncGenerator, List, Optional, Set
+from pydantic import ValidationError
+from sqlalchemy import func, select, text, tuple_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.domain.enums import UserRole
 from app.domain.models.academic import SubjectOffering, User
 from app.domain.models.session import AttendanceSession
+from app.domain.models.outbox import OutboxEvent
 from app.schemas.events import EventMessage, RealtimeEventType
 
 logger = logging.getLogger(__name__)
@@ -59,7 +62,6 @@ class EventBroadcaster:
         Recorded with is_published=False so the outbox relay guarantees at-least-once delivery.
         """
         try:
-            from app.domain.models.outbox import OutboxEvent
             outbox_entry = OutboxEvent(
                 id=event.event_id,
                 event_type=event.event_type.value if hasattr(event.event_type, "value") else str(event.event_type),
@@ -71,97 +73,76 @@ class EventBroadcaster:
             )
             db.add(outbox_entry)
             db.flush()
-        except SQLAlchemyError as exc:
-            logger.error("Transactional outbox write failed for event %s on channel %s: %s", event.event_id, event.channel, exc, exc_info=True)
+        except SQLAlchemyError:
+            logger.error("Transactional outbox write failed for event %s", event.event_id)
             raise
 
     def dispatch_pending_outbox_events(self, db: Session, batch_size: int = 50) -> int:
-        """
-        Transactional outbox relay: claims pending outbox rows with SKIP LOCKED on PostgreSQL,
-        dispatches unique events to active in-memory subscribers, and marks rows published.
-        """
-        from app.domain.models.outbox import OutboxEvent
-
-        pending = (
-            db.query(OutboxEvent)
-            .filter(OutboxEvent.is_published == False)
-            .order_by(OutboxEvent.created_at.asc())
+        """Assign a durable publication order after the producing transaction commits."""
+        if db.get_bind().dialect.name == "postgresql":
+            # Serialize publication (not production). A competing poller returns immediately.
+            if not db.scalar(text("SELECT pg_try_advisory_xact_lock(17987, 2)")):
+                return 0
+        pending = db.scalars(
+            select(OutboxEvent).where(OutboxEvent.is_published.is_(False))
+            .order_by(OutboxEvent.created_at, OutboxEvent.id).limit(batch_size)
             .with_for_update(skip_locked=True)
-            .limit(batch_size)
-            .all()
-        )
-        count = 0
-        now = datetime.now(timezone.utc)
+        ).all()
+        if not pending:
+            return 0
+        latest = db.scalar(select(func.max(OutboxEvent.published_at)))
+        stamp = datetime.now(timezone.utc)
+        if latest is not None:
+            if latest.tzinfo is None:
+                latest = latest.replace(tzinfo=timezone.utc)
+            stamp = max(stamp, latest + timedelta(microseconds=1))
         for entry in pending:
-            try:
-                ev_type = RealtimeEventType(entry.event_type)
-            except ValueError:
-                ev_type = RealtimeEventType.SESSION_STATE_CHANGED
-            event = EventMessage(
-                event_id=entry.id,
-                event_type=ev_type,
-                timestamp=entry.created_at,
-                channel=entry.channel,
-                payload=entry.payload,
-            )
-            if self._mark_seen(event.event_id):
-                self._history.append(event)
-                dead_queues = set()
-                for q in list(self._subscribers):
-                    if not self._enqueue_subscriber(q, event):
-                        dead_queues.add(q)
-                self._subscribers.difference_update(dead_queues)
             entry.is_published = True
-            entry.published_at = now
-            count += 1
-        if count > 0:
-            db.flush()
-        return count
+            entry.published_at = stamp
+            stamp += timedelta(microseconds=1)
+        db.flush()
+        return len(pending)
 
-    def fetch_replay_events(
-        self,
-        db: Session,
-        allowed_channels: Set[str],
-        last_event_id: Optional[str],
-    ) -> List[EventMessage]:
-        """Fetches missed outbox events synchronously so streaming loops never retain a DB session."""
+    @staticmethod
+    def published_query(channels: Set[str]):
+        stmt = select(OutboxEvent).where(OutboxEvent.is_published.is_(True))
+        if "all" not in channels:
+            stmt = stmt.where(OutboxEvent.channel.in_(channels))
+        return stmt
+
+    def stream_cursor(self, db: Session, channels: Set[str], last_event_id: Optional[str]):
+        stmt = self.published_query(channels)
+        if last_event_id:
+            stmt = stmt.where(OutboxEvent.id == last_event_id)
+        row = db.scalars(stmt.order_by(OutboxEvent.published_at.desc(), OutboxEvent.id.desc()).limit(1)).first()
+        return (row.published_at, row.id) if row else None
+
+    def read_published_page(self, db: Session, channels: Set[str], cursor, limit: int = 100):
+        stmt = self.published_query(channels)
+        if cursor is not None:
+            stmt = stmt.where(tuple_(OutboxEvent.published_at, OutboxEvent.id) > cursor)
+        rows = db.scalars(stmt.order_by(OutboxEvent.published_at, OutboxEvent.id).limit(limit)).all()
+        events = []
+        for row in rows:
+            try:
+                events.append(EventMessage(event_id=row.id, event_type=row.event_type, timestamp=row.created_at,
+                                           channel=row.channel, payload=row.payload))
+            except ValidationError:
+                logger.warning("Skipping unsupported event %s while replaying the outbox", row.id)
+        return events, (rows[-1].published_at, rows[-1].id) if rows else cursor
+
+    def fetch_replay_events(self, db: Session, allowed_channels: Set[str], last_event_id: Optional[str]):
         if not last_event_id:
             return []
-        from app.domain.models.outbox import OutboxEvent
-
-        events: List[EventMessage] = []
-        try:
-            target_ev = db.query(OutboxEvent).filter(OutboxEvent.id == last_event_id).first()
-            query = db.query(OutboxEvent)
-            if target_ev:
-                query = query.filter(
-                    (OutboxEvent.created_at > target_ev.created_at) |
-                    ((OutboxEvent.created_at >= target_ev.created_at) & (OutboxEvent.id != target_ev.id))
-                )
-            query = query.order_by(OutboxEvent.created_at.asc()).limit(100)
-            for row in query.all():
-                if row.channel in allowed_channels or "all" in allowed_channels:
-                    try:
-                        ev_type = RealtimeEventType(row.event_type)
-                    except ValueError:
-                        ev_type = RealtimeEventType.SESSION_STATE_CHANGED
-                    events.append(
-                        EventMessage(
-                            event_id=row.id,
-                            event_type=ev_type,
-                            timestamp=row.created_at,
-                            channel=row.channel,
-                            payload=row.payload,
-                        )
-                    )
-        except SQLAlchemyError as exc:
-            logger.warning("Failed to load outbox replay events after %s: %s", last_event_id, exc)
+        cursor = self.stream_cursor(db, allowed_channels, last_event_id)
+        events, _ = self.read_published_page(db, allowed_channels, cursor)
         return events
 
     async def publish(self, event: EventMessage, db: Optional[Session] = None) -> None:
         """Publish an event to the outbox (if db provided) and connected subscriber queues."""
         if db is not None:
             self._write_outbox(event, db)
+            return
 
         async with self._lock:
             self._mark_seen(event.event_id)
@@ -176,6 +157,7 @@ class EventBroadcaster:
         """Synchronous helper to persist outbox events from worker or sync service transactions."""
         if db is not None:
             self._write_outbox(event, db)
+            return
 
         try:
             loop = asyncio.get_running_loop()
@@ -236,15 +218,17 @@ def validate_channel_subscription(user: User, channel: str, db: Session) -> bool
     """
     Validate whether the given user has permission to subscribe to a specific channel.
     """
-    if user.role in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN):
+    if user.role == UserRole.DEVELOPER:
+        return False
+    if user.role == UserRole.SUPER_ADMIN:
         return True
 
     if channel.startswith("user:"):
         target_uid = channel.split(":", 1)[1]
-        return user.id == target_uid
+        return user.id == target_uid or (user.role == UserRole.STUDENT and user.student_id == target_uid)
 
     if channel.startswith("department:"):
-        if user.role not in (UserRole.DEVELOPER, UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.SUB_ADMIN, UserRole.FACULTY):
+        if user.role not in (UserRole.ADMIN, UserRole.SUB_ADMIN, UserRole.FACULTY):
             return False
         target_dept_id = channel.split(":", 1)[1]
         return user.department_id is not None and user.department_id == target_dept_id

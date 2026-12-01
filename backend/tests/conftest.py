@@ -42,6 +42,27 @@ from app.domain.models.academic import (
 from app.domain.models.student import Student, Enrollment
 
 
+@pytest.fixture(scope="module")
+def authorized_gallery_db():
+    """Open only an explicitly supplied, authorized evaluation gallery."""
+    from sqlalchemy import text
+    from sqlalchemy.engine import make_url
+
+    url = os.getenv("TEST_AUTHORIZED_GALLERY_URL")
+    if not url:
+        pytest.skip("Authorized read-only test gallery is not configured.")
+    parsed = make_url(url)
+    if parsed.get_backend_name() != "postgresql":
+        pytest.fail("The authorized test gallery requires a PostgreSQL URL.", pytrace=False)
+    gallery = create_engine(parsed, hide_parameters=True)
+    try:
+        with Session(gallery) as session:
+            session.execute(text("SET TRANSACTION READ ONLY"))
+            yield session
+    finally:
+        gallery.dispose()
+
+
 @pytest.fixture(scope="function")
 def db_session():
     """Provides an isolated database session per test."""
@@ -142,6 +163,10 @@ def seed_data(db_session: Session):
     e2 = Enrollment(student_id=s2.id, offering_id=offering.id, status=EnrollmentStatus.ACTIVE, effective_start=today - timedelta(days=30))
     e3 = Enrollment(student_id=s3.id, offering_id=offering.id, status=EnrollmentStatus.ACTIVE, effective_start=today - timedelta(days=30))
     db_session.add_all([e1, e2, e3])
+
+    from app.services.consent_service import record_consent
+    for student in (s1, s2, s3):
+        record_consent(db_session, student.id, True, admin_user.id, "TEST_FIXTURE")
 
     db_session.commit()
 

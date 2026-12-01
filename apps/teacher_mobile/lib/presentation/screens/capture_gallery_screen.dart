@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -51,7 +52,7 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
         final hash = sha256.convert(bytes).toString();
         final frameId = 'FRM-${_uuid.v4().substring(0, 8).toUpperCase()}';
 
-        ref.read(sessionProvider.notifier).addCapturedFrame(
+        await ref.read(sessionProvider.notifier).addCapturedFrame(
           frameId: frameId,
           hash: hash,
           path: photo.path,
@@ -97,10 +98,11 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
       if (photos.isNotEmpty) {
         for (final photo in photos) {
           final bytes = await photo.readAsBytes();
-          if (bytes.isNotEmpty) {
+          if (bytes.isEmpty) throw StateError('One of the selected photos is empty. Re-select this photo.');
+          {
             final hash = sha256.convert(bytes).toString();
             final frameId = 'FRM-${_uuid.v4().substring(0, 8).toUpperCase()}';
-            ref.read(sessionProvider.notifier).addCapturedFrame(
+            await ref.read(sessionProvider.notifier).addCapturedFrame(
               frameId: frameId,
               hash: hash,
               path: photo.path,
@@ -262,7 +264,7 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                         backgroundColor: AppTheme.primaryNavy,
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                       ),
-                      onPressed: isProcessing ? null : () => _capturePhoto(),
+                      onPressed: isProcessing || sessionState.selectedOffering?['manual_mode'] == true ? null : _capturePhoto,
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -275,7 +277,7 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                         side: const BorderSide(color: AppTheme.primaryNavy),
                         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                       ),
-                      onPressed: isProcessing ? null : () => _pickGalleryPhotos(),
+                      onPressed: isProcessing || sessionState.selectedOffering?['manual_mode'] == true ? null : _pickGalleryPhotos,
                     ),
                   ),
                 ],
@@ -340,7 +342,7 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                   ),
                   if (frames.isNotEmpty)
                     Text(
-                      'Ready for upload',
+                      '${frames.where((f) => f['uploaded'] == true).length} of ${frames.length} acknowledged',
                       style: theme.textTheme.bodySmall?.copyWith(color: AppTheme.statusMatched),
                     ),
                 ],
@@ -408,7 +410,7 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                                       crossAxisAlignment: CrossAxisAlignment.start,
                                       children: [
                                         Text(
-                                          frame['frameId']?.toString() ?? 'FRAME',
+                                          frame['uploaded'] == true ? 'Uploaded · acknowledged' : 'Photo ${index + 1}',
                                           style: const TextStyle(
                                             fontWeight: FontWeight.bold,
                                             fontSize: 14,
@@ -426,12 +428,34 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                                       ],
                                     ),
                                   ),
+                                  if (frame['uploaded'] != true)
+                                    IconButton(tooltip: 'Preview photo', icon: const Icon(Icons.visibility_outlined),
+                                      onPressed: () async {
+                                        try {
+                                          final bytes = await ref.read(sessionProvider.notifier).framePreview(frame['frameId'] as String);
+                                          if (context.mounted) {
+                                            await showDialog<void>(context: context, builder: (ctx) => AlertDialog(
+                                            content: Image.memory(Uint8List.fromList(bytes)),
+                                            actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close'))],
+                                          ));
+                                          }
+                                        } catch (e) {
+                                          if (context.mounted) {
+                                            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+                                          }
+                                        }
+                                      }),
                                   IconButton(
+                                    tooltip: 'Remove photo',
                                     icon: const Icon(Icons.delete_outline, color: AppTheme.errorRed),
-                                    onPressed: isProcessing
+                                    onPressed: isProcessing || frame['attempted'] == true
                                         ? null
-                                        : () {
-                                            ref.read(sessionProvider.notifier).removeFrame(index);
+                                        : () async {
+                                            try {
+                                              await ref.read(sessionProvider.notifier).removeFrame(index);
+                                            } catch (e) {
+                                              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+                                            }
                                           },
                                   ),
                                 ],
@@ -442,6 +466,20 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                       ),
               ),
 
+              if (frames.isEmpty && !isProcessing)
+                TextButton.icon(icon: const Icon(Icons.fact_check_outlined), label: const Text('Start manual roll call'),
+                  onPressed: () async {
+                    try {
+                      await ref.read(sessionProvider.notifier).startManualRollCall();
+                      if (context.mounted) {
+                        Navigator.push(context, MaterialPageRoute(builder: (_) => const ProposalReviewScreen()));
+                      }
+                    } catch (e) {
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+                      }
+                    }
+                  }),
               // Processing indicator or Submit button
               if (isProcessing) ...[
                 Container(
@@ -454,6 +492,8 @@ class _CaptureGalleryScreenState extends ConsumerState<CaptureGalleryScreen> {
                   child: Column(
                     children: [
                       const LinearProgressIndicator(color: AppTheme.secondaryBlue),
+                      TextButton(onPressed: () => ref.read(sessionProvider.notifier).pauseUpload(),
+                        child: const Text('Pause after current request')),
                       const SizedBox(height: 12),
                       Text(
                         sessionState.uploadProgress ?? 'Processing photos with vision worker...',

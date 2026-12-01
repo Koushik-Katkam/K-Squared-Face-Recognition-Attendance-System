@@ -16,12 +16,14 @@ class LoginScreen extends ConsumerStatefulWidget {
 class _LoginScreenState extends ConsumerState<LoginScreen> {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
+  final _oneTimeCodeController = TextEditingController();
   bool _obscurePassword = true;
 
   @override
   void dispose() {
     _emailController.dispose();
     _passwordController.dispose();
+    _oneTimeCodeController.dispose();
     super.dispose();
   }
 
@@ -218,8 +220,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     }
 
     ref.read(apiProvider).liveDemoMode = true;
-    final success = await ref.read(authProvider.notifier).login(email, password);
-    if (!success && mounted) {
+    final success = await ref.read(authProvider.notifier).login(
+      email,
+      password,
+      oneTimeCode: _oneTimeCodeController.text,
+    );
+    if (!mounted) return;
+    _oneTimeCodeController.clear();
+    if (success) _passwordController.clear();
+    if (!success) {
       final err = ref.read(authProvider).errorMessage ?? 'Login failed.';
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -344,6 +353,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         // Institutional Email Field
                         TextField(
                           controller: _emailController,
+                          onChanged: (_) => _oneTimeCodeController.clear(),
                           keyboardType: TextInputType.emailAddress,
                           autocorrect: false,
                           decoration: InputDecoration(
@@ -382,6 +392,24 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                             contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                           ),
                         ),
+                        if (authState.requestAuthenticatorCode) ...[
+                          const SizedBox(height: 16),
+                          TextField(
+                            controller: _oneTimeCodeController,
+                            autofocus: true,
+                            autofillHints: const [AutofillHints.oneTimeCode],
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            obscureText: true,
+                            maxLength: 32,
+                            decoration: InputDecoration(
+                              labelText: 'Authenticator or recovery code',
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 24),
 
                         // Sign In Button

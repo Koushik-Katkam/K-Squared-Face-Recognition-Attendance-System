@@ -17,7 +17,6 @@ class ClassPackScreen extends ConsumerStatefulWidget {
 class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
   final ClassPackManager _manager = ClassPackManager();
   String? _downloadingPackId;
-  double _downloadProgress = 0.0;
 
   @override
   void initState() {
@@ -46,7 +45,6 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
   Future<void> _handleDownload(ClassDataPack pack) async {
     setState(() {
       _downloadingPackId = pack.id;
-      _downloadProgress = 0.0;
     });
 
     try {
@@ -59,15 +57,11 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
         apiService: api,
         expectedFacultyId: authState.userId,
         expectedModelArtifactId: activeModelArtifactId,
-        onProgress: (p) {
-          if (mounted) setState(() => _downloadProgress = p);
-        },
       );
 
       if (mounted) {
         setState(() {
           _downloadingPackId = null;
-          _downloadProgress = 0.0;
         });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -80,7 +74,6 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
       if (mounted) {
         setState(() {
           _downloadingPackId = null;
-          _downloadProgress = 0.0;
         });
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -373,22 +366,12 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
                             Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    const Text(
-                                      'Downloading roster & embeddings...',
-                                      style: TextStyle(fontSize: 12, color: AppTheme.primaryNavy),
-                                    ),
-                                    Text(
-                                      '${(_downloadProgress * 100).toInt()}%',
-                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
-                                    ),
-                                  ],
+                                const Text(
+                                  'Installing class pack…',
+                                  style: TextStyle(fontSize: 12, color: AppTheme.primaryNavy),
                                 ),
                                 const SizedBox(height: 6),
                                 LinearProgressIndicator(
-                                  value: _downloadProgress,
                                   backgroundColor: Colors.grey.shade200,
                                   color: AppTheme.primaryNavy,
                                 ),
@@ -407,7 +390,7 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
                                   ),
                                   icon: const Icon(Icons.download_rounded, size: 16),
                                   label: const Text('Download Class Pack'),
-                                  onPressed: () => _handleDownload(pack),
+                                  onPressed: _downloadingPackId == null ? () => _handleDownload(pack) : null,
                                 ),
                               if (pack.isDownloaded) ...[
                                 Text(

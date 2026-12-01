@@ -16,22 +16,37 @@ from app.core.errors import AuthenticationError
 logger = logging.getLogger(__name__)
 
 
+PASSWORD_ITERATIONS = 600_000
+_PASSWORD_HASH_PREFIX = f"pbkdf2_sha256:{PASSWORD_ITERATIONS}:"
+DUMMY_PASSWORD_HASH = f"{_PASSWORD_HASH_PREFIX}{'00' * 16}:{'00' * 32}"
+
+
 def hash_password(password: str) -> str:
-    """Hashes password using PBKDF2-HMAC-SHA256 with 100,000 iterations and salt."""
     salt = os.urandom(16)
-    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
-    return f"{salt.hex()}:{key.hex()}"
+    key = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
+    return f"{_PASSWORD_HASH_PREFIX}{salt.hex()}:{key.hex()}"
+
+
+def password_hash_needs_upgrade(stored_hash: str) -> bool:
+    return not stored_hash.startswith(_PASSWORD_HASH_PREFIX)
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verifies a plain password against the stored salt:hash string."""
+    """Accept the current format and the legacy password hash during migration."""
     try:
-        salt_hex, key_hex = hashed_password.split(":")
+        if hashed_password.startswith(_PASSWORD_HASH_PREFIX):
+            salt_hex, key_hex = hashed_password.removeprefix(_PASSWORD_HASH_PREFIX).split(":")
+            iterations = PASSWORD_ITERATIONS
+        else:
+            salt_hex, key_hex = hashed_password.split(":")
+            iterations = 100_000
         salt = bytes.fromhex(salt_hex)
         expected_key = bytes.fromhex(key_hex)
-        computed_key = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt, 100_000)
+        if len(salt) != 16 or len(expected_key) != 32:
+            return False
+        computed_key = hashlib.pbkdf2_hmac("sha256", plain_password.encode("utf-8"), salt, iterations)
         return hmac.compare_digest(computed_key, expected_key)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, AttributeError):
         return False
 
 
@@ -43,7 +58,7 @@ def create_access_token(
 ) -> str:
     """Creates a signed, scoped JWT access token."""
     now = datetime.now(timezone.utc)
-    if expires_delta:
+    if expires_delta is not None:
         expire = now + expires_delta
     else:
         expire = now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
@@ -55,6 +70,8 @@ def create_access_token(
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
         "iss": settings.APP_NAME,
+        "aud": settings.JWT_AUDIENCE,
+        "purpose": "access",
     }
     if additional_claims:
         payload.update(additional_claims)
@@ -70,6 +87,8 @@ def decode_access_token(token: str) -> Dict[str, Any]:
             settings.SECRET_KEY,
             algorithms=[settings.ALGORITHM],
             issuer=settings.APP_NAME,
+            audience=settings.JWT_AUDIENCE,
+            options={"require": ["exp", "iat", "iss", "sub", "aud", "purpose"]},
         )
         return payload
     except jwt.ExpiredSignatureError:
@@ -122,26 +141,5 @@ def verify_firebase_id_token(token: str) -> Dict[str, Any]:
             "token_type": "firebase_id_token",
             "firebase": decoded,
         }
-    except Exception as e:
-        raise AuthenticationError(f"Firebase token verification failed: {str(e)}", reason_code="FIREBASE_TOKEN_INVALID")
-
-
-def verify_token(token: str) -> Dict[str, Any]:
-    """
-    Unified token validator supporting both internal HMAC JWTs and Firebase ID tokens.
-    Tries internal JWT decoding first; falls back to Firebase ID token verification.
-    """
-    # 1. Try decoding as local signed JWT
-    try:
-        return decode_access_token(token)
-    except AuthenticationError as e:
-        if e.reason_code == "TOKEN_EXPIRED":
-            raise
-
-    # 2. Try Firebase ID token verification
-    try:
-        return verify_firebase_id_token(token)
-    except AuthenticationError as fb_exc:
-        logger.debug("Token verification failed Firebase fallback: %s", fb_exc.reason_code)
-
-    raise AuthenticationError("Invalid or expired authentication credentials", reason_code="TOKEN_INVALID")
+    except Exception as exc:
+        raise AuthenticationError("Firebase identity could not be verified.", reason_code="FIREBASE_TOKEN_INVALID") from exc

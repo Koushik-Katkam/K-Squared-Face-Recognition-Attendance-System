@@ -8,9 +8,9 @@ from datetime import datetime, timezone, timedelta
 import logging
 import os
 from pathlib import Path
-import tempfile
+import uuid
 from typing import Optional, List
-from sqlalchemy import select, func, and_, delete
+from sqlalchemy import select, func, and_, or_, update
 from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.errors import ResourceNotFoundError, PermissionDeniedError, BusinessRuleViolationError
@@ -20,6 +20,7 @@ from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubm
 from app.domain.models.session import AttendanceSession
 from app.domain.models.capture import CaptureBatch, Frame
 from app.domain.models.audit import AuditEvent
+from app.services.consent_service import consenting_students, lock_consent_revisions, record_consent
 from app.schemas.governance import (
     PurgeRequest,
     PurgeResponse,
@@ -46,13 +47,12 @@ class GovernanceService:
         """
         # 1. Student Consent Metrics
         total_students = db.execute(select(func.count(Student.id))).scalar() or 0
-        students_with_profiles = db.execute(
-            select(func.count(func.distinct(EnrollmentProfile.student_id)))
-            .where(EnrollmentProfile.is_active == True)
+        students_with_consent = db.execute(
+            select(func.count()).select_from(consenting_students().subquery())
         ).scalar() or 0
 
-        students_withheld = max(0, total_students - students_with_profiles)
-        compliance_pct = round((students_with_profiles / total_students * 100.0), 2) if total_students > 0 else 100.0
+        students_withheld = max(0, total_students - students_with_consent)
+        compliance_pct = round((students_with_consent / total_students * 100.0), 2) if total_students > 0 else 100.0
 
         # 2. Frame Storage & Purge Metrics
         total_frames = db.execute(select(func.count(Frame.id))).scalar() or 0
@@ -76,7 +76,7 @@ class GovernanceService:
 
         return GovernanceSummaryResponse(
             total_students=total_students,
-            students_with_biometric_consent=students_with_profiles,
+            students_with_biometric_consent=students_with_consent,
             students_withheld_consent=students_withheld,
             consent_compliance_percentage=compliance_pct,
             total_captured_frames=total_frames,
@@ -102,7 +102,7 @@ class GovernanceService:
         3. Removes physical image files from disk.
         4. Updates Frame status to PURGED and records audit trail.
         """
-        if user.role not in [UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.DEVELOPER]:
+        if user.role not in [UserRole.SUPER_ADMIN, UserRole.ADMIN]:
             raise PermissionDeniedError(
                 message="Only system administrators may execute data retention purges.",
                 reason_code="ADMIN_PRIVILEGE_REQUIRED",
@@ -127,44 +127,44 @@ class GovernanceService:
             cutoff = now - timedelta(days=request.retention_days)
             stmt = stmt.where(AttendanceSession.finalized_at <= cutoff)
 
-        target_frames = list(db.execute(stmt).scalars().all())
-
-        freed_bytes = 0
-        purged_count = 0
-
+        # Lock frame rows while creating their durable intents. The retry worker
+        # uses the same path as this synchronous retention endpoint.
+        target_frames = list(db.scalars(stmt.with_for_update(of=Frame)).all())
+        record_ids = []
         for frame in target_frames:
-            deleted_ok = False
-            if frame.storage_path and not frame.storage_path.startswith("[CONFIRMED_PURGED"):
-                deleted_ok, file_size, _err = GovernanceService._perform_physical_storage_deletion(frame.storage_path)
-                if deleted_ok:
-                    freed_bytes += file_size
-                    frame.storage_path = f"[PURGED_AT_CONFIRMED_{now.isoformat()}]"
-                    frame.status = "PURGED"
-                    purged_count += 1
-                else:
-                    frame.status = "DELETION_FAILED"
-                    # Preserve pointer and track durable failure for bounded retry (Section 4.1)
-                    GovernanceService.execute_durable_biometric_deletion(
-                        db=db,
-                        student_id=request.session_id or "RETENTION_PURGE",
-                        roll_number="N/A",
-                        target_type="RAW_FRAME",
-                        target_id=frame.id,
-                        storage_path=frame.storage_path,
-                        user_id=user.id,
-                    )
-            elif frame.storage_path and frame.storage_path.startswith("[CONFIRMED_PURGED"):
-                frame.status = "PURGED"
-                purged_count += 1
+            if frame.status in ("DELETION_PENDING", "DELETION_FAILED"):
+                existing = db.scalar(select(BiometricDeletionRecord.id).where(
+                    BiometricDeletionRecord.target_type == "RAW_FRAME",
+                    BiometricDeletionRecord.target_id == frame.id,
+                    BiometricDeletionRecord.storage_path == frame.storage_path,
+                ).limit(1))
+                if existing:
+                    record_ids.append(existing)
+                    continue
 
+            record = BiometricDeletionRecord(
+                target_type="RAW_FRAME", target_id=frame.id, storage_path=frame.storage_path,
+                roll_number="N/A", requested_by_user_id=user.id,
+            )
+            db.add(record)
+            db.flush()
+            record_ids.append(record.id)
+            frame.status = "DELETION_PENDING"
+
+        # This endpoint returns measured removals. Commit the request and its
+        # durable locators first so a process crash leaves every asset recoverable.
+        db.commit()
+        result = GovernanceService.process_pending_biometric_deletions(
+            db, limit=len(record_ids), record_ids=record_ids,
+        )
         # Emit append-only AuditEvent
         audit = AuditEvent(
             session_id=request.session_id,
             actor_id=user.id,
             action=AuditAction.DATA_PURGE_EXECUTED,
-            reason=f"Raw classroom photo frames purged per institutional retention policy (retention_days={request.retention_days}).",
+            reason=f"Raw classroom photo frame deletion processed per institutional retention policy (retention_days={request.retention_days}).",
             before_state={"target_frames_count": len(target_frames)},
-            after_state={"purged_frames_count": purged_count, "freed_bytes": freed_bytes},
+            after_state={"purged_frames_count": result["confirmed"], "freed_bytes": result["freed_bytes"]},
             correlation_id=correlation_id,
             timestamp=now,
         )
@@ -172,14 +172,13 @@ class GovernanceService:
         db.flush()
 
         return PurgeResponse(
-            purged_frames_count=purged_count,
-            freed_bytes=freed_bytes,
+            purged_frames_count=result["confirmed"],
+            freed_bytes=result["freed_bytes"],
             retention_days=request.retention_days,
             audit_event_id=audit.id,
             executed_at=now,
         )
 
-    @staticmethod
     @staticmethod
     def _safe_unlink_within_storage_root(storage_path: str) -> tuple[bool, int, Optional[str]]:
         """
@@ -190,7 +189,7 @@ class GovernanceService:
             allowed_root = Path(settings.STORAGE_DIR).resolve()
             target_path = Path(storage_path).resolve()
             if not target_path.is_relative_to(allowed_root):
-                msg = f"Storage path {storage_path} is outside authorized storage root {allowed_root}"
+                msg = "Deletion locator is outside the authorized storage root"
                 logger.warning(msg)
                 return False, 0, msg
             if target_path.exists():
@@ -199,15 +198,15 @@ class GovernanceService:
                 return True, file_size, None
             return True, 0, None
         except OSError as exc:
-            msg = f"Exception during local storage deletion: {exc}"
-            logger.error("Failed to delete local storage asset %s: %s", storage_path, exc)
+            msg = f"Local storage deletion failed ({type(exc).__name__})"
+            logger.error(msg)
             return False, 0, msg
 
     @staticmethod
     def _perform_physical_storage_deletion(storage_path: str) -> tuple[bool, int, Optional[str]]:
         """Executes physical deletion against remote Cloudinary URLs or local STORAGE_DIR assets."""
-        if not storage_path or storage_path.startswith("[CONFIRMED_PURGED"):
-            return True, 0, None
+        if not storage_path or storage_path.startswith(("[CONFIRMED_PURGED", "[PURGED_", "[PENDING_PURGE")):
+            return False, 0, "Missing original storage locator"
 
         if storage_path.startswith("http://") or storage_path.startswith("https://"):
             from app.services.storage_service import CloudinaryStorageService
@@ -217,152 +216,94 @@ class GovernanceService:
                     return False, 0, "CloudinaryStorageService.delete_image returned False"
                 return True, 0, None
             except Exception as exc:
-                msg = f"Exception during remote storage deletion: {exc}"
-                logger.error("Failed to delete remote storage asset %s: %s", storage_path, exc)
+                msg = f"Remote storage deletion failed ({type(exc).__name__})"
+                logger.error(msg)
                 return False, 0, msg
 
         return GovernanceService._safe_unlink_within_storage_root(storage_path)
 
-    def execute_durable_biometric_deletion(
-        db: Session,
-        student_id: str,
-        roll_number: str,
-        target_type: str,
-        target_id: str,
-        storage_path: str,
-        user_id: Optional[str] = None,
-    ) -> bool:
-        """
-        Executes verified physical storage deletion with durable state tracking (Section 4.1).
-        Uses session flush() inside caller transactions so batch/API units remain atomic (NEW-56).
-        """
-        if not storage_path or storage_path.startswith("[CONFIRMED_PURGED"):
-            return True
-
-        now = utc_now()
-
-        rec = db.execute(
-            select(BiometricDeletionRecord).where(
-                BiometricDeletionRecord.target_id == target_id,
-                BiometricDeletionRecord.target_type == target_type,
-            )
-        ).scalar_one_or_none()
-
-        if not rec:
-            rec = BiometricDeletionRecord(
-                student_id=student_id,
-                roll_number=roll_number,
-                target_type=target_type,
-                target_id=target_id,
-                storage_path=storage_path,
-                status=BiometricDeletionStatus.PENDING.value,
-                attempt_count=0,
-                max_attempts=5,
-                requested_by_user_id=user_id,
-            )
-            db.add(rec)
-            db.flush()
-        elif rec.storage_path != storage_path:
-            rec.storage_path = storage_path
-            rec.status = BiometricDeletionStatus.PENDING.value
-            rec.attempt_count = 0
-            rec.confirmed_deleted_at = None
-
-        rec.attempt_count += 1
-        db.flush()
-
-        deleted_ok, _freed_bytes, last_err = GovernanceService._perform_physical_storage_deletion(storage_path)
-
-        if deleted_ok:
-            rec.status = BiometricDeletionStatus.CONFIRMED.value
-            rec.confirmed_deleted_at = now
-            rec.last_error = None
-        else:
-            rec.status = BiometricDeletionStatus.FAILED.value
-            rec.last_error = last_err
-
-        db.flush()
-        return deleted_ok
+    @staticmethod
+    def queue_portrait_deletion(db: Session, submission: EnrollmentSubmission, student: Student, user: Optional[User]) -> None:
+        """Persist the asset locator with the withdrawal. Only the worker contacts storage."""
+        db.refresh(submission, attribute_names=["photo_storage_path"], with_for_update=True)
+        path = submission.photo_storage_path
+        if not path or path.startswith(("[CONFIRMED_PURGED", "[PENDING_PURGE")):
+            return
+        record = BiometricDeletionRecord(
+            student_id=student.id, roll_number=student.roll_number, target_type="ENROLLMENT_PORTRAIT",
+            target_id=submission.id, storage_path=path, requested_by_user_id=user.id if user else None,
+        )
+        db.add(record)
+        db.flush([record])
+        submission.photo_storage_path = f"[PENDING_PURGE_{record.id}]"
 
     @staticmethod
-    def process_pending_biometric_deletions(db: Session, limit: int = 50) -> dict:
-        """
-        Bounded retry engine for pending or failed biometric deletions with two-phase
-        claim-commit-execute isolation so PostgreSQL row locks are never dropped mid-loop (NEW-56).
-        """
-        from datetime import timedelta
-        from sqlalchemy import or_
-
+    def process_pending_biometric_deletions(
+        db: Session, limit: int = 50, *, record_ids: Optional[List[str]] = None,
+    ) -> dict:
+        """Commit claims before I/O; compare-and-set the claim token before recording its outcome."""
+        rec = BiometricDeletionRecord
         now = utc_now()
-        stale_claim_cutoff = now - timedelta(minutes=5)
+        stale = and_(rec.status == "CLAIMED", rec.updated_at <= now - timedelta(minutes=5))
+        # A crash on the final attempt leaves an uncertain external outcome.
+        # Keep the locator for investigation rather than invent a confirmation.
+        exhausted = update(rec).where(stale, rec.attempt_count >= rec.max_attempts)
+        available = and_(rec.attempt_count < rec.max_attempts,
+                         or_(rec.status.in_(["PENDING", "FAILED"]), stale))
+        stmt = select(rec).where(available).order_by(rec.created_at, rec.id)
+        if record_ids is not None:
+            stmt = stmt.where(rec.id.in_(record_ids))
+            exhausted = exhausted.where(rec.id.in_(record_ids))
+        db.execute(exhausted.values(status="FAILED", claim_token=None,
+                                    last_error="Final claim expired before deletion was confirmed.")
+                   .execution_options(synchronize_session="fetch"))
 
-        stmt = (
-            select(BiometricDeletionRecord)
-            .where(
-                and_(
-                    BiometricDeletionRecord.attempt_count < BiometricDeletionRecord.max_attempts,
-                    or_(
-                        BiometricDeletionRecord.status.in_([
-                            BiometricDeletionStatus.PENDING.value,
-                            BiometricDeletionStatus.FAILED.value,
-                        ]),
-                        and_(
-                            BiometricDeletionRecord.status == "CLAIMED",
-                            BiometricDeletionRecord.updated_at <= stale_claim_cutoff,
-                        ),
-                    ),
-                )
-            )
-            .limit(limit)
-        )
-        if db.bind and db.bind.dialect.name == "postgresql":
-            stmt = stmt.with_for_update(skip_locked=True)
-
-        records = list(db.execute(stmt).scalars().all())
-        if not records:
-            return {"processed": 0, "confirmed": 0, "failed": 0}
-
-        # Phase 1: Atomically claim all locked rows and commit once before external storage I/O
-        claimed_items = []
-        for r in records:
-            r.status = "CLAIMED"
-            r.attempt_count += 1
-            r.last_error = "Claimed by retry worker"
-            r.updated_at = now
-            claimed_items.append((r.id, r.target_type, r.target_id, r.storage_path))
+        records = db.scalars(stmt.limit(max(0, limit)).with_for_update(skip_locked=True)
+                             .execution_options(populate_existing=True)).all()
+        claims = []
+        for job in records:
+            token = str(uuid.uuid4())
+            claimed = db.execute(update(rec).where(rec.id == job.id, available).values(
+                status="CLAIMED", claim_token=token, attempt_count=rec.attempt_count + 1, updated_at=now,
+            ).execution_options(synchronize_session="fetch"))
+            if claimed.rowcount == 1:
+                claims.append((job.id, token, job.target_type, job.target_id, job.storage_path))
         db.commit()
 
-        # Phase 2: Execute external I/O unlocked and persist outcome per record
-        confirmed_count = 0
-        failed_count = 0
-        for rec_id, target_type, target_id, storage_path in claimed_items:
-            deleted_ok, _freed_bytes, last_err = GovernanceService._perform_physical_storage_deletion(storage_path)
-            rec = db.get(BiometricDeletionRecord, rec_id)
-            if not rec:
+        result = {"processed": len(claims), "confirmed": 0, "failed": 0, "freed_bytes": 0}
+        for job_id, token, kind, target_id, path in claims:
+            ok, freed, error = GovernanceService._perform_physical_storage_deletion(path)
+            finished = utc_now()
+            recorded = db.execute(update(rec).where(
+                rec.id == job_id, rec.status == "CLAIMED", rec.claim_token == token,
+                rec.updated_at > finished - timedelta(minutes=5),
+            ).values(status="CONFIRMED" if ok else "FAILED", claim_token=None,
+                     confirmed_deleted_at=finished if ok else None,
+                     last_error=None if ok else str(error)[:500], updated_at=finished)
+                .execution_options(synchronize_session="fetch"))
+            if recorded.rowcount != 1:
+                db.rollback()
                 continue
 
-            outcome_time = utc_now()
-            if deleted_ok:
-                rec.status = BiometricDeletionStatus.CONFIRMED.value
-                rec.confirmed_deleted_at = outcome_time
-                rec.last_error = None
-                confirmed_count += 1
-                if target_type == "ENROLLMENT_PORTRAIT":
-                    sub = db.get(EnrollmentSubmission, target_id)
-                    if sub:
-                        sub.photo_storage_path = f"[CONFIRMED_PURGED_{outcome_time.isoformat()}]"
-            else:
-                rec.status = BiometricDeletionStatus.FAILED.value
-                rec.last_error = last_err
-                failed_count += 1
-
+            if kind == "RAW_FRAME":
+                values = {"status": "DELETION_FAILED"}
+                if ok:
+                    values = {"status": "PURGED", "storage_path": f"[PURGED_AT_CONFIRMED_{finished.isoformat()}]"}
+                db.execute(update(Frame).where(Frame.id == target_id, Frame.storage_path == path).values(**values))
+            elif ok and kind == "ENROLLMENT_PORTRAIT":
+                # Old pending markers predate tokenized deletion. New markers bind
+                # to one job so replacing a portrait never clears the new pointer.
+                db.execute(update(EnrollmentSubmission).execution_options(synchronize_session=False).where(
+                    EnrollmentSubmission.id == target_id,
+                    or_(EnrollmentSubmission.photo_storage_path.in_([path, f"[PENDING_PURGE_{job_id}]"]),
+                        EnrollmentSubmission.photo_storage_path.startswith("[PENDING_PURGE_RETRY_",
+                                                                           autoescape=True)),
+                ).values(photo_storage_path=f"[CONFIRMED_PURGED_{finished.isoformat()}]"))
             db.commit()
-
-        return {
-            "processed": len(claimed_items),
-            "confirmed": confirmed_count,
-            "failed": failed_count,
-        }
+            result["confirmed" if ok else "failed"] += 1
+            if ok:
+                result["freed_bytes"] += freed
+        return result
 
     @staticmethod
     def get_biometric_deletion_summary(db: Session) -> dict:
@@ -371,7 +312,7 @@ class GovernanceService:
             func.count(BiometricDeletionRecord.id)
         ).group_by(BiometricDeletionRecord.status)
         counts = dict(db.execute(stmt).all())
-        pending = counts.get(BiometricDeletionStatus.PENDING.value, 0)
+        pending = counts.get(BiometricDeletionStatus.PENDING.value, 0) + counts.get("CLAIMED", 0)
         confirmed = counts.get(BiometricDeletionStatus.CONFIRMED.value, 0)
         failed = counts.get(BiometricDeletionStatus.FAILED.value, 0)
         return {
@@ -405,12 +346,21 @@ class GovernanceService:
 
         now = utc_now()
 
-        if user.role == UserRole.STUDENT and student.institutional_email != user.email:
-            raise PermissionDeniedError(
-                message="Students may only manage their own biometric consent status.",
-                reason_code="STUDENT_OWNERSHIP_REQUIRED",
-            )
+        if user.role == UserRole.STUDENT:
+            owns_record = (user.student_id == student.id if user.student_id else
+                           bool(user.email and student.institutional_email == user.email))
+            if not owns_record:
+                raise PermissionDeniedError(
+                    message="Students may only manage their own biometric consent status.",
+                    reason_code="STUDENT_OWNERSHIP_REQUIRED",
+                )
 
+        if user.role in (UserRole.ADMIN, UserRole.FACULTY) and (
+            not user.department_id or student.cohort.department_id != user.department_id
+        ):
+            raise PermissionDeniedError(message="Consent is outside your department.", reason_code="DEPARTMENT_ACCESS_RESTRICTED")
+        lock_consent_revisions(db, {student.id}, exclusive=True)
+        db.execute(select(Student.id).where(Student.id == student.id).with_for_update()).scalar_one()
         profiles_stmt = select(EnrollmentProfile).where(
             EnrollmentProfile.student_id == request.student_id
         )
@@ -434,24 +384,12 @@ class GovernanceService:
 
             subs = list(db.execute(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)).scalars().all())
             for s in subs:
-                old_path = s.photo_storage_path
-                if old_path and not old_path.startswith("[CONFIRMED_PURGED"):
-                    success = GovernanceService.execute_durable_biometric_deletion(
-                        db=db,
-                        student_id=student.id,
-                        roll_number=student.roll_number,
-                        target_type="ENROLLMENT_PORTRAIT",
-                        target_id=s.id,
-                        storage_path=old_path,
-                        user_id=user.id,
-                    )
-                    if success:
-                        s.photo_storage_path = f"[CONFIRMED_PURGED_{now.isoformat()}]"
-                    else:
-                        s.photo_storage_path = f"[PENDING_PURGE_RETRY_{now.isoformat()}]"
+                GovernanceService.queue_portrait_deletion(db, s, student, user)
                 s.status = EnrollmentSubmissionStatus.WITHDRAWN
                 s.consent_acknowledged = False
                 s.rejection_reason = f"Biometric consent revoked: {request.reason}"
+
+        consent = record_consent(db, student.id, request.consent_active, user.id, "CONSENT_TOGGLE")
 
         # Audit the consent lifecycle transition
         audit = AuditEvent(
@@ -459,8 +397,8 @@ class GovernanceService:
             actor_id=user.id,
             action=AuditAction.POST_COMMIT_OVERRIDE,
             reason=f"Biometric consent {'granted' if request.consent_active else 'withheld/revoked'}: {request.reason}",
-            before_state={"student_id": request.student_id, "active_before": not request.consent_active},
-            after_state={"student_id": request.student_id, "active_after": request.consent_active},
+            before_state={"student_id": request.student_id, "previous_consent_revision": consent.revision - 1},
+            after_state={"student_id": request.student_id, "active_after": request.consent_active, "consent_revision": consent.revision},
             correlation_id=correlation_id,
         )
         db.add(audit)
@@ -474,7 +412,7 @@ class GovernanceService:
             student_id=student.id,
             roll_number=student.roll_number,
             full_name=student.full_name,
-            biometric_consent_active=request.consent_active if profiles else False,
+            biometric_consent_active=consent.granted,
             profile_version=latest_profile.profile_version if latest_profile else None,
             embedding_namespace=latest_profile.embedding_namespace if latest_profile else None,
             alternative_roll_call_required=not request.consent_active or not profiles,
