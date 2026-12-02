@@ -29,12 +29,18 @@ export default function AttendanceReportsPage() {
   useEffect(() => {
     let current = true;
     setCatalogError(false);
-    Promise.all([getOfferings(), getTerms()]).then(([items, academicTerms]) => {
-      if (!current) return;
-      setOfferings(items);
-      setTerms(academicTerms ?? []);
-      setCatalogError(items === null);
-    });
+    void Promise.all([getOfferings(), getTerms()])
+      .then(([items, academicTerms]) => {
+        if (!current) return;
+        setOfferings(items);
+        setTerms(academicTerms ?? []);
+        setCatalogError(items === null);
+      })
+      .catch(() => {
+        if (!current) return;
+        setOfferings([]);
+        setCatalogError(true);
+      });
     return () => { current = false; };
   }, [refresh]);
 
@@ -43,11 +49,18 @@ export default function AttendanceReportsPage() {
     setReport(null);
     setFailedId("");
     setPage(0);
-    if (id) getOfferingAnalytics(id).then(data => {
-      if (!current) return;
-      if (data?.offering_id === id) setReport({ data, time: new Date() });
-      else setFailedId(id);
-    });
+    if (id) {
+      void getOfferingAnalytics(id)
+        .then(data => {
+          if (!current) return;
+          if (data?.offering_id === id) setReport({ data, time: new Date() });
+          else setFailedId(id);
+        })
+        .catch(() => {
+          if (!current) return;
+          setFailedId(id);
+        });
+    }
     return () => { current = false; };
   }, [id, refresh]);
 
@@ -63,7 +76,7 @@ export default function AttendanceReportsPage() {
     <header className="flex flex-wrap items-center justify-between gap-3">
       <div><h1 className="font-serif text-2xl font-bold">Attendance Ledger &amp; Analytics</h1>
         <p className="text-sm text-slate-600">Attendance uses the conducted units for which each student was eligible. A zero denominator is shown as N/A.</p></div>
-      <button className={action + " print:hidden"} onClick={() => setRefresh(n => n + 1)}>Refresh</button>
+      <button type="button" className={action + " print:hidden"} onClick={() => setRefresh(n => n + 1)}>Refresh</button>
     </header>
     {catalogError ? <p role="alert">The list of authorized offerings could not be loaded.</p>
       : offerings === null ? <p role="status">Loading offerings…</p>
@@ -86,7 +99,7 @@ export default function AttendanceReportsPage() {
         <a className={action} href={getOfferingAttendanceExportUrl(id)} download>Full offering CSV</a>
         <a className={action} href={getOfferingAttendanceXlsxExportUrl(id)} download>Full offering Excel</a>
         <a className={action} href={getOfferingCorrectionsExportUrl(id)} download>Correction history CSV</a>
-        <button className={action} onClick={() => window.print()}>Print filtered register</button>
+        <button type="button" className={action} onClick={() => window.print()}>Print filtered register</button>
         <label>Find a student<input type="search" className={field} value={search} onChange={e => { setSearch(e.target.value); setPage(0); }} placeholder="Name or roll number" /></label>
       </div>
       <p role="status" className="text-sm">{matches.length} of {rows.length} students{query && <> matching “{search.trim()}”</>}</p>
@@ -100,9 +113,9 @@ export default function AttendanceReportsPage() {
         </tr>)}</tbody>
       </table></div>
       {matches.length > pageSize && <nav aria-label="Register pages" className="flex items-center gap-4 print:hidden">
-        <button className={action} disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>
+        <button type="button" className={action} disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>
         <span>Page {page + 1} of {lastPage + 1}</span>
-        <button className={action} disabled={page >= lastPage} onClick={() => setPage(page + 1)}>Next</button>
+        <button type="button" className={action} disabled={page >= lastPage} onClick={() => setPage(page + 1)}>Next</button>
       </nav>}
     </>}
   </section>;

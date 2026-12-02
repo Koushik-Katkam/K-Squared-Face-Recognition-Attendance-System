@@ -134,8 +134,8 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y postgresql-client-16
-          python -m pip install --only-binary=:all: -r requirements-dev.lock
-          python -m pip install --no-build-isolation --no-deps -e ".[dev]"
+          python -m pip install --only-binary :all: --require-hashes --no-deps -r requirements-dev.lock
+          python -m pip install --only-binary :all: --no-build-isolation --no-deps -e ".[dev]"
 
       - name: Download Approved Vision Models
         run: python ../scripts/download_vision_models.py
@@ -253,8 +253,8 @@ jobs:
       - name: Install Backend & Playwright Dependencies
         run: |
           cd backend
-          python -m pip install --only-binary=:all: -r requirements-dev.lock
-          python -m pip install --no-build-isolation --no-deps -e ".[dev]"
+          python -m pip install --only-binary :all: --require-hashes --no-deps -r requirements-dev.lock
+          python -m pip install --only-binary :all: --no-build-isolation --no-deps -e ".[dev]"
           python -m playwright install --with-deps chromium
 
       - name: Run Playwright E2E Test Suite
@@ -447,7 +447,7 @@ jobs:
 
       - name: Audit Backend Dependencies
         run: |
-          python -m pip install --only-binary=:all: -r backend/requirements-audit.lock
+          python -m pip install --only-binary :all: --require-hashes --no-deps -r backend/requirements-audit.lock
           pip-audit -r backend/requirements.lock --desc
 
   # ============================================================================
@@ -474,10 +474,231 @@ jobs:
 
       - name: Install PyTorch CPU & Backend Test Dependencies
         run: |
-          python -m pip install --only-binary=:all: -r research/k2_ufin/requirements-ci.lock
-          python -m pip install --no-build-isolation --no-deps -e "./backend[dev]"
+          python -m pip install --only-binary :all: --require-hashes --no-deps -r research/k2_ufin/requirements-ci.lock
+          python -m pip install --only-binary :all: --no-build-isolation --no-deps -e "./backend[dev]"
           python -m pip check
           python -c "import torch, torchvision, onnx, onnxscript, onnxruntime"
 
       - name: Run K²-UFIN Training Safeguard Tests (PyTorch Active)
-        run: python -m pytest backend/tests/test_k2_ufin_safeguards.py -v
+        run: |
+          python -m pytest backend/tests/test_k2_ufin_safeguards.py -v
+          python -m pytest scripts/tests/test_cli_security_stress.py -v
+
+  # ============================================================================
+  # 12. Stressful PostgreSQL 16 Concurrency, RLS & Encrypted Recovery Suite
+  # ============================================================================
+  stress-pg16-concurrency-and-recovery:
+    name: Stressful PG16 Concurrency, RLS & Recovery CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgrespassword
+          POSTGRES_DB: k2_stress_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql+psycopg2://postgres:postgrespassword@localhost:5432/k2_stress_db
+      TEST_POSTGRES_URL: postgresql+psycopg2://postgres:postgrespassword@localhost:5432/k2_stress_db
+      APP_DB_PASSWORD: stress_app_password_123
+      APP_DB_WORKER_PASSWORD: stress_worker_password_123
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y postgresql-client-16
+          python -m pip install --only-binary :all: --require-hashes --no-deps -r requirements-dev.lock
+          python -m pip install --only-binary :all: --no-build-isolation --no-deps -e ".[dev]"
+
+      - name: Provision Restricted Roles & Run Migrations
+        env:
+          PGHOST: localhost
+          PGPASSWORD: postgrespassword
+          POSTGRES_USER: postgres
+          POSTGRES_DB: k2_stress_db
+        run: |
+          sh ../infra/postgres/init-roles.sh
+          alembic upgrade head
+
+      - name: Run Full PG16 Concurrency, RLS, Backup/Restore & E2E Stress Suite
+        run: |
+          python -m pytest \
+            tests/test_postgresql_concurrency_integration.py \
+            tests/test_postgresql_rls_isolation.py \
+            tests/test_database_backup_and_recovery.py \
+            tests/test_local_e2e_acceptance_pg16.py \
+            -v --durations=15
+
+  # ============================================================================
+  # 13. Stressful Auth, RBAC, Queue Fencing & Outbox Endurance CI
+  # ============================================================================
+  stress-auth-rbac-and-queue:
+    name: Stressful Auth, RBAC, Queue & Outbox CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --only-binary :all: --require-hashes --no-deps -r requirements-dev.lock
+          python -m pip install --only-binary :all: --no-build-isolation --no-deps -e ".[dev]"
+
+      - name: Run 2-Pass Auth, RBAC, Queue & Outbox Endurance Stress Suite
+        run: |
+          for pass in 1 2; do
+            echo "=== Endurance Stress Pass $pass ==="
+            python -m pytest \
+              tests/test_security_and_auth_stress.py \
+              tests/test_worker_queue_and_outbox_stress.py \
+              tests/test_auth_security.py \
+              tests/test_privileged_mfa.py \
+              tests/test_hierarchical_rbac_and_department_isolation.py \
+              tests/test_queue_retry_reclamation.py \
+              tests/test_outbox_broadcaster.py \
+              tests/test_slo_and_dead_letter.py \
+              tests/test_rate_limiter.py \
+              tests/test_circuit_breaker.py \
+              -v --durations=10
+          done
+
+  # ============================================================================
+  # 14. Stressful CLI Security (CWE-22/88/918) & Supply Chain Lockfile CI
+  # ============================================================================
+  stress-cli-security-and-supply-chain:
+    name: Stressful CLI Security & Supply Chain CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --only-binary :all: --require-hashes --no-deps -r backend/requirements-dev.lock
+
+      - name: Run Adversarial CLI Security Fuzz & Stress Suite
+        run: python -m pytest scripts/tests/ -v --durations=10
+
+      - name: Scan HEAD Tree for Biometric Artifacts
+        run: python scripts/scan_biometric_artifacts.py HEAD
+
+      - name: Verify All Python Lockfiles Enforce Cryptographic Hashes
+        run: |
+          python -c "
+          from pathlib import Path
+          files = [
+              Path('backend/requirements.lock'),
+              Path('backend/requirements-build.lock'),
+              Path('backend/requirements-dev.lock'),
+              Path('backend/requirements-audit.lock'),
+              Path('research/k2_ufin/requirements-ci.lock'),
+          ]
+          for path in files:
+              text = path.read_text(encoding='utf-8')
+              lines = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith('#') and not l.strip().startswith('-r ')]
+              pkg_lines = [l for l in lines if not l.startswith('--hash=')]
+              assert pkg_lines, f'{path} is empty'
+              assert '--hash=sha256:' in text, f'{path} lacks SHA-256 hashes'
+          print('All 5 lockfiles enforce exact SHA-256 hashes.')
+          "
+
+  # ============================================================================
+  # 15. Stressful Multi-Photo Reconciliation, Consent & Governance CI
+  # ============================================================================
+  stress-governance-and-reconciliation:
+    name: Stressful Governance, Consent & Reconciliation CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            backend/requirements*.lock
+            research/k2_ufin/requirements-ci.lock
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --only-binary :all: --require-hashes --no-deps -r requirements-dev.lock
+          python -m pip install --only-binary :all: --no-build-isolation --no-deps -e ".[dev]"
+
+      - name: Download Approved Vision Models
+        run: python ../scripts/download_vision_models.py
+
+      - name: Run Multi-Photo, Timetable, Class-Pack & Governance Stress Suite
+        run: |
+          python -m pytest \
+            tests/test_multi_photo_reconciliation.py \
+            tests/test_timetable_substitutions_and_exports.py \
+            tests/test_data_governance_and_receipt_verification.py \
+            tests/test_class_pack_consent_provenance.py \
+            tests/test_state_machine.py \
+            tests/test_manual_roll_call.py \
+            tests/test_review_fusion.py \
+            -v --durations=10
+          python verify_backend.py

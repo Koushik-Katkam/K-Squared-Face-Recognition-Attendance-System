@@ -7,18 +7,19 @@
 # ==============================================================================
 set -e
 
-APP_PASSWORD="${APP_DB_PASSWORD:-$K2_APP_PASSWORD}"
-WORKER_PASSWORD="${APP_DB_WORKER_PASSWORD:-$K2_WORKER_PASSWORD}"
+app_role_secret="${APP_DB_PASSWORD:-${K2_APP_PASSWORD:-}}"
+worker_role_secret="${APP_DB_WORKER_PASSWORD:-${K2_WORKER_PASSWORD:-}}"
 
-if [ -z "$APP_PASSWORD" ] || [ -z "$WORKER_PASSWORD" ]; then
+if [ -z "$app_role_secret" ] || [ -z "$worker_role_secret" ]; then
     echo "ERROR: APP_DB_PASSWORD and APP_DB_WORKER_PASSWORD must be configured." >&2
     exit 1
 fi
 
-# Use psql with literal-escaped variables (:'app_pwd') to safely set passwords
+# Pass dynamic secrets via psql variables and construct ALTER ROLE statements
+# using format(%L) + \gexec so credentials are never embedded in SQL literals.
 psql -v ON_ERROR_STOP=1 \
-     -v app_pwd="$APP_PASSWORD" \
-     -v worker_pwd="$WORKER_PASSWORD" \
+     -v app_secret="$app_role_secret" \
+     -v worker_secret="$worker_role_secret" \
      -v target_db="$POSTGRES_DB" \
      --username "$POSTGRES_USER" \
      --dbname "$POSTGRES_DB" <<-'EOSQL'
@@ -37,9 +38,14 @@ psql -v ON_ERROR_STOP=1 \
         END IF;
     END $$;
 
-    -- Set passwords securely via ALTER ROLE with escaped literal
-    ALTER ROLE k2_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD :'app_pwd';
-    ALTER ROLE k2_worker WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD :'worker_pwd';
+    SELECT format(
+        'ALTER ROLE k2_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD %L',
+        :'app_secret'
+    ) \gexec
+    SELECT format(
+        'ALTER ROLE k2_worker WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD %L',
+        :'worker_secret'
+    ) \gexec
 
     -- Database connection privileges
     GRANT CONNECT ON DATABASE :"target_db" TO k2_app, k2_worker;

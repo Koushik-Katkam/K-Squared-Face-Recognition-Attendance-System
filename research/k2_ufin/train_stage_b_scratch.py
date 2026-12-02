@@ -33,7 +33,7 @@ import torchvision.transforms as transforms
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from k2_ufin_stage_b import K2UFINStageB, relational_distillation_loss
-from dataset_manifest import NearDuplicateIndex, compute_dhash64
+from dataset_manifest import NearDuplicateIndex, compute_dhash64, resolve_safe_path
 
 
 class ArcFaceLoss(nn.Module):
@@ -77,9 +77,10 @@ class ONNXTeacherModel:
 
     def __init__(self, model_path: str, device: torch.device | str = "cpu", expected_hash=None,
                  input_range="rgb255"):
-        if not os.path.isfile(model_path):
-            raise FileNotFoundError(f"Teacher ONNX model weights not found: {model_path}")
-        with open(model_path, "rb") as stream:
+        safe_model_path = resolve_safe_path(model_path, label="teacher ONNX model")
+        if not safe_model_path.is_file():
+            raise FileNotFoundError(f"Teacher ONNX model weights not found: {safe_model_path}")
+        with open(safe_model_path, "rb") as stream:
             self.sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         if self.sha256 != (expected_hash or self.SFACE_SHA256):
             raise ValueError("Teacher ONNX digest differs from expected SHA-256")
@@ -89,7 +90,7 @@ class ONNXTeacherModel:
         import onnxruntime as ort
         ort.disable_telemetry_events()
 
-        self.model_path = model_path
+        self.model_path = str(safe_model_path)
         self.device = device
         dev_str = str(device)
         providers = (
@@ -100,7 +101,7 @@ class ONNXTeacherModel:
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
         opts.intra_op_num_threads = max(1, torch.get_num_threads())
-        self.session = ort.InferenceSession(model_path, opts, providers=providers)
+        self.session = ort.InferenceSession(str(safe_model_path), opts, providers=providers)
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
@@ -121,36 +122,16 @@ class ONNXTeacherModel:
         return F.normalize(out_tensor, p=2, dim=1)
 
 
-import tempfile
-
-
 def _resolve_safe_dataset_root(raw_root: str) -> Path:
     """
     Validates and resolves a dataset root directory against allowed workspace/temp anchors
     to prevent path traversal via CLI arguments (CWE-22 / SonarCloud).
     """
-    if not raw_root or "\0" in raw_root:
-        raise ValueError("Invalid dataset directory path.")
-    candidate_raw = Path(raw_root)
-    if ".." in candidate_raw.parts:
-        raise ValueError(f"Path traversal sequence '..' forbidden in dataset path: {raw_root}")
-
-    repo_root = Path(__file__).resolve().parent.parent.parent
-    allowed_anchors = [
-        repo_root.resolve(),
-        Path.cwd().resolve(),
-        Path(tempfile.gettempdir()).resolve(),
-    ]
-    extra_base = os.getenv("K2_DATASET_BASE_DIR")
-    if extra_base:
-        allowed_anchors.append(Path(extra_base).resolve())
-
-    resolved = candidate_raw.resolve()
-    if not any(resolved == anchor or resolved.is_relative_to(anchor) for anchor in allowed_anchors):
-        raise ValueError(
-            f"Dataset path '{resolved}' must reside within allowed workspace or K2_DATASET_BASE_DIR root."
-        )
-    return resolved
+    return resolve_safe_path(
+        raw_root,
+        extra_env_vars=("K2_DATASET_BASE_DIR", "K2_RESEARCH_BASE_DIR"),
+        label="dataset path",
+    )
 
 
 def _load_annotations_manifest(safe_root: Path) -> Dict[str, Tuple[Optional[float], Optional[int]]]:
@@ -363,11 +344,17 @@ def train_stage_b(
         t_path = teacher_model_path or "backend/models/face_recognition_sface_2021dec.onnx"
         if teacher_model_path is None and not os.path.exists(t_path) and os.path.exists("models/face_recognition_sface_2021dec.onnx"):
             t_path = "models/face_recognition_sface_2021dec.onnx"
-        if not os.path.isfile(t_path):
+        safe_teacher_path = resolve_safe_path(t_path, label="teacher ONNX model")
+        if not safe_teacher_path.is_file():
             raise FileNotFoundError(
-                f"Teacher ONNX model missing at '{t_path}'. Refusing random-tensor distillation fallback."
+                f"Teacher ONNX model missing at '{safe_teacher_path}'. Refusing random-tensor distillation fallback."
             )
-        teacher_model = ONNXTeacherModel(t_path, device=device, expected_hash=teacher_sha256, input_range=teacher_input_range)
+        teacher_model = ONNXTeacherModel(
+            str(safe_teacher_path),
+            device=device,
+            expected_hash=teacher_sha256,
+            input_range=teacher_input_range,
+        )
 
     # 2. Enforce explicit separation between real training and synthetic smoke testing (NEW-41)
     if synthetic_smoke_test:
@@ -437,9 +424,10 @@ def train_stage_b(
 
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False) if len(val_dataset) > 0 else None
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+    safe_output_dir = resolve_safe_path(output_dir, label="output directory")
+    safe_output_dir.mkdir(parents=True, exist_ok=True)
 
-    checkpoint_path = output_dir / ckpt_filename
+    checkpoint_path = safe_output_dir / ckpt_filename
     start_epoch = 0
     if resume:
         checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)

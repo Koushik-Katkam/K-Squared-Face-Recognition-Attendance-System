@@ -12,11 +12,102 @@ Executes an external smoke probe against a target deployment:
 6. Exercises authentication endpoint validation.
 """
 
+import ipaddress
 import os
+import re
+import socket
 import sys
 import argparse
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 import requests
+
+_ALLOWED_PROBES = {
+    "liveness": ("GET", "/api/v1/health/liveness"),
+    "readiness": ("GET", "/api/v1/health/readiness"),
+    "demo": ("GET", "/api/v1/demo/models"),
+    "metrics": ("GET", "/api/v1/health/metrics"),
+    "login": ("POST", "/api/v1/auth/login"),
+}
+_SAFE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+_BLOCKED_METADATA_HOSTS = {
+    "metadata",
+    "metadata.google.internal",
+    "169.254.169.254",
+    "100.100.100.200",
+}
+
+
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, is_production: bool) -> bool:
+    if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+        return True
+    if is_production and (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved):
+        return True
+    return False
+
+
+def _validate_target_origin(base_url: str, *, is_production: bool) -> tuple[str, str, str]:
+    """Validate probe origin scheme, host, port, and base path to block SSRF targets."""
+    parsed = urlsplit(base_url.strip())
+    allowed_schemes = ("https",) if is_production else ("http", "https")
+    if parsed.scheme not in allowed_schemes:
+        raise ValueError(f"Disallowed URL scheme '{parsed.scheme}'; expected {allowed_schemes}")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("Target URL must be a plain origin without credentials, query, or fragment")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname or not _SAFE_HOSTNAME_RE.fullmatch(hostname) or hostname in _BLOCKED_METADATA_HOSTS:
+        raise ValueError("Invalid or disallowed target hostname")
+    if is_production and (
+        hostname == "localhost"
+        or hostname.endswith(".localhost")
+        or hostname.endswith(".local")
+        or hostname.endswith(".internal")
+    ):
+        raise ValueError("Local/internal hostnames are forbidden for production probes")
+
+    port = parsed.port
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Invalid port")
+
+    # Reject link-local / cloud metadata IPs unconditionally, and non-public IPs in production.
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if _is_forbidden_ip(literal_ip, is_production=is_production):
+            raise ValueError(f"Disallowed target IP address: {literal_ip}")
+    else:
+        try:
+            addr_info = socket.getaddrinfo(hostname, port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError:
+            addr_info = []
+        for entry in addr_info:
+            resolved_str = str(entry[4][0]).split("%", 1)[0]
+            try:
+                resolved_ip = ipaddress.ip_address(resolved_str)
+            except ValueError:
+                continue
+            if _is_forbidden_ip(resolved_ip, is_production=is_production):
+                raise ValueError(f"Target hostname resolved to disallowed IP address: {resolved_ip}")
+
+    base_path = parsed.path.rstrip("/")
+    if ".." in base_path.split("/"):
+        raise ValueError("Path traversal forbidden in base URL")
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return parsed.scheme, netloc, base_path
+
+
+def _send_probe(origin: tuple[str, str, str], probe_key: str) -> requests.Response:
+    method, route_path = _ALLOWED_PROBES[probe_key]
+    scheme, netloc, base_path = origin
+    target_url = urlunsplit((scheme, netloc, f"{base_path}{route_path}", "", ""))
+    if method == "POST":
+        return requests.post(target_url, json={}, timeout=5, allow_redirects=False)
+    return requests.get(target_url, timeout=5, allow_redirects=False)
 
 
 def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
@@ -25,16 +116,16 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
     print(f"Mode: {'PRODUCTION' if is_production else 'DEVELOPMENT/STAGING'}")
     print("=" * 60)
 
-    clean_base = base_url.rstrip("/")
-    if is_production and urlsplit(clean_base).scheme != "https":
-        print("[FAIL] Production probes require an HTTPS origin.")
+    try:
+        origin = _validate_target_origin(base_url, is_production=is_production)
+    except ValueError as exc:
+        print(f"[FAIL] Unsafe or invalid target origin: {exc}")
         return False
     passed = True
 
     # 1. Liveness Probe
     try:
-        url = f"{clean_base}/api/v1/health/liveness"
-        resp = requests.get(url, timeout=5, allow_redirects=False)
+        resp = _send_probe(origin, "liveness")
         payload = resp.json()
         if is_production and not resp.headers.get("Strict-Transport-Security"):
             print("[FAIL] Missing production HSTS header")
@@ -50,8 +141,7 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
 
     # 2. Readiness Probe
     try:
-        url = f"{clean_base}/api/v1/health/readiness"
-        resp = requests.get(url, timeout=5, allow_redirects=False)
+        resp = _send_probe(origin, "readiness")
         payload = resp.json()
         data = payload.get("data", {})
         production_ready = (
@@ -73,8 +163,7 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
 
     # 3. Demo Route Unmount Verification (Blueprint R09)
     try:
-        url = f"{clean_base}/api/v1/demo/models"
-        resp = requests.get(url, timeout=5, allow_redirects=False)
+        resp = _send_probe(origin, "demo")
         if is_production:
             if resp.status_code == 404:
                 print("[PASS] /api/v1/demo/models -> HTTP 404 (Safely unmounted in production)")
@@ -89,8 +178,7 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
 
     # 4. Metrics Probe
     try:
-        url = f"{clean_base}/api/v1/health/metrics"
-        resp = requests.get(url, timeout=5, allow_redirects=False)
+        resp = _send_probe(origin, "metrics")
         if resp.status_code == 200 and "frs_uptime_seconds" in resp.text:
             print("[PASS] /health/metrics -> HTTP 200 (Prometheus metrics exposed)")
         else:
@@ -102,8 +190,7 @@ def run_smoke_test(base_url: str, is_production: bool = True) -> bool:
 
     # 5. Auth Ingress Validation (Reject empty credentials)
     try:
-        url = f"{clean_base}/api/v1/auth/login"
-        resp = requests.post(url, json={}, timeout=5, allow_redirects=False)
+        resp = _send_probe(origin, "login")
         if resp.status_code in [400, 422]:
             print(f"[PASS] /api/v1/auth/login schema validation -> HTTP {resp.status_code} (Rejected empty credentials)")
         else:

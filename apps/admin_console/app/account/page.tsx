@@ -135,7 +135,7 @@ export default function AccountPage() {
                 minLength={15} maxLength={1024} />
             </label>
             <p>Use at least 15 characters. Changing your password ends all current sign-ins.</p>
-            <button className={buttonClass} disabled={pending}>Update password</button>
+            <button type="submit" className={buttonClass} disabled={pending}>Update password</button>
           </form>
         </details>
       )}
@@ -164,20 +164,20 @@ export default function AccountPage() {
                 <label className="block">Employee ID<input name="employee_id" className={inputClass} required maxLength={50} /></label>
               )}
               <label className="block">Your current password<input name="current_password" className={inputClass} type="password" autoComplete="current-password" required /></label>
-              <button className={buttonClass} disabled={pending || !departments.length}>Issue invitation code</button>
+              <button type="submit" className={buttonClass} disabled={pending || !departments.length}>Issue invitation code</button>
             </form>
           </section>
           <section className="space-y-3 rounded-lg border p-4">
             <h2 className="text-lg font-semibold">Manage an account</h2>
             <form className="space-y-3" onSubmit={findAccount}>
               <label className="block">Institutional email<input name="email" type="email" className={inputClass} required /></label>
-              <button className={buttonClass} disabled={pending}>Find account</button>
+              <button type="submit" className={buttonClass} disabled={pending}>Find account</button>
             </form>
             {account && (
               <form className="space-y-3" onSubmit={(event) => generateCode(event, `/users/${encodeURIComponent(account.id)}/recovery-code`)}>
                 <p>{account.email} · {account.role}</p>
                 <label className="block">Your current password<input name="current_password" className={inputClass} type="password" autoComplete="current-password" required /></label>
-                <button className={buttonClass} disabled={pending}>Issue recovery code</button>
+                <button type="submit" className={buttonClass} disabled={pending}>Issue recovery code</button>
               </form>
             )}
           </section>
@@ -227,7 +227,7 @@ export default function AccountPage() {
                   {account && <label className="block">Reason for revocation
                     <input name="reason" className={inputClass} required minLength={5} maxLength={255} />
                   </label>}
-                  <button className={buttonClass} disabled={pending}>Confirm revocation</button>
+                  <button type="submit" className={buttonClass} disabled={pending}>Confirm revocation</button>
                   <button className={buttonClass} type="button" onClick={() => setSelected(null)}>Cancel</button>
                 </form>
               )}

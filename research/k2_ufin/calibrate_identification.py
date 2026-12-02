@@ -8,11 +8,13 @@ from collections import Counter
 from pathlib import Path
 from statistics import NormalDist
 
+from dataset_manifest import resolve_safe_path
 import numpy as np
 
 
 def load(path):
-    raw = path.read_bytes()
+    safe_path = resolve_safe_path(path, label="scores manifest")
+    raw = safe_path.read_bytes()
     data = json.loads(raw)
     for key in ("model_sha256", "gallery_protocol", "label_version"):
         if not isinstance(data.get(key), str) or not data[key].strip():
@@ -195,12 +197,15 @@ if __name__ == "__main__":
         mode.add_argument("--scores", type=Path, required=True)
         mode.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    data, digest = load(args.scores)
+    scores_path = resolve_safe_path(args.scores, label="scores manifest")
+    output_path = resolve_safe_path(args.output, label="output path")
+    data, digest = load(scores_path)
     if args.command == "calibrate":
         if data.get("split") != "calibration":
             parser.error("A calibration manifest is required")
         result = calibrate(data, digest, args.target_far, args.margins)
     else:
-        result = evaluate(json.loads(args.policy.read_text()), data, digest)
-    with args.output.open("x", encoding="utf-8") as stream:
+        policy_path = resolve_safe_path(args.policy, label="policy path")
+        result = evaluate(json.loads(policy_path.read_text(encoding="utf-8")), data, digest)
+    with output_path.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, indent=2, allow_nan=False)

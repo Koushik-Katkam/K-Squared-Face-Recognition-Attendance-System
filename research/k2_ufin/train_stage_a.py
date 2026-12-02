@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from dataset_manifest import NearDuplicateIndex, compute_dhash64
+from dataset_manifest import NearDuplicateIndex, compute_dhash64, resolve_safe_path
 from k2_ufin_stage_a import K2UFINStageA
 from PIL import Image
 from torch.nn import functional as F
@@ -115,7 +115,8 @@ def check_annotation(annotation):
 
 
 def read_manifest(path):
-    raw = path.read_bytes()
+    safe_path = resolve_safe_path(path, label="manifest")
+    raw = safe_path.read_bytes()
     manifest = json.loads(raw)
     if (
         not isinstance(manifest.get("authorization_reference"), str)
@@ -133,8 +134,8 @@ def read_manifest(path):
             raise ValueError("Missing train/validation split or capture group")
         if groups.setdefault(group, split) != split:
             raise ValueError("Capture group crosses splits")
-        image_path = (path.parent / item["image"]).resolve()
-        if not image_path.is_relative_to(path.parent.resolve()):
+        image_path = (safe_path.parent / item["image"]).resolve()
+        if not image_path.is_relative_to(safe_path.parent.resolve()):
             raise ValueError("Image path outside dataset")
         digest = hashlib.sha256(image_path.read_bytes()).hexdigest()
         if digest != item["sha256"] or digest in digests:
@@ -298,8 +299,9 @@ def run(args):
     }
     model = K2UFINStageA(args.variant).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
-    args.output.mkdir(parents=True, exist_ok=True)
-    target = args.output / (
+    output_dir = resolve_safe_path(args.output, label="output directory")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    target = output_dir / (
         "synthetic-stage-a.pt" if args.synthetic_smoke else "experimental-stage-a.pt"
     )
     start = 0

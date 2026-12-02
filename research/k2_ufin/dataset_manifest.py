@@ -8,9 +8,44 @@ from collections import defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Dict, List
 from PIL import Image
+
+
+def resolve_safe_path(
+    raw_path: str | Path,
+    *,
+    extra_env_vars: tuple[str, ...] = ("K2_DATASET_BASE_DIR", "K2_RESEARCH_BASE_DIR"),
+    label: str = "path",
+) -> Path:
+    """Validate and resolve a CLI-supplied path within allowed workspace or temp roots."""
+    raw_str = os.fspath(raw_path)
+    if not raw_str or "\0" in raw_str:
+        raise ValueError(f"Invalid {label}.")
+    candidate_raw = Path(raw_str)
+    if ".." in candidate_raw.parts:
+        raise ValueError(f"Path traversal sequence '..' forbidden in {label}: {raw_str}")
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    allowed_anchors = [
+        repo_root.resolve(),
+        Path.cwd().resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+    ]
+    for env_var in extra_env_vars:
+        extra_base = os.getenv(env_var)
+        if extra_base:
+            allowed_anchors.append(Path(extra_base).resolve())
+
+    resolved = candidate_raw.resolve()
+    if not any(resolved == anchor or resolved.is_relative_to(anchor) for anchor in allowed_anchors):
+        raise ValueError(
+            f"{label} '{resolved}' must reside within allowed workspace, temp, or configured base directory."
+        )
+    return resolved
 
 
 def compute_sha256(path: Path) -> str:
@@ -77,7 +112,7 @@ def build_dataset_manifest(
     near_dup_hamming_threshold: int = 4,
     output_manifest_path: str | Path | None = None,
 ) -> Dict:
-    root = Path(dataset_root).resolve()
+    root = resolve_safe_path(dataset_root, label="dataset path")
     if not root.is_dir():
         raise FileNotFoundError(f"Dataset root does not exist: {root}")
 
@@ -135,7 +170,7 @@ def build_dataset_manifest(
     }
 
     if output_manifest_path is not None:
-        out_path = Path(output_manifest_path)
+        out_path = resolve_safe_path(output_manifest_path, label="manifest output")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
