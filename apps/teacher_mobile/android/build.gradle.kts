@@ -13,6 +13,7 @@ allprojects {
     )
     dependencyLocking {
         lockMode.set(LockMode.LENIENT)
+        ignoredDependencies.add("io.flutter:*")
     }
     configurations.matching { it.name in appClasspaths }.configureEach {
         resolutionStrategy.activateDependencyLocking()

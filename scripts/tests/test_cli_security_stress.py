@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import socket
 import sys
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -191,3 +192,74 @@ def test_smoke_release_non_prod_allows_localhost_but_still_blocks_metadata():
     assert origin == ("http", "localhost:8000", "")
     prod_origin = smoke_release._validate_target_origin("https://api.frs.kucet.ac.in", is_production=True)
     assert prod_origin == ("https", "api.frs.kucet.ac.in", "")
+
+
+SMOKE_ADDRESS_POLICY_CASES = [
+    # (ip_addr, is_production, expected_allowed)
+    ("93.184.216.34", True, True),
+    ("93.184.216.34", False, True),
+    ("10.0.0.5", True, False),
+    ("10.0.0.5", False, True),
+    ("192.168.1.10", True, False),
+    ("192.168.1.10", False, True),
+    ("172.16.0.1", True, False),
+    ("172.16.0.1", False, True),
+    ("127.0.0.1", True, False),
+    ("127.0.0.1", False, True),
+    ("169.254.169.254", True, False),
+    ("169.254.169.254", False, False),
+    ("0.0.0.0", True, False),
+    ("0.0.0.0", False, False),
+    ("224.0.0.1", True, False),
+    ("224.0.0.1", False, False),
+    # RFC 6598 CGNAT (100.64.0.0/10) boundaries and immediate neighbors
+    ("100.63.255.255", True, True),
+    ("100.63.255.255", False, True),
+    ("100.64.0.0", True, False),
+    ("100.64.0.0", False, False),
+    ("100.127.255.255", True, False),
+    ("100.127.255.255", False, False),
+    ("100.128.0.0", True, True),
+    ("100.128.0.0", False, True),
+]
+
+
+@pytest.mark.parametrize(("resolved_ip", "is_production", "expected_allowed"), SMOKE_ADDRESS_POLICY_CASES)
+def test_smoke_release_resolved_hostname_address_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    resolved_ip: str,
+    is_production: bool,
+    expected_allowed: bool,
+):
+    host = "smoke-policy.example.edu"
+    monkeypatch.setenv("K2_SMOKE_ALLOWED_HOSTS", host)
+    fake_addr_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (resolved_ip, 443))]
+    with patch("scripts.smoke_release.socket.getaddrinfo", return_value=fake_addr_info):
+        if expected_allowed:
+            assert smoke_release._validate_target_origin(f"https://{host}", is_production=is_production) == (
+                "https",
+                host,
+                "",
+            )
+        else:
+            with pytest.raises(ValueError, match="disallowed IP"):
+                smoke_release._validate_target_origin(f"https://{host}", is_production=is_production)
+
+
+@pytest.mark.parametrize(("ip_literal", "is_production", "expected_allowed"), SMOKE_ADDRESS_POLICY_CASES)
+def test_smoke_release_ip_literal_address_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    ip_literal: str,
+    is_production: bool,
+    expected_allowed: bool,
+):
+    monkeypatch.setenv("K2_SMOKE_ALLOWED_HOSTS", ip_literal)
+    if expected_allowed:
+        assert smoke_release._validate_target_origin(f"https://{ip_literal}", is_production=is_production) == (
+            "https",
+            ip_literal,
+            "",
+        )
+    else:
+        with pytest.raises(ValueError, match="Disallowed target IP"):
+            smoke_release._validate_target_origin(f"https://{ip_literal}", is_production=is_production)
