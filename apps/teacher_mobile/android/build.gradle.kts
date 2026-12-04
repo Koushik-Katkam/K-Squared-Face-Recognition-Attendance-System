@@ -3,6 +3,10 @@ allprojects {
         google()
         mavenCentral()
     }
+    dependencyLocking {
+        lockAllConfigurations()
+        lockMode.set(LockMode.LENIENT)
+    }
 }
 
 val newBuildDir: Directory =

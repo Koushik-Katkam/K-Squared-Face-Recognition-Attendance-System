@@ -733,7 +733,7 @@ export default function StudentDashboardPage() {
           <div className="bg-white rounded-2xl max-w-md w-full shadow-xl border border-slate-200 overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200 bg-slate-50/50 flex items-center justify-between">
               <h3 className="font-semibold text-sm text-institutional-navy">Submit Attendance Appeal</h3>
-              <button onClick={() => setAppealModal(null)} className="text-slate-400 hover:text-slate-700">
+              <button type="button" onClick={() => setAppealModal(null)} className="text-slate-400 hover:text-slate-700">
                 <XCircle className="w-5 h-5" />
               </button>
             </div>
@@ -749,10 +749,11 @@ export default function StudentDashboardPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                <label htmlFor="student-appeal-reason" className="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
                   Justification & Reason
                 </label>
                 <textarea
+                  id="student-appeal-reason"
                   required
                   rows={4}
                   value={appealReason}

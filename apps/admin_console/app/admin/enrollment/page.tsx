@@ -77,7 +77,7 @@ export default function AdminEnrollmentQueuePage() {
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    loadSubmissions();
+    void loadSubmissions();
   };
 
   const handleOpenReview = (sub: EnrollmentSubmissionItem) => {
@@ -96,7 +96,7 @@ export default function AdminEnrollmentQueuePage() {
       const updated = await approveEnrollmentSubmission(selectedSub.id);
       setActionSuccess(`Enrollment approved. SFace 128-D template generated and registered in gallery for ${updated.roll_number}.`);
       setSelectedSub(updated);
-      loadSubmissions();
+      void loadSubmissions();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Approval failed";
       setActionError(msg);
@@ -117,7 +117,7 @@ export default function AdminEnrollmentQueuePage() {
       const updated = await requestRecaptureEnrollmentSubmission(selectedSub.id, reviewReason.trim());
       setActionSuccess(`Recapture requested for ${updated.roll_number}.`);
       setSelectedSub(updated);
-      loadSubmissions();
+      void loadSubmissions();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Recapture request failed";
       setActionError(msg);
@@ -138,7 +138,7 @@ export default function AdminEnrollmentQueuePage() {
       const updated = await rejectEnrollmentSubmission(selectedSub.id, reviewReason.trim());
       setActionSuccess(`Enrollment application rejected for ${updated.roll_number}.`);
       setSelectedSub(updated);
-      loadSubmissions();
+      void loadSubmissions();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Rejection failed";
       setActionError(msg);

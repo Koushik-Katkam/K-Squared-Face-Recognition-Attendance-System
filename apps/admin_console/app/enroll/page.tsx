@@ -525,7 +525,7 @@ export default function StudentEnrollmentPage() {
               {/* Photograph Section: Web Camera or Gallery Upload */}
               <div className="pt-2">
                 <div className="flex items-center justify-between mb-2">
-                  <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                  <label htmlFor="gallery-file-input" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider">
                     Enrollment Portrait Photograph <span className="text-red-500">*</span>
                   </label>
                   <span className="text-[11px] font-medium text-slate-500">

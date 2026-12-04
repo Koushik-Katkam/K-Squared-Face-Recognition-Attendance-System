@@ -428,8 +428,8 @@ def test_individual_consent_revisions_under_restricted_roles():
                 db.add(User(id=f"consent-user-{suffix}", student_id=sid, email=f"{sid}@example.invalid",
                             hashed_password="x", role=UserRole.STUDENT))
                 db.add(Enrollment(student_id=sid, offering_id=f"rls-off-{suffix}", effective_start=today))
-                db.add(EnrollmentProfile(student_id=sid, model_artifact_id=RecognizerAdapter.MODEL_HASH,
-                                         embedding_namespace=RecognizerAdapter.NAMESPACE, embedding_dimension=128,
+                db.add(EnrollmentProfile(student_id=sid, model_artifact_id=RecognizerAdapter.DEFAULT_MODEL_HASH,
+                                         embedding_namespace=RecognizerAdapter.DEFAULT_NAMESPACE, embedding_dimension=128,
                                          vector_data=[1.0] + [0.0] * 127, provenance_verified=True))
                 record_consent(db, sid, True, f"consent-user-{suffix}", "TEST")
             db.add(FacultyAssignment(faculty_id="rls-fac-1", offering_id="rls-off-cse",

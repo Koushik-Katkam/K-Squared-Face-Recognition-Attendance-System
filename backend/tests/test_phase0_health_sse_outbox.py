@@ -83,7 +83,7 @@ def test_readiness_fails_closed_for_missing_or_stale_worker_and_corrupted_models
             last_heartbeat_at=datetime.now(timezone.utc) - timedelta(seconds=120),
             models_verified=True,
             detector_hash=DetectorAdapter.MODEL_HASH,
-            recognizer_hash=RecognizerAdapter.MODEL_HASH,
+            recognizer_hash=RecognizerAdapter.DEFAULT_MODEL_HASH,
         )
         db_session.add(stale_hb)
         db_session.commit()
@@ -101,7 +101,7 @@ def test_readiness_fails_closed_for_missing_or_stale_worker_and_corrupted_models
         assert res_ok.json()["data"]["worker_queue"] == "ACTIVE"
 
         # A registered alternate recognizer cannot authorize the loaded baseline.
-        baseline = db_session.query(ModelArtifact).filter_by(sha256_hash=RecognizerAdapter.MODEL_HASH).one()
+        baseline = db_session.query(ModelArtifact).filter_by(sha256_hash=RecognizerAdapter.DEFAULT_MODEL_HASH).one()
         baseline.approval_status = "REVOKED"
         db_session.commit()
         wrong_registry = client.get("/api/v1/health/readiness")
@@ -150,7 +150,7 @@ def test_prometheus_metrics_reflect_real_worker_and_registry_state(db_session: S
             last_heartbeat_at=datetime.now(timezone.utc),
             models_verified=True,
             detector_hash=DetectorAdapter.MODEL_HASH,
-            recognizer_hash=RecognizerAdapter.MODEL_HASH,
+            recognizer_hash=RecognizerAdapter.DEFAULT_MODEL_HASH,
         )
     )
     db_session.commit()

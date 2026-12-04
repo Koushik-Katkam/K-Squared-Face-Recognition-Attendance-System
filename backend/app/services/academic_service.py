@@ -309,10 +309,10 @@ class AcademicService:
 
         from app.worker.adapters.arcface_adapter import ArcFaceMobileNetRecognizer
         # Bind the requested namespace to one known artifact digest and vector contract.
-        embedding_namespace = requested_namespace or RecognizerAdapter.NAMESPACE
+        embedding_namespace = requested_namespace or RecognizerAdapter.DEFAULT_NAMESPACE
         contracts = {
-            ns: (digest, RecognizerAdapter.EMBEDDING_DIM,
-                 RecognizerAdapter.DEFAULT_FILENAME if digest == RecognizerAdapter.MODEL_HASH else RecognizerAdapter.FINETUNED_FILENAME)
+            ns: (digest, RecognizerAdapter.DEFAULT_EMBEDDING_DIM,
+                 RecognizerAdapter.DEFAULT_FILENAME if digest == RecognizerAdapter.DEFAULT_MODEL_HASH else RecognizerAdapter.FINETUNED_FILENAME)
             for digest, ns in RecognizerAdapter.APPROVED_HASHES.items()
         }
         contracts["mobilefacenet_512d_v1"] = (

@@ -90,6 +90,34 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
 }
 
 
+_MODEL_ALIASES: Dict[str, str] = {
+    "option1": "option_1",
+    "1": "option_1",
+    "option_a": "option_1",
+    "optiona": "option_1",
+    "arcface": "option_1",
+    "option3": "option_3",
+    "3": "option_3",
+    "option_c": "option_3",
+    "optionc": "option_3",
+    "sface": "option_3",
+    "finetuned": "finetuned_v2",
+    "finetuned_v1": "finetuned_v2",
+    "finetuned_v3": "finetuned_v2",
+    "calibrated": "finetuned_v2",
+    "v3": "finetuned_v2",
+    "previous": "finetuned_v2",
+    "ml_kit": "ml_kit_v1",
+    "mlkit": "ml_kit_v1",
+    "google_ml_kit": "ml_kit_v1",
+    "google": "ml_kit_v1",
+    "ml_kit_v1": "ml_kit_v1",
+    "option_4": "ml_kit_v1",
+    "option4": "ml_kit_v1",
+    "4": "ml_kit_v1",
+}
+
+
 class DemoService:
     _ACTIVE_MODEL_ID: str = os.getenv("FRS_ACTIVE_MODEL", "finetuned_v2")
     @classmethod
@@ -98,34 +126,7 @@ class DemoService:
 
     @classmethod
     def set_active_model(cls, model_id: str) -> DemoModelsResponse:
-        clean_id = model_id.strip().lower()
-        aliases = {
-            "option1": "option_1",
-            "1": "option_1",
-            "option_a": "option_1",
-            "optiona": "option_1",
-            "arcface": "option_1",
-            "option3": "option_3",
-            "3": "option_3",
-            "option_c": "option_3",
-            "optionc": "option_3",
-            "sface": "option_3",
-            "finetuned": "finetuned_v2",
-            "finetuned_v1": "finetuned_v2",
-            "finetuned_v3": "finetuned_v2",
-            "calibrated": "finetuned_v2",
-            "v3": "finetuned_v2",
-            "previous": "finetuned_v2",
-            "ml_kit": "ml_kit_v1",
-            "mlkit": "ml_kit_v1",
-            "google_ml_kit": "ml_kit_v1",
-            "google": "ml_kit_v1",
-            "ml_kit_v1": "ml_kit_v1",
-            "option_4": "ml_kit_v1",
-            "option4": "ml_kit_v1",
-            "4": "ml_kit_v1",
-        }
-        clean_id = aliases.get(clean_id, clean_id)
+        clean_id = _MODEL_ALIASES.get(model_id.strip().lower(), model_id.strip().lower())
         if clean_id not in MODEL_REGISTRY:
             raise ValueError(f"Unknown model option '{model_id}'. Available: {list(MODEL_REGISTRY.keys())}")
         cls._ACTIVE_MODEL_ID = clean_id
@@ -144,34 +145,7 @@ class DemoService:
     @classmethod
     def resolve_model_info(cls, model_id: Optional[str] = None) -> Dict[str, Any]:
         if model_id:
-            clean_id = model_id.strip().lower()
-            aliases = {
-                "option1": "option_1",
-                "1": "option_1",
-                "option_a": "option_1",
-                "optiona": "option_1",
-                "arcface": "option_1",
-                "option3": "option_3",
-                "3": "option_3",
-                "option_c": "option_3",
-                "optionc": "option_3",
-                "sface": "option_3",
-                "finetuned": "finetuned_v2",
-                "finetuned_v1": "finetuned_v2",
-                "finetuned_v3": "finetuned_v2",
-                "calibrated": "finetuned_v2",
-                "v3": "finetuned_v2",
-                "previous": "finetuned_v2",
-                "ml_kit": "ml_kit_v1",
-                "mlkit": "ml_kit_v1",
-                "google_ml_kit": "ml_kit_v1",
-                "google": "ml_kit_v1",
-                "ml_kit_v1": "ml_kit_v1",
-                "option_4": "ml_kit_v1",
-                "option4": "ml_kit_v1",
-                "4": "ml_kit_v1",
-            }
-            clean_id = aliases.get(clean_id, clean_id)
+            clean_id = _MODEL_ALIASES.get(model_id.strip().lower(), model_id.strip().lower())
             if clean_id in MODEL_REGISTRY:
                 return MODEL_REGISTRY[clean_id]
         return MODEL_REGISTRY.get(cls._ACTIVE_MODEL_ID, MODEL_REGISTRY["option_1"])

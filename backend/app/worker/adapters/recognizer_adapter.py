@@ -30,17 +30,17 @@ class PreparedRoster:
 
 class RecognizerAdapter:
 
-    MODEL_HASH = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+    DEFAULT_MODEL_HASH = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
     FINETUNED_HASH = "61c33636f356cd235ac42526231ff54733985a00848a74cf0860d7ccb9617a3e"
     FINETUNED_HASH_V2 = "0d980b104c783bc4230b074d5b44b9bf329b6cc5d457ba92416b5d6b7000755f"
     FINETUNED_HASH_V3 = "e1bf5e2fd83ac6384d562680297451823145f83025aa0e6f2fb9199184205156"
-    NAMESPACE = "sface_128d_v1"
-    EMBEDDING_DIM = 128
+    DEFAULT_NAMESPACE = "sface_128d_v1"
+    DEFAULT_EMBEDDING_DIM = 128
     DEFAULT_FILENAME = "face_recognition_sface_2021dec.onnx"
     FINETUNED_FILENAME = "kucet_frs_sface_finetuned.onnx"
 
     APPROVED_HASHES = {
-        MODEL_HASH: "sface_128d_v1",
+        DEFAULT_MODEL_HASH: "sface_128d_v1",
         FINETUNED_HASH: "kucet_frs_sface_finetuned_v1",
         FINETUNED_HASH_V2: "kucet_frs_sface_finetuned_v2",
         FINETUNED_HASH_V3: "kucet_frs_sface_finetuned_v3",
@@ -48,10 +48,10 @@ class RecognizerAdapter:
 
     def __init__(self, model_path: Optional[Path] = None, strict_mode: Optional[bool] = None):
         self.strict_mode = strict_mode if strict_mode is not None else (os.getenv("STRICT_INFERENCE", "1") == "1")
-        self.model_hash = self.MODEL_HASH
-        self.namespace = self.NAMESPACE
-        self.embedding_dim = self.EMBEDDING_DIM
-        self.embedding_dimension = self.EMBEDDING_DIM
+        self.model_hash = self.DEFAULT_MODEL_HASH
+        self.namespace = self.DEFAULT_NAMESPACE
+        self.embedding_dim = self.DEFAULT_EMBEDDING_DIM
+        self.embedding_dimension = self.DEFAULT_EMBEDDING_DIM
         self.model_path = self._resolve_model_path(model_path)
         self._recognizer: Optional[cv2.FaceRecognizerSF] = None
         self._ort_session = None
@@ -317,7 +317,7 @@ class RecognizerAdapter:
         digest.update(gallery_mat.tobytes())
         sig = (
             tuple(student_ids),
-            int(gallery_mat.shape[1]) if gallery_mat.ndim == 2 else cls.EMBEDDING_DIM,
+            int(gallery_mat.shape[1]) if gallery_mat.ndim == 2 else cls.DEFAULT_EMBEDDING_DIM,
             digest.hexdigest(),
         )
         cached = cls._GALLERY_CACHE.get(sig)

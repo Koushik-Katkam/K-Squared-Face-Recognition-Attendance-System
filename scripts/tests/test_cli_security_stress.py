@@ -66,6 +66,7 @@ ADVERSARIAL_SSRF_ORIGINS_PROD = [
     "https://api.frs.kucet.ac.in?next=http://169.254.169.254",
     "https://api.frs.kucet.ac.in#fragment",
     "https://api.frs.kucet.ac.in/../../etc/passwd",
+    "https://untrusted.attacker.invalid",
 ]
 
 

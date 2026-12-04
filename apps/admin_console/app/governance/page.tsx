@@ -356,11 +356,12 @@ export default function GovernancePage() {
           </div>
 
           <div className="space-y-3 pt-2">
-            <label className="block text-xs font-medium text-slate-700">
+            <label htmlFor="retention-days-input" className="block text-xs font-medium text-slate-700">
               Retention Cutoff Window (Days post-finalization)
             </label>
             <div className="flex items-center space-x-3">
               <input
+                id="retention-days-input"
                 type="number"
                 min={0}
                 max={365}
@@ -419,11 +420,12 @@ export default function GovernancePage() {
           </p>
 
           <form onSubmit={handleVerifyReceipt} className="space-y-3 pt-2">
-            <label className="block text-xs font-medium text-slate-700">
+            <label htmlFor="verify-session-id-input" className="block text-xs font-medium text-slate-700">
               Session Identifier
             </label>
             <div className="flex items-center space-x-2">
               <input
+                id="verify-session-id-input"
                 type="text"
                 value={verifySessionId}
                 onChange={(e) => setVerifySessionId(e.target.value)}
