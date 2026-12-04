@@ -3,9 +3,19 @@ allprojects {
         google()
         mavenCentral()
     }
+    val appClasspaths = setOf(
+        "debugCompileClasspath",
+        "debugRuntimeClasspath",
+        "profileCompileClasspath",
+        "profileRuntimeClasspath",
+        "releaseCompileClasspath",
+        "releaseRuntimeClasspath",
+    )
     dependencyLocking {
-        lockAllConfigurations()
         lockMode.set(LockMode.LENIENT)
+    }
+    configurations.matching { it.name in appClasspaths }.configureEach {
+        resolutionStrategy.activateDependencyLocking()
     }
 }
 
