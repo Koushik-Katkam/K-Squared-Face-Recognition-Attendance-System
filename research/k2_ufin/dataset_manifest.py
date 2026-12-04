@@ -8,11 +8,15 @@ from collections import defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Dict, List
 from PIL import Image
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 def resolve_safe_path(
@@ -25,6 +29,10 @@ def resolve_safe_path(
     raw_str = os.fspath(raw_path)
     if not raw_str or "\0" in raw_str:
         raise ValueError(f"Invalid {label}.")
+    if os.name != "nt" and (_WIN_DRIVE_RE.match(raw_str) or "\\" in raw_str):
+        raise ValueError(f"Windows-style path forbidden in {label}: {raw_str}")
+    if os.name == "nt" and ntpath.isabs(raw_str) and raw_str.startswith("\\\\"):
+        raise ValueError(f"UNC network path forbidden in {label}: {raw_str}")
     candidate_raw = Path(raw_str)
     if ".." in candidate_raw.parts:
         raise ValueError(f"Path traversal sequence '..' forbidden in {label}: {raw_str}")

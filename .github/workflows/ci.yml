@@ -535,6 +535,9 @@ jobs:
           python -m pip install --only-binary :all: --require-hashes --no-deps -r requirements-dev.lock
           python -m pip install --only-binary :all: --no-build-isolation --no-deps -e ".[dev]"
 
+      - name: Download Approved Vision Models
+        run: python ../scripts/download_vision_models.py
+
       - name: Provision Restricted Roles & Run Migrations
         env:
           PGHOST: localhost
@@ -584,6 +587,9 @@ jobs:
         run: |
           python -m pip install --only-binary :all: --require-hashes --no-deps -r requirements-dev.lock
           python -m pip install --only-binary :all: --no-build-isolation --no-deps -e ".[dev]"
+
+      - name: Download Approved Vision Models
+        run: python ../scripts/download_vision_models.py
 
       - name: Run 2-Pass Auth, RBAC, Queue & Outbox Endurance Stress Suite
         run: |
