@@ -3,13 +3,36 @@
 import argparse
 import hashlib
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
+import re
 import subprocess
 import sys
 import zipfile
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_ARCHIVE_JSON_BYTES = 64 * 1024 * 1024
+_SAFE_REVISION_RE = re.compile(r"^[A-Za-z0-9._/@^{}~:-]{1,256}$")
+_SAFE_HEX_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
+
+
+def _resolve_git_revision(revision: str, *, require_commit: bool = False) -> str:
+    """Validate and resolve a Git revision to an immutable lowercase hex object ID."""
+    if not isinstance(revision, str) or not revision or revision.startswith("-"):
+        raise ValueError("Invalid Git revision")
+    if "\0" in revision or ".." in revision and not _SAFE_REVISION_RE.fullmatch(revision):
+        raise ValueError("Invalid Git revision syntax")
+    if not _SAFE_REVISION_RE.fullmatch(revision):
+        raise ValueError("Git revision contains disallowed characters")
+    if _SAFE_HEX_OID_RE.fullmatch(revision):
+        return revision
+    target = f"{revision}^{{commit}}" if require_commit else revision
+    resolved = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", target],
+        text=True,
+    ).strip()
+    if not _SAFE_HEX_OID_RE.fullmatch(resolved):
+        raise ValueError("Resolved Git object ID is invalid")
+    return resolved
 
 
 def forbidden_path(path):
@@ -48,10 +71,16 @@ def suspicious_json(raw):
 
 
 def scan_tree(revision, blob_results, reported):
-    entries = subprocess.check_output(["git", "ls-tree", "-rlz", revision]).split(b"\0")
+    safe_revision = _resolve_git_revision(revision)
+    entries = subprocess.check_output(
+        ["git", "ls-tree", "-rlz", "--end-of-options", safe_revision]
+    ).split(b"\0")
     for entry in filter(None, entries):
         metadata, path_bytes = entry.split(b"\t", 1)
         _, kind, oid, size = metadata.split()
+        oid_str = oid.decode("ascii")
+        if not _SAFE_HEX_OID_RE.fullmatch(oid_str):
+            raise ValueError("Unexpected Git object ID in tree listing")
         path = path_bytes.decode("utf-8", "surrogateescape")
         suspect = forbidden_path(path)
         if not suspect and kind == b"blob" and path.lower().endswith(".json"):
@@ -60,13 +89,13 @@ def scan_tree(revision, blob_results, reported):
                 if int(size) > MAX_JSON_BYTES:
                     blob_results[oid] = True
                 else:
-                    raw = subprocess.check_output(["git", "cat-file", "blob", oid])
+                    raw = subprocess.check_output(["git", "cat-file", "blob", oid_str])
                     blob_results[oid] = suspicious_json(raw)
             suspect = blob_results[oid]
         if suspect and (path_bytes, oid) not in reported:
             reported.add((path_bytes, oid))
             print("Review path SHA-256", hashlib.sha256(path_bytes).hexdigest(),
-                  "tree reference", revision)
+                  "tree reference", safe_revision)
 
 
 def scan_archive(archive):
@@ -74,7 +103,8 @@ def scan_archive(archive):
     candidates = 0
     inspected_json_bytes = 0
     try:
-        with zipfile.ZipFile(archive) as artifact:
+        safe_archive = Path(archive).resolve()
+        with zipfile.ZipFile(safe_archive) as artifact:
             for entry in artifact.infolist():
                 if entry.is_dir():
                     continue
@@ -99,11 +129,15 @@ def scan_archive(archive):
 
 
 def main(revision, *, history=False):
-    revisions = [revision]
+    safe_revision = _resolve_git_revision(revision, require_commit=True)
+    revisions = [safe_revision]
     if history:
-        revisions = subprocess.check_output(
-            ["git", "rev-list", "--end-of-options", revision], text=True,
+        raw_revisions = subprocess.check_output(
+            ["git", "rev-list", "--end-of-options", safe_revision], text=True,
         ).splitlines()
+        revisions = [item.strip() for item in raw_revisions if item.strip()]
+        if any(not _SAFE_HEX_OID_RE.fullmatch(item) for item in revisions):
+            raise ValueError("Invalid commit hash returned by git rev-list")
         shallow = subprocess.check_output(
             ["git", "rev-parse", "--is-shallow-repository"], text=True,
         ).strip() == "true"

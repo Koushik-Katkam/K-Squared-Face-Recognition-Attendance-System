@@ -33,8 +33,10 @@ def _login_lookup(db: Session, *, email: str | None = None, firebase_uid: str | 
         " set_config('app.login_firebase_uid', :uid, true)"
     )
     db.execute(statement, {"email": email or "", "uid": firebase_uid or ""})
-    yield
-    db.execute(statement, {"email": "", "uid": ""})
+    try:
+        yield
+    finally:
+        db.execute(statement, {"email": "", "uid": ""})
 
 
 class AuthService:

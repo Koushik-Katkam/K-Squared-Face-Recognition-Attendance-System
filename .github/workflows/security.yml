@@ -55,7 +55,7 @@ jobs:
 
       - name: Audit Backend Dependencies (Lockfile)
         run: |
-          python -m pip install --only-binary=:all: -r backend/requirements-audit.lock
+          python -m pip install --only-binary :all: --require-hashes --no-deps -r backend/requirements-audit.lock
           pip-audit -r backend/requirements.lock --desc
 
   # ============================================================================

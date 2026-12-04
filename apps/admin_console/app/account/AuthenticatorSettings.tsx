@@ -71,7 +71,7 @@ export default function AuthenticatorSettings() {
                 <input name="current_password" className={inputClass} type="password" autoComplete="current-password" required />
               </label>
               <VerificationCode />
-              <button className={buttonClass} disabled={pending}>Replace recovery codes</button>
+              <button type="submit" className={buttonClass} disabled={pending}>Replace recovery codes</button>
             </form>
           </details>
         ) : setup ? (
@@ -81,9 +81,9 @@ export default function AuthenticatorSettings() {
             <p>Setup expires at {new Date(setup.expires_at).toLocaleTimeString()}.</p>
             <form onSubmit={(event) => save(event, true)} className="max-w-md space-y-3">
               <VerificationCode />
-              <button className={buttonClass} disabled={pending}>Confirm authenticator</button>
+              <button type="submit" className={buttonClass} disabled={pending}>Confirm authenticator</button>
             </form>
-            <button className="underline" disabled={pending} onClick={() => setSetup(null)}>Start a new setup</button>
+            <button type="button" className="underline" disabled={pending} onClick={() => setSetup(null)}>Start a new setup</button>
           </div>
         ) : (
           <form onSubmit={begin} className="max-w-md space-y-3 text-sm">
@@ -91,7 +91,7 @@ export default function AuthenticatorSettings() {
             <label className="block">Current password
               <input name="current_password" className={inputClass} type="password" autoComplete="current-password" required />
             </label>
-            <button className={buttonClass} disabled={pending}>Generate setup key</button>
+            <button type="submit" className={buttonClass} disabled={pending}>Generate setup key</button>
           </form>
         )
       )}
@@ -103,12 +103,12 @@ export default function AuthenticatorSettings() {
             {codes.map((code) => <li className="break-all" key={code}>{code}</li>)}
           </ul>
           {reauthenticate ? (
-            <button className={buttonClass} disabled={pending} onClick={() => void run(async () => {
+            <button type="button" className={buttonClass} disabled={pending} onClick={() => void run(async () => {
               await logoutApi();
               window.location.assign("/login");
             })}>Return to sign-in</button>
           ) : (
-            <button className={buttonClass} onClick={() => setCodes([])}>Hide recovery codes</button>
+            <button type="button" className={buttonClass} onClick={() => setCodes([])}>Hide recovery codes</button>
           )}
         </div>
       )}

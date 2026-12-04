@@ -57,18 +57,24 @@ export default function StudentEnrollmentPage() {
   useEffect(() => {
     const user = getStoredUser();
     let mounted = true;
-    getStudentProfile().then((profile) => {
-      if (!mounted) return;
-      if (profile) {
-        setRollNumber(profile.roll_number);
-        setFullName(profile.full_name);
-        setEmail(profile.institutional_email || user?.email || "");
-        setDepartment(profile.department_code);
-        setAcademicYear(profile.academic_year);
-      }
-      setIsLoggedIn(Boolean(profile));
-      setAccountLoaded(true);
-    });
+    void getStudentProfile()
+      .then((profile) => {
+        if (!mounted) return;
+        if (profile) {
+          setRollNumber(profile.roll_number);
+          setFullName(profile.full_name);
+          setEmail(profile.institutional_email || user?.email || "");
+          setDepartment(profile.department_code);
+          setAcademicYear(profile.academic_year);
+        }
+        setIsLoggedIn(Boolean(profile));
+        setAccountLoaded(true);
+      })
+      .catch(() => {
+        if (!mounted) return;
+        setIsLoggedIn(false);
+        setAccountLoaded(true);
+      });
     return () => { mounted = false; };
   }, []);
 

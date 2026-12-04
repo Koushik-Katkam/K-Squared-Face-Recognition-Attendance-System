@@ -16,6 +16,7 @@ desktop.ini
 !.vscode/launch.json
 !.vscode/extensions.json
 roadmap.md
+K-Squared-FRS-Forensic-Audit-and-Release-Roadmap.md
 
 # Environment Variables & Secrets (Keep .env.example)
 .env

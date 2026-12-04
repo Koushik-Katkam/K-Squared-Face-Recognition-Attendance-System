@@ -65,7 +65,7 @@ export default function OperationalTerms({ initialTerms }: { initialTerms: TermI
               <textarea id={`reason-${term.id}`} className="block w-full rounded border p-2" required
                 minLength={5} maxLength={255} value={reason} onChange={(event) => setReason(event.target.value)} />
               {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-              <button className="rounded bg-institutional-navy px-3 py-2 text-sm text-white" disabled={saving}>
+              <button type="submit" className="rounded bg-institutional-navy px-3 py-2 text-sm text-white" disabled={saving}>
                 {saving ? "Saving…" : term.is_active ? "Confirm closure" : "Confirm reopening"}
               </button>
               <button type="button" className="px-3 py-2 text-sm" disabled={saving}

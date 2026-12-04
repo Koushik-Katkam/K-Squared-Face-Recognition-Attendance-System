@@ -136,7 +136,6 @@ export default function LoginPage() {
               Authenticator or recovery code
               <input
                 type="password"
-                autoFocus
                 autoComplete="one-time-code"
                 spellCheck={false}
                 required

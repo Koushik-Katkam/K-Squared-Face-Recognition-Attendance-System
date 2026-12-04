@@ -40,7 +40,7 @@ export default function AccountCodePage() {
           </label>
           <p className="text-sm text-slate-600">Use at least 15 characters.</p>
           {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-          <button className="rounded bg-institutional-navy px-4 py-2 text-white" disabled={pending}>
+          <button type="submit" className="rounded bg-institutional-navy px-4 py-2 text-white" disabled={pending}>
             {pending ? "Saving…" : "Set password"}
           </button>
         </form>
