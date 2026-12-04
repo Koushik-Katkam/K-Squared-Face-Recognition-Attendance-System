@@ -196,6 +196,13 @@ export default function StudentEnrollmentPage() {
       return;
     }
 
+    const acceptGallerySelection = (selectedFile: File, previewUrl: string) => {
+      setPhotoFile(selectedFile);
+      setPhotoPreview(previewUrl);
+      setPhotoSource("gallery");
+      stopCamera();
+    };
+
     // Auto-rescale high-resolution smartphone images using HTML5 Canvas to eliminate resolution/size limits
     const reader = new FileReader();
     reader.onload = (event) => {
@@ -232,28 +239,20 @@ export default function StudentEnrollmentPage() {
                   file.name.replace(/\.[^/.]+$/, ".jpg"),
                   { type: "image/jpeg", lastModified: Date.now() }
                 );
-                setPhotoFile(optimizedFile);
-                setPhotoPreview(canvas.toDataURL("image/jpeg", 0.92));
-                setPhotoSource("gallery");
+                acceptGallerySelection(optimizedFile, canvas.toDataURL("image/jpeg", 0.92));
               } else {
-                setPhotoFile(file);
-                setPhotoPreview(rawDataUrl);
-                setPhotoSource("gallery");
+                acceptGallerySelection(file, rawDataUrl);
               }
             },
             "image/jpeg",
             0.92
           );
         } else {
-          setPhotoFile(file);
-          setPhotoPreview(rawDataUrl);
-          setPhotoSource("gallery");
+          acceptGallerySelection(file, rawDataUrl);
         }
       };
       img.onerror = () => {
-        setPhotoFile(file);
-        setPhotoPreview(rawDataUrl);
-        setPhotoSource("gallery");
+        acceptGallerySelection(file, rawDataUrl);
       };
       img.src = rawDataUrl;
     };
@@ -525,7 +524,7 @@ export default function StudentEnrollmentPage() {
               {/* Photograph Section: Web Camera or Gallery Upload */}
               <div className="pt-2">
                 <div className="flex items-center justify-between mb-2">
-                  <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                  <label htmlFor="gallery-file-input" className="block text-xs font-semibold text-slate-700 uppercase tracking-wider">
                     Enrollment Portrait Photograph <span className="text-red-500">*</span>
                   </label>
                   <span className="text-[11px] font-medium text-slate-500">

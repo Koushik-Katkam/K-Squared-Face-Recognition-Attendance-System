@@ -15,14 +15,14 @@ def test_pack_requires_latest_individual_consent_and_exact_verified_model(db_ses
     revoked = record_consent(db, withdrawn.id, False, admin.id, "TEST_WITHDRAWAL")
     vector = [1.0] + [0.0] * 127
     for owner, version, digest, namespace, dim, values, verified in (
-        (student, 1, RecognizerAdapter.MODEL_HASH, RecognizerAdapter.NAMESPACE, 128, vector, True),
-        (student, 2, RecognizerAdapter.FINETUNED_HASH, RecognizerAdapter.NAMESPACE, 128, vector, True),
-        (student, 3, RecognizerAdapter.MODEL_HASH, "foreign", 128, vector, True),
-        (student, 4, RecognizerAdapter.MODEL_HASH, RecognizerAdapter.NAMESPACE, 512, vector, True),
-        (student, 5, RecognizerAdapter.MODEL_HASH, RecognizerAdapter.NAMESPACE, 128, [1], True),
-        (student, 6, RecognizerAdapter.MODEL_HASH, RecognizerAdapter.NAMESPACE, 128, vector, False),
-        (missing, 1, RecognizerAdapter.MODEL_HASH, RecognizerAdapter.NAMESPACE, 128, vector, True),
-        (withdrawn, 1, RecognizerAdapter.MODEL_HASH, RecognizerAdapter.NAMESPACE, 128, vector, True),
+        (student, 1, RecognizerAdapter.DEFAULT_MODEL_HASH, RecognizerAdapter.DEFAULT_NAMESPACE, 128, vector, True),
+        (student, 2, RecognizerAdapter.FINETUNED_HASH, RecognizerAdapter.DEFAULT_NAMESPACE, 128, vector, True),
+        (student, 3, RecognizerAdapter.DEFAULT_MODEL_HASH, "foreign", 128, vector, True),
+        (student, 4, RecognizerAdapter.DEFAULT_MODEL_HASH, RecognizerAdapter.DEFAULT_NAMESPACE, 512, vector, True),
+        (student, 5, RecognizerAdapter.DEFAULT_MODEL_HASH, RecognizerAdapter.DEFAULT_NAMESPACE, 128, [1], True),
+        (student, 6, RecognizerAdapter.DEFAULT_MODEL_HASH, RecognizerAdapter.DEFAULT_NAMESPACE, 128, vector, False),
+        (missing, 1, RecognizerAdapter.DEFAULT_MODEL_HASH, RecognizerAdapter.DEFAULT_NAMESPACE, 128, vector, True),
+        (withdrawn, 1, RecognizerAdapter.DEFAULT_MODEL_HASH, RecognizerAdapter.DEFAULT_NAMESPACE, 128, vector, True),
     ):
         db.add(EnrollmentProfile(student_id=owner.id, profile_version=version, model_artifact_id=digest,
                                  embedding_namespace=namespace, embedding_dimension=dim, vector_data=values,
@@ -31,7 +31,7 @@ def test_pack_requires_latest_individual_consent_and_exact_verified_model(db_ses
     pack = AcademicService.get_offering_class_pack(db, seed_data["offering"].id, admin)
     assert pack["embeddings_count"] == 1
     by_id = {entry["student_id"]: entry for entry in pack["students"]}
-    assert by_id[student.id]["embeddings"] == {RecognizerAdapter.NAMESPACE: vector}
+    assert by_id[student.id]["embeddings"] == {RecognizerAdapter.DEFAULT_NAMESPACE: vector}
     assert by_id[student.id]["profile_version"] == 1
     assert by_id[missing.id]["consent_revision"] == 0
     assert by_id[withdrawn.id]["consent_revision"] == revoked.revision

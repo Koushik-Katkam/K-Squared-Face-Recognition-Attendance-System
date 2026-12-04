@@ -367,6 +367,31 @@ class CommitService:
         return receipt
 
     @staticmethod
+    def _get_latest_receipt(db: Session, session_id: str) -> CommitReceipt | None:
+        receipt_stmt = (
+            select(CommitReceipt)
+            .where(CommitReceipt.session_id == session_id)
+            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
+            .limit(1)
+        )
+        return db.execute(receipt_stmt).scalar_one_or_none()
+
+    @staticmethod
+    def _authorize_receipt_access(db: Session, session_id: str, user: User, denial_message: str) -> CommitReceipt:
+        receipt = CommitService._get_latest_receipt(db, session_id)
+        if not receipt:
+            raise ResourceNotFoundError(resource="CommitReceipt", identifier=session_id)
+
+        if user.role != UserRole.ADMIN:
+            session = db.get(AttendanceSession, session_id)
+            if not session:
+                raise ResourceNotFoundError(resource="AttendanceSession", identifier=session_id)
+            faculty = db.execute(select(Faculty).where(Faculty.user_id == user.id)).scalar_one_or_none()
+            if not faculty or session.faculty_id != faculty.id:
+                raise PermissionDeniedError(message=denial_message, reason_code="FACULTY_MISMATCH")
+        return receipt
+
+    @staticmethod
     def get_session_receipt(
         db: Session,
         session_id: str,
@@ -376,29 +401,12 @@ class CommitService:
         Retrieves the latest durable commit receipt for a finalized session.
         Enforces that only the conducting faculty owner or an administrator can access it.
         """
-        receipt_stmt = (
-            select(CommitReceipt)
-            .where(CommitReceipt.session_id == session_id)
-            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
-            .limit(1)
+        return CommitService._authorize_receipt_access(
+            db,
+            session_id,
+            user,
+            "Only the conducting faculty member or an administrator may access this commit receipt.",
         )
-        receipt = db.execute(receipt_stmt).scalar_one_or_none()
-        if not receipt:
-            raise ResourceNotFoundError(resource="CommitReceipt", identifier=session_id)
-
-        if user.role != UserRole.ADMIN:
-            session = db.get(AttendanceSession, session_id)
-            if not session:
-                raise ResourceNotFoundError(resource="AttendanceSession", identifier=session_id)
-
-            faculty_stmt = select(Faculty).where(Faculty.user_id == user.id)
-            faculty = db.execute(faculty_stmt).scalar_one_or_none()
-            if not faculty or session.faculty_id != faculty.id:
-                raise PermissionDeniedError(
-                    message="Only the conducting faculty member or an administrator may access this commit receipt.",
-                    reason_code="FACULTY_MISMATCH",
-                )
-        return receipt
 
     @staticmethod
     def apply_attendance_correction(
@@ -563,13 +571,7 @@ class CommitService:
     def issue_correction_receipt(db: Session, session_id: str, actor_id: str, now: datetime) -> str | None:
         """Issue a signed successor after locking the session and updating its ledger."""
         db.flush()
-        latest_receipt_stmt = (
-            select(CommitReceipt)
-            .where(CommitReceipt.session_id == session_id)
-            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
-            .limit(1)
-        )
-        latest_receipt = db.execute(latest_receipt_stmt).scalar_one_or_none()
+        latest_receipt = CommitService._get_latest_receipt(db, session_id)
         if latest_receipt is None:
             return None
         counts = dict(db.execute(
@@ -620,28 +622,12 @@ class CommitService:
         Cryptographically verifies the authenticity and ledger consistency of a commit receipt.
         Recomputes HMAC signature and cross-checks actual database attendance records.
         """
-        receipt_stmt = (
-            select(CommitReceipt)
-            .where(CommitReceipt.session_id == session_id)
-            .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
-            .limit(1)
+        receipt = CommitService._authorize_receipt_access(
+            db,
+            session_id,
+            user,
+            "Only the conducting faculty member or an administrator may verify this receipt.",
         )
-        receipt = db.execute(receipt_stmt).scalar_one_or_none()
-        if not receipt:
-            raise ResourceNotFoundError(resource="CommitReceipt", identifier=session_id)
-
-        if user.role != UserRole.ADMIN:
-            session = db.get(AttendanceSession, session_id)
-            if not session:
-                raise ResourceNotFoundError(resource="AttendanceSession", identifier=session_id)
-            faculty = db.execute(
-                select(Faculty).where(Faculty.user_id == user.id)
-            ).scalar_one_or_none()
-            if not faculty or session.faculty_id != faculty.id:
-                raise PermissionDeniedError(
-                    message="Only the conducting faculty member or an administrator may verify this receipt.",
-                    reason_code="FACULTY_MISMATCH",
-                )
 
         # 1. Recompute expected keyed HMAC-SHA256 signature (no unkeyed legacy SHA-256 acceptance)
         payload = CommitService.compute_receipt_payload(

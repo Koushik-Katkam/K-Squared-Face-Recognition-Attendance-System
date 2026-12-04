@@ -57,10 +57,11 @@ export default function StudentLoginPage() {
 
           <form onSubmit={handleSubmit} className="space-y-5">
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+              <label htmlFor="student-identifier" className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
                 Institutional Email or Roll Number
               </label>
               <input
+                id="student-identifier"
                 type="text"
                 required
                 value={email}
@@ -71,10 +72,11 @@ export default function StudentLoginPage() {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+              <label htmlFor="student-password" className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
                 Password
               </label>
               <input
+                id="student-password"
                 type="password"
                 required
                 value={password}

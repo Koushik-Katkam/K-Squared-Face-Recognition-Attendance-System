@@ -120,8 +120,8 @@ def test_class_pack_large_roster_consent_and_provenance_stress(db_session, seed_
             EnrollmentProfile(
                 student_id=stu.id,
                 profile_version=1,
-                model_artifact_id=RecognizerAdapter.MODEL_HASH,
-                embedding_namespace=RecognizerAdapter.NAMESPACE,
+                model_artifact_id=RecognizerAdapter.DEFAULT_MODEL_HASH,
+                embedding_namespace=RecognizerAdapter.DEFAULT_NAMESPACE,
                 embedding_dimension=dim,
                 vector_data=unit_vec if dim == 128 else [1.0] * 512,
                 provenance_verified=provenance_ok,
@@ -141,7 +141,7 @@ def test_class_pack_large_roster_consent_and_provenance_stress(db_session, seed_
         dim_ok = (idx % 7) != 0
         if consent_active and provenance_ok and dim_ok:
             expected_with_embeddings += 1
-            assert RecognizerAdapter.NAMESPACE in entry["embeddings"]
+            assert RecognizerAdapter.DEFAULT_NAMESPACE in entry["embeddings"]
         else:
             assert entry["embeddings"] == {}
         assert entry["biometric_consent_active"] is consent_active

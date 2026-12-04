@@ -245,10 +245,11 @@ export default function AdminAppealsPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
+                <label htmlFor="appeal-review-notes" className="block text-xs font-semibold uppercase tracking-wider text-slate-700 mb-1">
                   Official Administrative Review Notes
                 </label>
                 <textarea
+                  id="appeal-review-notes"
                   required
                   rows={3}
                   value={reviewNotes}
