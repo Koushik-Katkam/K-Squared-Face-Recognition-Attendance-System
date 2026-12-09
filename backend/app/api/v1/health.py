@@ -163,16 +163,13 @@ def _get_storage_disk_free_mb() -> Optional[int]:
 
 
 def _check_storage_ready() -> Tuple[bool, str]:
-    """Verifies configured Cloudinary credentials or writable local shared frame storage with capacity check."""
-    if (
-        (settings.CLOUDINARY_CLOUD_NAME or os.getenv("CLOUDINARY_CLOUD_NAME"))
-        and (settings.CLOUDINARY_API_KEY or os.getenv("CLOUDINARY_API_KEY"))
-        and (settings.CLOUDINARY_API_SECRET or os.getenv("CLOUDINARY_API_SECRET"))
-    ):
-        return True, "CLOUDINARY_CONFIGURED"
-
-    if settings.ENVIRONMENT in ("production", "staging") and settings.IMAGE_STORAGE_PROVIDER == "cloudinary":
-        return False, "CLOUDINARY_UNCONFIGURED"
+    """Verifies explicitly selected storage provider (local volume vs Cloudinary) with fail-closed semantics."""
+    if settings.IMAGE_STORAGE_PROVIDER == "cloudinary":
+        if settings.resolved_cloudinary_credentials():
+            return True, "CLOUDINARY_CONFIGURED"
+        if settings.ENVIRONMENT in ("production", "staging"):
+            return False, "CLOUDINARY_UNCONFIGURED"
+        # Dev/test falls through to local shared storage check when Cloudinary credentials are omitted
 
     try:
         free_mb = _get_storage_disk_free_mb()
@@ -330,6 +327,15 @@ def readiness_probe(db: Session = Depends(get_db)):
             "recognizer_approved": recognizer_approved,
         },
         "models_runtime": models_verified,
+        "features": {
+            "photo_capture_enabled": bool(settings.PHOTO_CAPTURE_ENABLED),
+            "class_pack_signer_configured": bool(
+                (os.getenv("CLASS_PACK_SIGNING_PRIVATE_KEY_PEM") or "").strip() or not strict_prod
+            ),
+            "receipt_signing_key_configured": bool(
+                settings.RECEIPT_SIGNING_KEY.get_secret_value().strip() or not strict_prod
+            ),
+        },
     }
 
     if not is_system_ready:

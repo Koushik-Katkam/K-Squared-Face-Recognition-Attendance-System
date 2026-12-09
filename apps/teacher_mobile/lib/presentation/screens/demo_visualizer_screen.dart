@@ -1,8 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
+import '../../core/ai/on_device_vision_service.dart';
+import '../../core/database/local_database_service.dart';
 import '../../core/theme/app_theme.dart';
 import '../../data/models/domain_contracts.dart';
 import '../../logic/session_provider.dart';
@@ -27,7 +30,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   int? _selectedFaceIndex;
   late TabController _tabController;
 
-  double _matchThreshold = 0.363;
+  double _matchThreshold = 0.410;
   double _marginThreshold = 0.10;
   double _blurThreshold = 20.0;
   int _totalEnrolledStudents = 0;
@@ -40,55 +43,55 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   String _selectedPoolMode = 'ALL';
   final List<String> _poolModeOptions = const ['ALL', 'STANDARD', 'MIXED'];
 
-  String _selectedModel = 'option_1';
+  String _selectedModel = 'fusion_dual';
   bool _isRosterExpanded = false;
   int _analysisRequestGeneration = 0;
+  bool _preferOnDevice = true;
+  String _inferenceEngineLabel = 'On-Device AI';
+  int _learnedTemplatesCount = 0;
+  final OnDeviceVisionService _onDeviceVision = OnDeviceVisionService();
+  final LocalDatabaseService _localDb = LocalDatabaseService();
 
   final List<Map<String, String>> _modelOptions = const [
+    {
+      'id': 'fusion_dual',
+      'title': 'Dual Fusion AI',
+      'label': 'ArcFace 512-D + SFace 128-D (Dual Accuracy)',
+      'detector': 'ML Kit 5-Point Landmarks',
+      'recognizer': 'MobileFaceNet 512-D + SFace 128-D Fusion',
+      'dim': '512+128-D',
+      'desc': 'Fast 512-D ArcFace pass with automatic 128-D SFace cross-verification on uncertain faces + adaptive pose memory.',
+      'badge': 'Dual AI (512+128)',
+    },
     {
       'id': 'option_1',
       'title': 'ArcFace 512-D',
       'label': 'ArcFace MobileNet (512-D High Speed)',
-      'detector': 'SCRFD-500M-KPS',
+      'detector': 'ML Kit 5-Point / SCRFD-500M',
       'recognizer': 'MobileFaceNet ArcFace',
       'dim': '512-D',
-      'desc': '512-D normalized ArcFace embeddings, 9ms mobile inference, high-speed crowd detection.',
+      'desc': '512-D normalized ArcFace embeddings, ultra-fast crowd inference, highest separation across 49+ students.',
       'badge': 'ArcFace (512-D)',
     },
     {
       'id': 'option_3',
       'title': 'SFace 128-D',
       'label': 'OpenCV Zoo SFace (128-D Standard)',
-      'detector': 'SCRFD-2.5G / YuNet',
-      'recognizer': 'OpenCV Zoo SFace',
+      'detector': 'ML Kit 5-Point / SCRFD-2.5G',
+      'recognizer': 'OpenCV Zoo SFace (BGR)',
       'dim': '128-D',
-      'desc': '128-D official OpenCV Zoo SFace embeddings with affine landmark alignment.',
+      'desc': '128-D official OpenCV Zoo SFace embeddings with affine landmark alignment and BGR preprocessing.',
       'badge': 'SFace (128-D)',
-    },
-    {
-      'id': 'finetuned_v2',
-      'title': 'Calibrated 128-D',
-      'label': 'KUCET Calibrated SFace (128-D Indian-Face Tuned)',
-      'detector': 'YuNet ONNX',
-      'recognizer': 'KUCET SFace Calibrated (42.88 MB)',
-      'dim': '128-D',
-      'desc': 'Calibrated SFace model fine-tuned on Indian face distributions and KUCET registration portraits.',
-      'badge': 'Calibrated (128-D)',
-    },
-    {
-      'id': 'ml_kit_v1',
-      'title': 'Google ML Kit',
-      'label': 'Google ML Kit + MobileFaceNet (512-D High Accuracy)',
-      'detector': 'Google ML Kit Face Detection',
-      'recognizer': 'MobileFaceNet 512-D Embeddings',
-      'dim': '512-D',
-      'desc': 'Google ML Kit on-device face detector coupled with 512-D high-accuracy MobileFaceNet embeddings.',
-      'badge': 'ML Kit (512-D)',
     },
   ];
 
-  Map<String, String> get _currentModelOption =>
-      _modelOptions.firstWhere((m) => m['id'] == _selectedModel, orElse: () => _modelOptions[0]);
+  List<Map<String, String>> get _visibleModelOptions =>
+      _preferOnDevice ? _modelOptions : _modelOptions.where((m) => m['id'] != 'fusion_dual').toList();
+
+  Map<String, String> get _currentModelOption => _visibleModelOptions.firstWhere(
+        (m) => m['id'] == _selectedModel,
+        orElse: () => _visibleModelOptions.first,
+      );
 
   @override
   void initState() {
@@ -97,20 +100,45 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     _initModels();
   }
 
+  static double _defaultThresholdFor(String modelId) {
+    switch (modelId) {
+      case 'option_1':
+        return 0.390;
+      case 'option_3':
+        return 0.425;
+      case 'fusion_dual':
+      default:
+        return 0.410;
+    }
+  }
+
   Future<void> _initModels() async {
-    try {
-      final res = await ref.read(apiProvider).getDemoModels();
-      final activeId = res['active_model_id'] as String?;
-      if (activeId != null && _modelOptions.any((m) => m['id'] == activeId)) {
-        if (mounted) {
-          setState(() {
-            _selectedModel = activeId;
-            _matchThreshold = (activeId == 'option_1' || activeId == 'ml_kit_v1') ? 0.380 : 0.363;
-            _marginThreshold = activeId == 'finetuned_v2' ? 0.010 : 0.10;
-          });
-        }
+    // Pre-warm active ONNX model in the background for fast first-photo analysis
+    Future.microtask(() async {
+      try {
+        await _onDeviceVision.warmupModel(_selectedModel);
+      } catch (_) {}
+    });
+
+    if (!_preferOnDevice) {
+      if (_selectedModel == 'fusion_dual') {
+        _selectedModel = 'option_1';
+        _matchThreshold = _defaultThresholdFor('option_1');
       }
-    } catch (_) {}
+      try {
+        final res = await ref.read(apiProvider).getDemoModels();
+        final activeId = res['active_model_id'] as String?;
+        if (activeId != null && _visibleModelOptions.any((m) => m['id'] == activeId)) {
+          if (mounted) {
+            setState(() {
+              _selectedModel = activeId;
+              _matchThreshold = _defaultThresholdFor(activeId);
+              _marginThreshold = 0.10;
+            });
+          }
+        }
+      } catch (_) {}
+    }
     await _loadEnrolledGalleryCount();
   }
 
@@ -125,12 +153,18 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         frame.isAnalyzing = true;
         frame.error = null;
       }
-      _matchThreshold = (modelId == 'option_1' || modelId == 'ml_kit_v1') ? 0.380 : 0.363;
-      _marginThreshold = modelId == 'finetuned_v2' ? 0.010 : 0.10;
+      _matchThreshold = _defaultThresholdFor(modelId);
+      _marginThreshold = 0.10;
     });
-    try {
-      await ref.read(apiProvider).selectDemoModel(modelId);
-    } catch (_) {}
+    if (!_preferOnDevice) {
+      try {
+        await ref.read(apiProvider).selectDemoModel(modelId);
+      } catch (_) {}
+    } else {
+      try {
+        await _onDeviceVision.warmupModel(modelId);
+      } catch (_) {}
+    }
     if (!mounted || gen != _analysisRequestGeneration) return;
     await _loadEnrolledGalleryCount();
     if (!mounted || gen != _analysisRequestGeneration) return;
@@ -142,18 +176,21 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   void _showModelPickerSheet() {
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.85),
+          child: SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                 Row(
                   children: [
                     Container(
@@ -187,7 +224,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                   ],
                 ),
                 const SizedBox(height: 16),
-                ..._modelOptions.map((opt) {
+                ..._visibleModelOptions.map((opt) {
                   final isSelected = _selectedModel == opt['id'];
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 10),
@@ -229,12 +266,15 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                                 children: [
                                   Row(
                                     children: [
-                                      Text(
-                                        opt['title']!,
-                                        style: TextStyle(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.bold,
-                                          color: isSelected ? const Color(0xFF065F46) : Colors.black87,
+                                      Flexible(
+                                        child: Text(
+                                          opt['title']!,
+                                          style: TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: FontWeight.bold,
+                                            color: isSelected ? const Color(0xFF065F46) : Colors.black87,
+                                          ),
+                                          overflow: TextOverflow.ellipsis,
                                         ),
                                       ),
                                       const SizedBox(width: 8),
@@ -303,7 +343,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     },
                   ),
                 ),
-              ],
+                ],
+              ),
             ),
           ),
         );
@@ -322,14 +363,41 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       _sweepFrames.isNotEmpty && _activeFrameIndex < _sweepFrames.length ? _sweepFrames[_activeFrameIndex] : null;
 
   Future<void> _loadEnrolledGalleryCount() async {
+    if (!_preferOnDevice) {
+      try {
+        final students = await ref.read(apiProvider).getDemoEnrolledStudents(
+          departmentCode: _selectedDepartment,
+          academicYear: _selectedYear,
+          cohortMode: _selectedPoolMode,
+          modelId: _selectedModel,
+        );
+        if (mounted) {
+          setState(() {
+            _totalEnrolledStudents = students.length;
+            _inferenceEngineLabel = 'Remote Server';
+          });
+        }
+        return;
+      } catch (_) {
+        // Seamlessly fall back to standalone on-device SQLCipher gallery
+      }
+    }
+
     try {
-      final students = await ref.read(apiProvider).getDemoEnrolledStudents(
-        departmentCode: _selectedDepartment,
+      final ns = OnDeviceVisionService.resolveNamespace(_selectedModel);
+      final localCount = await _localDb.countStandaloneEnrolledStudents(
+        namespace: ns,
+        department: _selectedDepartment,
         academicYear: _selectedYear,
-        cohortMode: _selectedPoolMode,
-        modelId: _selectedModel,
       );
-      if (mounted) setState(() => _totalEnrolledStudents = students.length);
+      final stats = await _localDb.getStandaloneLearningStats(namespace: ns);
+      if (mounted) {
+        setState(() {
+          _totalEnrolledStudents = localCount;
+          _learnedTemplatesCount = stats['learned_templates'] ?? 0;
+          _inferenceEngineLabel = 'On-Device AI';
+        });
+      }
     } catch (_) {
       if (mounted) setState(() => _totalEnrolledStudents = 0);
     }
@@ -347,9 +415,9 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     try {
       final XFile? file = await _picker.pickImage(
         source: ImageSource.camera,
-        maxWidth: 3840,
-        maxHeight: 3840,
-        imageQuality: 98,
+        maxWidth: 1920,
+        maxHeight: 1920,
+        imageQuality: 92,
       );
       if (file == null) return;
 
@@ -382,9 +450,9 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   Future<void> _pickGalleryImages() async {
     try {
       final List<XFile> pickedFiles = await _picker.pickMultiImage(
-        maxWidth: 3840,
-        maxHeight: 3840,
-        imageQuality: 98,
+        maxWidth: 1920,
+        maxHeight: 1920,
+        imageQuality: 92,
       );
       if (pickedFiles.isEmpty) return;
 
@@ -471,35 +539,784 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   }
 
   Future<void> _analyzeFrame(SweepFrame frame, {int? generation}) async {
+    if (!_preferOnDevice) {
+      try {
+        final remoteModelId = _selectedModel == 'fusion_dual' ? 'option_1' : _selectedModel;
+        final result = await ref.read(apiProvider).analyzeDemoImage(
+          imageBytes: frame.bytes,
+          filename: frame.name,
+          matchThreshold: _matchThreshold,
+          marginThreshold: _marginThreshold,
+          blurThreshold: _blurThreshold,
+          departmentCode: _selectedDepartment,
+          academicYear: _selectedYear,
+          cohortMode: _selectedPoolMode,
+          modelId: remoteModelId,
+        );
+
+        if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
+          setState(() {
+            frame.analysis = result;
+            frame.isAnalyzing = false;
+            frame.error = null;
+            _totalEnrolledStudents = result.totalEnrolledStudents;
+            _inferenceEngineLabel = 'Remote Server';
+          });
+        }
+        return;
+      } catch (_) {
+        // Automatic zero-fail failover to offline on-device ONNX inference
+      }
+    }
+
     try {
-      final result = await ref.read(apiProvider).analyzeDemoImage(
+      final result = await _onDeviceVision.analyzeStandalonePhoto(
         imageBytes: frame.bytes,
         filename: frame.name,
+        modelId: _selectedModel,
         matchThreshold: _matchThreshold,
         marginThreshold: _marginThreshold,
         blurThreshold: _blurThreshold,
         departmentCode: _selectedDepartment,
         academicYear: _selectedYear,
-        cohortMode: _selectedPoolMode,
-        modelId: _selectedModel,
       );
 
       if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
+        final newLearned = result.learnedTemplatesCount ?? 0;
         setState(() {
           frame.analysis = result;
           frame.isAnalyzing = false;
+          frame.error = null;
           _totalEnrolledStudents = result.totalEnrolledStudents;
+          if (newLearned > 0) {
+            _learnedTemplatesCount += newLearned;
+          }
+          _inferenceEngineLabel = 'On-Device AI';
         });
       }
     } catch (e) {
       if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
         setState(() {
           frame.analysis = null;
-          frame.error = 'Demo inference is unavailable. $e';
+          frame.error = 'On-device inference failed. $e';
           frame.isAnalyzing = false;
         });
       }
     }
+  }
+
+  void _toggleExecutionMode() {
+    final gen = ++_analysisRequestGeneration;
+    setState(() {
+      _preferOnDevice = !_preferOnDevice;
+      _inferenceEngineLabel = _preferOnDevice ? 'On-Device AI' : 'Remote Auto';
+      if (!_preferOnDevice && _selectedModel == 'fusion_dual') {
+        _selectedModel = 'option_1';
+        _matchThreshold = _defaultThresholdFor('option_1');
+      }
+    });
+    _loadEnrolledGalleryCount();
+    if (_sweepFrames.isNotEmpty) {
+      _reanalyzeAllFrames(generation: gen);
+    }
+  }
+
+  Future<void> _enrollFromPhotoSource(ImageSource source) async {
+    try {
+      final file = await _picker.pickImage(
+        source: source,
+        maxWidth: 1600,
+        maxHeight: 1600,
+        imageQuality: 92,
+      );
+      if (file == null || !mounted) return;
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      await _promptEnrollIdentity(
+        imageBytes: bytes,
+        isAlreadyFaceCrop: false,
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Portrait capture failed: $e'), backgroundColor: AppTheme.errorRed),
+        );
+      }
+    }
+  }
+
+  Future<void> _promptEnrollIdentity({
+    required Uint8List imageBytes,
+    required bool isAlreadyFaceCrop,
+  }) async {
+    final nameController = TextEditingController();
+    final rollController = TextEditingController();
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Enroll Face on Device', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Image.memory(imageBytes, width: 88, height: 88, fit: BoxFit.cover),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: nameController,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                labelText: 'Full Name',
+                hintText: 'e.g. Aarav Kumar',
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: rollController,
+              textCapitalization: TextCapitalization.characters,
+              decoration: const InputDecoration(
+                labelText: 'Roll / ID Number',
+                hintText: 'e.g. 22568T6701',
+                isDense: true,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton.icon(
+            onPressed: () {
+              if (nameController.text.trim().isEmpty || rollController.text.trim().isEmpty) return;
+              Navigator.pop(ctx, true);
+            },
+            icon: const Icon(Icons.save_alt, size: 16),
+            label: const Text('Enroll Offline'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Extracting 512-D & 128-D face templates on device...')),
+    );
+
+    try {
+      await _onDeviceVision.enrollStandaloneFace(
+        imageBytes: imageBytes,
+        rollNumber: rollController.text.trim(),
+        fullName: nameController.text.trim(),
+        department: _selectedDepartment,
+        academicYear: _selectedYear,
+        activeModelId: _selectedModel,
+        isAlreadyFaceCrop: isAlreadyFaceCrop,
+      );
+      await _loadEnrolledGalleryCount();
+      if (_sweepFrames.isNotEmpty) {
+        await _reanalyzeAllFrames();
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Enrolled ${nameController.text.trim()} locally for offline matching!'),
+            backgroundColor: const Color(0xFF10B981),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Enrollment failed: $e'), backgroundColor: AppTheme.errorRed),
+        );
+      }
+    }
+  }
+
+  Uint8List? _decodeDataUriBytes(String? dataUri) {
+    if (dataUri == null || dataUri.isEmpty) return null;
+    try {
+      final raw = dataUri.contains(',') ? dataUri.split(',').last : dataUri;
+      return base64Decode(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _startRecorrectWorkflow({
+    Uint8List? classroomCropBytes,
+    String? currentPredictedLabel,
+    String? preselectedStudentId,
+  }) async {
+    ImageSource? source;
+
+    if (classroomCropBytes != null) {
+      // Offer both instant rejection rules (for people NOT in database) AND reference-image training
+      final action = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Colors.white,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        ),
+        builder: (ctx) => ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.85),
+          child: SafeArea(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: Image.memory(classroomCropBytes, width: 52, height: 52, fit: BoxFit.cover),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'Recorrect Face Match',
+                              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
+                            ),
+                            if (currentPredictedLabel != null)
+                              Text(
+                                'Currently: $currentPredictedLabel',
+                                style: TextStyle(fontSize: 11.5, color: Colors.grey.shade700),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  const Text(
+                    '1. Person is NOT in database (No Photo Needed)',
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF991B1B)),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: () => Navigator.pop(ctx, 'non_db_stranger'),
+                    icon: const Icon(Icons.person_off_outlined, size: 18, color: Colors.redAccent),
+                    label: const Text('Not in Database — Always Mark Stranger'),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.red.shade800,
+                      side: BorderSide(color: Colors.red.shade300),
+                      padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 12),
+                    ),
+                  ),
+                  if (preselectedStudentId != null) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: () => Navigator.pop(ctx, 'block_student'),
+                      icon: const Icon(Icons.block, size: 18, color: Colors.deepOrange),
+                      label: Text(
+                        'Wrong Match — Not ${currentPredictedLabel ?? "This Student"}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.deepOrange.shade800,
+                        side: BorderSide(color: Colors.deepOrange.shade300),
+                        padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 12),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  const Text(
+                    '2. Enrolled Student — Train with 1 Reference Photo',
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: () => Navigator.pop(ctx, 'ref_camera'),
+                          icon: const Icon(Icons.camera_alt, size: 18),
+                          label: const Text('Take Photo'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () => Navigator.pop(ctx, 'ref_gallery'),
+                          icon: const Icon(Icons.photo_library_outlined, size: 18),
+                          label: const Text('Pick Photo'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      if (action == null || !mounted) return;
+      if (action == 'non_db_stranger' || action == 'block_student') {
+        final scopeId = (action == 'non_db_stranger')
+            ? LocalDatabaseService.globalStrangerScope
+            : preselectedStudentId!;
+        try {
+          final saved = await _onDeviceVision.markFaceAsNegativeExclusion(
+            classroomCropBytes: classroomCropBytes,
+            scopeStudentId: scopeId,
+            label: currentPredictedLabel,
+            activeModelId: _selectedModel,
+          );
+          final switchedToOffline = !_preferOnDevice;
+          if (switchedToOffline && mounted) {
+            setState(() {
+              _preferOnDevice = true;
+              _inferenceEngineLabel = 'On-Device AI';
+            });
+          }
+          await _loadEnrolledGalleryCount();
+          if (_sweepFrames.isNotEmpty) {
+            final gen = ++_analysisRequestGeneration;
+            await _reanalyzeAllFrames(generation: gen);
+          }
+          if (mounted) {
+            final ruleText = saved > 0
+                ? (action == 'non_db_stranger'
+                    ? 'Marked as Non-Database Stranger ($saved exclusion rule saved offline).'
+                    : 'Blocked false match against $currentPredictedLabel ($saved rule saved offline).')
+                : 'Already covered by an existing offline exclusion rule.';
+            final modeNote = switchedToOffline ? ' Switched to On-Device AI to apply it.' : '';
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text('$ruleText$modeNote'),
+                backgroundColor: Colors.orange.shade800,
+              ),
+            );
+          }
+        } catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Could not save exclusion rule: $e'), backgroundColor: AppTheme.errorRed),
+            );
+          }
+        }
+        return;
+      }
+      source = (action == 'ref_camera') ? ImageSource.camera : ImageSource.gallery;
+    } else {
+      source = await showModalBottomSheet<ImageSource>(
+        context: context,
+        backgroundColor: Colors.white,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        ),
+        builder: (ctx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Verify & Train Absent Student',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Provide 1 clear reference photo of this student. AI will verify their Roll Number & Name and learn their appearance offline.',
+                  style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: () => Navigator.pop(ctx, ImageSource.camera),
+                        icon: const Icon(Icons.camera_alt, size: 18),
+                        label: const Text('Take Photo'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => Navigator.pop(ctx, ImageSource.gallery),
+                        icon: const Icon(Icons.photo_library_outlined, size: 18),
+                        label: const Text('Pick Photo'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      if (source == null || !mounted) return;
+    }
+
+    XFile? picked;
+    Uint8List? refBytes;
+    try {
+      picked = await _picker.pickImage(
+        source: source,
+        maxWidth: 1600,
+        maxHeight: 1600,
+        imageQuality: 92,
+      );
+      if (picked != null) {
+        refBytes = await picked.readAsBytes();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not read reference image: $e'), backgroundColor: AppTheme.errorRed),
+        );
+      }
+      return;
+    }
+    if (refBytes == null || !mounted) return;
+
+    final dialogNav = Navigator.of(context, rootNavigator: true);
+    bool progressDialogOpen = true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 16),
+              Expanded(child: Text('Verifying reference image against enrolled database...')),
+            ],
+          ),
+        ),
+      ),
+    ).whenComplete(() => progressDialogOpen = false);
+
+    ReferenceVerificationResult? verification;
+    List<Map<String, dynamic>> roster = const [];
+    try {
+      verification = await _onDeviceVision.inspectReferencePhoto(
+        referenceImageBytes: refBytes,
+        activeModelId: _selectedModel,
+      );
+      roster = await _localDb.listStandaloneEnrolledStudents();
+    } catch (e) {
+      if (progressDialogOpen && dialogNav.mounted && dialogNav.canPop()) {
+        dialogNav.pop();
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Reference verification failed: $e'), backgroundColor: AppTheme.errorRed),
+        );
+      }
+      return;
+    }
+
+    if (progressDialogOpen && dialogNav.mounted && dialogNav.canPop()) {
+      dialogNav.pop();
+    }
+    if (!mounted) return;
+
+    String? selectedStudentId =
+        (verification.isConfidentMatch ? verification.matchedStudentId : null) ?? preselectedStudentId;
+
+    final confirmedStudentId = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final currentEntry = roster.where((r) => r['student_id'] == selectedStudentId).firstOrNull;
+          final dbPortrait = (selectedStudentId == verification!.matchedStudentId && verification.portraitBase64 != null)
+              ? verification.portraitBase64
+              : currentEntry?['portrait_base64'] as String?;
+
+          return AlertDialog(
+            title: const Text('Verify Reference Identity', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 380),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        if (classroomCropBytes != null) ...[
+                          Column(
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(10),
+                                child: Image.memory(classroomCropBytes, width: 64, height: 64, fit: BoxFit.cover),
+                              ),
+                              const SizedBox(height: 4),
+                              const Text('Classroom', style: TextStyle(fontSize: 10, color: Colors.grey)),
+                            ],
+                          ),
+                          const Icon(Icons.arrow_forward, size: 16, color: Colors.grey),
+                        ],
+                        Column(
+                          children: [
+                            _buildBase64Thumbnail(verification.faceCropBase64, size: 64),
+                            const SizedBox(height: 4),
+                            const Text('Reference', style: TextStyle(fontSize: 10, color: Colors.grey)),
+                          ],
+                        ),
+                        const Icon(Icons.compare_arrows, size: 16, color: Color(0xFF10B981)),
+                        Column(
+                          children: [
+                            _buildBase64Thumbnail(dbPortrait, size: 64),
+                            const SizedBox(height: 4),
+                            const Text('DB Portrait', style: TextStyle(fontSize: 10, color: Colors.grey)),
+                          ],
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: verification.isConfidentMatch
+                            ? const Color(0xFFECFDF5)
+                            : Colors.amber.shade50,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: verification.isConfidentMatch
+                              ? const Color(0xFF10B981).withValues(alpha: 0.4)
+                              : Colors.amber.shade400,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            verification.isConfidentMatch && verification.matchedStudentId != null
+                                ? 'Matched: ${verification.fullName} (${verification.rollNumber})'
+                                : (verification.matchedStudentId != null
+                                    ? 'Unconfirmed candidate: ${verification.fullName} (${verification.rollNumber}) — please select explicitly'
+                                    : 'No confident DB match (Sim: ${verification.similarity.toStringAsFixed(3)}) — select student'),
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.bold,
+                              color: verification.isConfidentMatch
+                                  ? const Color(0xFF065F46)
+                                  : Colors.amber.shade900,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Reference Confidence: ${verification.similarity.toStringAsFixed(3)} • Margin: ${verification.margin.toStringAsFixed(3)}',
+                            style: const TextStyle(fontSize: 10.5, color: Colors.black54),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (roster.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      DropdownButtonFormField<String>(
+                        value: roster.any((r) => r['student_id'] == selectedStudentId) ? selectedStudentId : null,
+                        isExpanded: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Confirmed Student (Override if needed)',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                        items: roster.map((s) {
+                          return DropdownMenuItem<String>(
+                            value: s['student_id'] as String,
+                            child: Text(
+                              '${s['roll_number']} — ${s['full_name']}',
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          );
+                        }).toList(),
+                        onChanged: (val) => setDialogState(() => selectedStudentId = val),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+              ElevatedButton.icon(
+                onPressed: selectedStudentId == null ? null : () => Navigator.pop(ctx, selectedStudentId),
+                icon: const Icon(Icons.model_training, size: 16),
+                label: const Text('Verify & Train'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (confirmedStudentId == null || !mounted) return;
+
+    try {
+      final learned = await _onDeviceVision.applyTeacherRecorrection(
+        targetStudentId: confirmedStudentId,
+        classroomCropBytes: classroomCropBytes,
+        verifiedReferenceEmbeddings: verification.embeddingsByNamespace,
+        referenceSharpness: verification.sharpnessScore,
+        activeModelId: _selectedModel,
+      );
+      final switchedToOffline = !_preferOnDevice;
+      if (switchedToOffline && mounted) {
+        setState(() {
+          _preferOnDevice = true;
+          _inferenceEngineLabel = 'On-Device AI';
+        });
+      }
+      await _loadEnrolledGalleryCount();
+      if (_sweepFrames.isNotEmpty) {
+        final gen = ++_analysisRequestGeneration;
+        await _reanalyzeAllFrames(generation: gen);
+      }
+      final targetRow = roster.where((r) => r['student_id'] == confirmedStudentId).firstOrNull;
+      final label = targetRow != null
+          ? '${targetRow['full_name']} (${targetRow['roll_number']})'
+          : confirmedStudentId;
+      if (mounted) {
+        final modeNote = switchedToOffline ? ' Switched to On-Device AI to apply it.' : '';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Trained $label (+$learned templates saved offline) & updated matches!$modeNote'),
+            backgroundColor: const Color(0xFF10B981),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Recorrection failed: $e'), backgroundColor: AppTheme.errorRed),
+        );
+      }
+    }
+  }
+
+  Future<void> _showLocalGalleryDialog() async {
+    final students = await _localDb.listStandaloneEnrolledStudents();
+    final stats = await _localDb.getStandaloneLearningStats();
+    final negCount = stats['negative_exclusions'] ?? 0;
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            const Icon(Icons.verified_user_outlined, color: Color(0xFF10B981), size: 20),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'On-Device Gallery (${students.length})',
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: students.isEmpty
+              ? const Text('No local faces enrolled yet. Enroll from Camera, Gallery, or any detected Stranger face.')
+              : ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 320),
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: students.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, idx) {
+                      final s = students[idx];
+                      return ListTile(
+                        dense: true,
+                        leading: _buildBase64Thumbnail(s['portrait_base64'] as String?, size: 36),
+                        title: Text(s['full_name'] as String, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        subtitle: Text(s['roll_number'] as String, style: const TextStyle(fontSize: 11)),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline, size: 18, color: Colors.redAccent),
+                          onPressed: () async {
+                            final ok = await _localDb.deleteStandaloneIdentity(s['student_id'] as String);
+                            if (!ok) {
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Encrypted offline storage is unavailable.'),
+                                    backgroundColor: AppTheme.errorRed,
+                                  ),
+                                );
+                              }
+                              return;
+                            }
+                            if (ctx.mounted) Navigator.pop(ctx);
+                            await _loadEnrolledGalleryCount();
+                            if (_sweepFrames.isNotEmpty) {
+                              final gen = ++_analysisRequestGeneration;
+                              await _reanalyzeAllFrames(generation: gen);
+                            }
+                          },
+                        ),
+                      );
+                    },
+                  ),
+                ),
+        ),
+        actions: [
+          if (negCount > 0)
+            TextButton.icon(
+              onPressed: () async {
+                final ok = await _localDb.clearNegativeExclusions();
+                if (!ok) {
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Encrypted offline storage is unavailable.'),
+                        backgroundColor: AppTheme.errorRed,
+                      ),
+                    );
+                  }
+                  return;
+                }
+                if (ctx.mounted) Navigator.pop(ctx);
+                await _loadEnrolledGalleryCount();
+                if (_sweepFrames.isNotEmpty) {
+                  final gen = ++_analysisRequestGeneration;
+                  await _reanalyzeAllFrames(generation: gen);
+                }
+              },
+              icon: const Icon(Icons.restore, size: 16, color: Colors.orange),
+              label: Text('Clear Exclusions ($negCount)', style: const TextStyle(color: Colors.orange)),
+            ),
+          TextButton.icon(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _enrollFromPhotoSource(ImageSource.camera);
+            },
+            icon: const Icon(Icons.camera_alt, size: 16),
+            label: const Text('Enroll Camera'),
+          ),
+          TextButton.icon(
+            onPressed: () {
+              Navigator.pop(ctx);
+              _enrollFromPhotoSource(ImageSource.gallery);
+            },
+            icon: const Icon(Icons.photo_library_outlined, size: 16),
+            label: const Text('Enroll Gallery'),
+          ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
   }
 
   Future<void> _reanalyzeAllFrames({int? generation}) async {
@@ -859,18 +1676,23 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   void _showSettingsModal() {
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (ctx) {
         return StatefulBuilder(
           builder: (context, setModalState) {
-            return Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+            return ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.88),
+              child: SafeArea(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
                   const Text(
                     'Calibration & Inference Parameters',
                     style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
@@ -881,7 +1703,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     child: Row(
-                      children: _modelOptions.map((opt) {
+                      children: _visibleModelOptions.map((opt) {
                         final isSelected = _selectedModel == opt['id'];
                         return Padding(
                           padding: const EdgeInsets.only(right: 6),
@@ -968,42 +1790,44 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                       }).toList(),
                     ),
                   ),
-                  const SizedBox(height: 14),
-                  const Text('Candidate Pool Mode:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: _poolModeOptions.map((mode) {
-                        final isSelected = _selectedPoolMode == mode;
-                        final label = mode == 'ALL'
-                            ? 'Open Pool (Universal)'
-                            : mode == 'STANDARD'
-                                ? 'Single Cohort'
-                                : 'Mixed / Joint Elective';
-                        return Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: ChoiceChip(
-                            label: Text(label),
-                            selected: isSelected,
-                            selectedColor: AppTheme.primaryNavy.withValues(alpha: 0.15),
-                            labelStyle: TextStyle(
-                              fontSize: 11,
-                              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                              color: isSelected ? AppTheme.primaryNavy : Colors.black87,
+                  if (!_preferOnDevice) ...[
+                    const SizedBox(height: 14),
+                    const Text('Candidate Pool Mode:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: _poolModeOptions.map((mode) {
+                          final isSelected = _selectedPoolMode == mode;
+                          final label = mode == 'ALL'
+                              ? 'Open Pool (Universal)'
+                              : mode == 'STANDARD'
+                                  ? 'Single Cohort'
+                                  : 'Mixed / Joint Elective';
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: ChoiceChip(
+                              label: Text(label),
+                              selected: isSelected,
+                              selectedColor: AppTheme.primaryNavy.withValues(alpha: 0.15),
+                              labelStyle: TextStyle(
+                                fontSize: 11,
+                                fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                                color: isSelected ? AppTheme.primaryNavy : Colors.black87,
+                              ),
+                              onSelected: (selected) {
+                                if (selected) {
+                                  setModalState(() => _selectedPoolMode = mode);
+                                  setState(() => _selectedPoolMode = mode);
+                                  _loadEnrolledGalleryCount();
+                                }
+                              },
                             ),
-                            onSelected: (selected) {
-                              if (selected) {
-                                setModalState(() => _selectedPoolMode = mode);
-                                setState(() => _selectedPoolMode = mode);
-                                _loadEnrolledGalleryCount();
-                              }
-                            },
-                          ),
-                        );
-                      }).toList(),
+                          );
+                        }).toList(),
+                      ),
                     ),
-                  ),
+                  ],
                   const SizedBox(height: 12),
                   Text('Cosine Match Threshold (\u03c4): ${_matchThreshold.toStringAsFixed(3)} (Resolution-Adaptive)'),
                   Slider(
@@ -1047,12 +1871,15 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     child: ElevatedButton(
                       onPressed: () {
                         Navigator.pop(ctx);
-                        _reanalyzeAllFrames();
+                        final gen = ++_analysisRequestGeneration;
+                        _reanalyzeAllFrames(generation: gen);
                       },
                       child: const Text('Apply & Re-analyze All Frames'),
                     ),
                   ),
-                ],
+                    ],
+                  ),
+                ),
               ),
             );
           },
@@ -1306,7 +2133,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                 child: SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
-                    children: _modelOptions.map((opt) {
+                    children: _visibleModelOptions.map((opt) {
                       final isSelected = _selectedModel == opt['id'];
                       return Padding(
                         padding: const EdgeInsets.only(right: 6),
@@ -1713,6 +2540,23 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                 ],
               ),
             ),
+            if (face.faceCropBase64.isNotEmpty)
+              TextButton.icon(
+                onPressed: () {
+                  final cropBytes = _decodeDataUriBytes(face.faceCropBase64);
+                  _startRecorrectWorkflow(
+                    classroomCropBytes: cropBytes,
+                    currentPredictedLabel: isMatched ? '${face.fullName} (${face.rollNumber})' : 'Stranger',
+                    preselectedStudentId: isMatched ? face.studentId : null,
+                  );
+                },
+                icon: const Icon(Icons.auto_fix_high, size: 15),
+                label: const Text('Recorrect', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                ),
+              ),
             IconButton(
               icon: const Icon(Icons.close, size: 18),
               onPressed: () {
@@ -1765,7 +2609,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                 scrollDirection: Axis.horizontal,
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
-                  children: _modelOptions.map((opt) {
+                  children: _visibleModelOptions.map((opt) {
                     final isSelected = _selectedModel == opt['id'];
                     return GestureDetector(
                       onTap: () => _switchModel(opt['id']!),
@@ -1805,31 +2649,53 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
               style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: Colors.grey.shade600),
             ),
             const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: const Color(0xFFECFDF5),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: const Color(0xFF10B981).withValues(alpha: 0.3)),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Icon(Icons.verified_user_outlined, size: 16, color: Color(0xFF10B981)),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      'Active Gallery: $_totalEnrolledStudents Enrolled Identities (${_currentModelOption['dim']})',
-                      style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+            InkWell(
+              onTap: _showLocalGalleryDialog,
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFECFDF5),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFF10B981).withValues(alpha: 0.3)),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.verified_user_outlined, size: 16, color: Color(0xFF10B981)),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        _learnedTemplatesCount > 0
+                            ? '$_inferenceEngineLabel: $_totalEnrolledStudents Students + $_learnedTemplatesCount Learned Poses'
+                            : '$_inferenceEngineLabel: $_totalEnrolledStudents Enrolled (${_currentModelOption['dim']})',
+                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 6),
+                    const Icon(Icons.edit_outlined, size: 14, color: Color(0xFF065F46)),
+                  ],
+                ),
               ),
             ),
-            const SizedBox(height: 32),
+            const SizedBox(height: 10),
+            ActionChip(
+              avatar: Icon(
+                _preferOnDevice ? Icons.offline_bolt : Icons.cloud_sync,
+                size: 16,
+                color: _preferOnDevice ? const Color(0xFF065F46) : AppTheme.primaryNavy,
+              ),
+              label: Text(
+                _preferOnDevice ? 'Offline On-Device (No Server)' : 'Remote Server + Offline Fallback',
+                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                overflow: TextOverflow.ellipsis,
+              ),
+              onPressed: _toggleExecutionMode,
+            ),
+            const SizedBox(height: 24),
             Wrap(
               alignment: WrapAlignment.center,
               spacing: 12,
@@ -1847,6 +2713,14 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                   onPressed: () => _pickImage(ImageSource.gallery),
                   icon: const Icon(Icons.photo_library_outlined),
                   label: const Text('Pick Gallery'),
+                  style: OutlinedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+                  ),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _enrollFromPhotoSource(ImageSource.gallery),
+                  icon: const Icon(Icons.person_add_alt_1),
+                  label: const Text('Enroll Local Face'),
                   style: OutlinedButton.styleFrom(
                     padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
                   ),
@@ -1883,6 +2757,44 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         child: Row(
           children: [
             InkWell(
+              onTap: _toggleExecutionMode,
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: _preferOnDevice
+                      ? const Color(0xFFECFDF5)
+                      : AppTheme.primaryNavy.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: _preferOnDevice
+                        ? const Color(0xFF10B981).withValues(alpha: 0.4)
+                        : AppTheme.primaryNavy.withValues(alpha: 0.3),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _preferOnDevice ? Icons.offline_bolt : Icons.cloud_done,
+                      size: 13,
+                      color: _preferOnDevice ? const Color(0xFF065F46) : AppTheme.primaryNavy,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      _inferenceEngineLabel,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.bold,
+                        color: _preferOnDevice ? const Color(0xFF065F46) : AppTheme.primaryNavy,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            InkWell(
               onTap: _showModelPickerSheet,
               borderRadius: BorderRadius.circular(8),
               child: Container(
@@ -1912,6 +2824,28 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
               ),
             ),
             const SizedBox(width: 8),
+            if (_currentFrame?.analysis?.engineSummary != null) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.indigo.shade50,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: Colors.indigo.shade200),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.speed, size: 13, color: Colors.indigo.shade800),
+                    const SizedBox(width: 4),
+                    Text(
+                      _currentFrame!.analysis!.engineSummary!,
+                      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold, color: Colors.indigo.shade900),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
             if (_sweepFrames.length > 1) ...[
               MetricPill(label: 'Sweep Frames', count: _sweepFrames.length, color: AppTheme.primaryNavy),
               const SizedBox(width: 8),
@@ -1966,14 +2900,14 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
             ),
             borderRadius: BorderRadius.circular(10),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
               child: Row(
                 children: [
                   Column(
                     children: [
                       _buildBase64Thumbnail(
                         item.faceCropBase64,
-                        size: 42,
+                        size: 38,
                         onTap: () => _showPhotoComparisonDialog(
                           title: item.fullName,
                           rollNumber: item.rollNumber,
@@ -1987,17 +2921,17 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                         tooltip: 'Tap to inspect classroom observation face crop',
                       ),
                       const SizedBox(height: 2),
-                      const Text('Classroom Crop', style: TextStyle(fontSize: 8, color: Colors.grey)),
+                      const Text('Observed', style: TextStyle(fontSize: 8, color: Colors.grey)),
                     ],
                   ),
-                  const SizedBox(width: 8),
-                  const Icon(Icons.compare_arrows, size: 16, color: Color(0xFF10B981)),
-                  const SizedBox(width: 8),
+                  const SizedBox(width: 4),
+                  const Icon(Icons.compare_arrows, size: 14, color: Color(0xFF10B981)),
+                  const SizedBox(width: 4),
                   Column(
                     children: [
                       _buildBase64Thumbnail(
                         item.referencePhotoBase64,
-                        size: 42,
+                        size: 38,
                         onTap: () => _showPhotoComparisonDialog(
                           title: item.fullName,
                           rollNumber: item.rollNumber,
@@ -2011,43 +2945,70 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                         tooltip: 'Tap to inspect enrolled reference portrait',
                       ),
                       const SizedBox(height: 2),
-                      const Text('DB Portrait', style: TextStyle(fontSize: 8, color: Colors.grey)),
+                      const Text('Enrolled', style: TextStyle(fontSize: 8, color: Colors.grey)),
                     ],
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(item.fullName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                        Text(item.rollNumber, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                        Text(
+                          item.fullName,
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        Text(
+                          item.rollNumber,
+                          style: const TextStyle(fontSize: 10.5, color: Colors.grey),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                         const SizedBox(height: 3),
-                        Row(
+                        Wrap(
+                          spacing: 5,
+                          runSpacing: 2,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
                               decoration: BoxDecoration(
                                 color: const Color(0xFFECFDF5),
                                 borderRadius: BorderRadius.circular(4),
                               ),
                               child: Text(
                                 'Sim: ${item.similarityScore?.toStringAsFixed(3) ?? "N/A"}',
-                                style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
+                                style: const TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
                               ),
                             ),
-                            const SizedBox(width: 6),
                             const Text(
                               'PRESENT',
-                              style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF10B981)),
+                              style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: Color(0xFF10B981)),
                             ),
                           ],
                         ),
                       ],
                     ),
                   ),
-                  Tooltip(
-                    message: 'Click to view photo comparison',
-                    child: Icon(Icons.zoom_in, size: 20, color: Colors.blueGrey.shade300),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    onPressed: () {
+                      final cropBytes = _decodeDataUriBytes(item.faceCropBase64);
+                      _startRecorrectWorkflow(
+                        classroomCropBytes: cropBytes,
+                        currentPredictedLabel: '${item.fullName} (${item.rollNumber})',
+                        preselectedStudentId: item.studentId,
+                      );
+                    },
+                    icon: const Icon(Icons.auto_fix_high, size: 12.5),
+                    label: const Text('Recorrect', style: TextStyle(fontSize: 10)),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+                    ),
                   ),
                 ],
               ),
@@ -2125,16 +3086,34 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                       ],
                     ),
                   ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: Colors.red.shade50,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      'ABSENT',
-                      style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.red.shade700),
-                    ),
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: Colors.red.shade50,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          'ABSENT',
+                          style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.red.shade700),
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      OutlinedButton.icon(
+                        onPressed: () => _startRecorrectWorkflow(
+                          preselectedStudentId: item.studentId,
+                        ),
+                        icon: const Icon(Icons.auto_fix_high, size: 13),
+                        label: const Text('Recorrect', style: TextStyle(fontSize: 10.5)),
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        ),
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -2204,6 +3183,46 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                       ],
                     ),
                   ),
+                  if (item.faceCropBase64.isNotEmpty)
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () {
+                            final cropBytes = _decodeDataUriBytes(item.faceCropBase64);
+                            _startRecorrectWorkflow(
+                              classroomCropBytes: cropBytes,
+                              currentPredictedLabel: 'Face #${item.faceIndex} (Stranger)',
+                            );
+                          },
+                          icon: const Icon(Icons.auto_fix_high, size: 13),
+                          label: const Text('Recorrect', style: TextStyle(fontSize: 11)),
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        OutlinedButton.icon(
+                          onPressed: () {
+                            final cropBytes = _decodeDataUriBytes(item.faceCropBase64);
+                            if (cropBytes != null) {
+                              _promptEnrollIdentity(
+                                imageBytes: cropBytes,
+                                isAlreadyFaceCrop: true,
+                              );
+                            }
+                          },
+                          icon: const Icon(Icons.person_add_alt_1, size: 13),
+                          label: const Text('Enroll', style: TextStyle(fontSize: 11)),
+                          style: OutlinedButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          ),
+                        ),
+                      ],
+                    ),
                 ],
               ),
             ),

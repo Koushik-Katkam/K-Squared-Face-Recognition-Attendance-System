@@ -1009,6 +1009,9 @@ class DemoAnalysisResponse {
   final String? modelId;
   final String? modelName;
   final int? embeddingDimension;
+  final int? inferenceMs;
+  final int? learnedTemplatesCount;
+  final String? engineSummary;
 
   const DemoAnalysisResponse({
     required this.totalDetectedFaces,
@@ -1026,6 +1029,9 @@ class DemoAnalysisResponse {
     this.modelId,
     this.modelName,
     this.embeddingDimension,
+    this.inferenceMs,
+    this.learnedTemplatesCount,
+    this.engineSummary,
   });
 
   factory DemoAnalysisResponse.fromJson(Map<String, dynamic> json) {

@@ -253,16 +253,10 @@ def export_offering_attendance_csv(
         "Institutional Status",
     ])
 
+    from app.services.analytics_service import classify_attendance_status
     for stat in analytics.student_stats:
         pct_str = f"{stat.attendance_percent:.2f}%" if stat.attendance_percent is not None else "N/A"
-        status_label = "NOT_EVALUATED"
-        if stat.attendance_percent is not None:
-            if stat.attendance_percent >= 75.0:
-                status_label = "ELIGIBLE"
-            elif stat.attendance_percent >= 65.0:
-                status_label = "CONDONATION_REQUIRED"
-            else:
-                status_label = "DETENTION_RISK"
+        status_label = classify_attendance_status(stat.attendance_percent)
 
         writer.writerow([
             _sanitize_cell(stat.roll_number),
@@ -335,16 +329,10 @@ def export_offering_attendance_xlsx(
         cell.fill = header_fill
         cell.alignment = center_align
 
+    from app.services.analytics_service import classify_attendance_status
     for stat in analytics.student_stats:
         pct_str = f"{stat.attendance_percent:.2f}%" if stat.attendance_percent is not None else "N/A"
-        status_label = "NOT_EVALUATED"
-        if stat.attendance_percent is not None:
-            if stat.attendance_percent >= 75.0:
-                status_label = "ELIGIBLE"
-            elif stat.attendance_percent >= 65.0:
-                status_label = "CONDONATION_REQUIRED"
-            else:
-                status_label = "DETENTION_RISK"
+        status_label = classify_attendance_status(stat.attendance_percent)
 
         row = [
             _sanitize_cell(stat.roll_number),

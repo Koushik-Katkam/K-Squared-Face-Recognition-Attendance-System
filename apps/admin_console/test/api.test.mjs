@@ -1,66 +1,112 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {
+  buildHeaders,
+  extractErrorMessage,
+  fetchFromApi,
+  getApiBase,
+  getStoredUser,
+  requestApiOrThrow,
+  setStoredUser,
+} from "../lib/api/client.ts";
 
-test("Bearer token authorization header construction", () => {
-  const dummyToken = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.dummyPayload";
-  const customHeaders = {
-    "X-Correlation-ID": "corr-unit-test-123",
-  };
+test("buildHeaders enforces auth when required and strips Content-Type for FormData", () => {
+  setStoredUser(null);
+  assert.throws(
+    () => buildHeaders(undefined, true),
+    /Authentication required/,
+  );
 
-  const headers = {
-    "Content-Type": "application/json",
-    ...customHeaders,
-  };
-
-  if (dummyToken && !headers["Authorization"]) {
-    headers["Authorization"] = `Bearer ${dummyToken}`;
-  }
-
+  setStoredUser({
+    id: "usr-1",
+    email: "admin@kucet.ac.in",
+    full_name: "Admin User",
+    role: "ADMIN",
+  });
+  const headers = buildHeaders({
+    headers: { "X-Correlation-ID": "corr-unit-test-123" },
+  }, true);
   assert.equal(headers["Content-Type"], "application/json");
   assert.equal(headers["X-Correlation-ID"], "corr-unit-test-123");
-  assert.equal(headers["Authorization"], `Bearer ${dummyToken}`);
+  assert.equal(getStoredUser()?.id, "usr-1");
+
+  const fd = new FormData();
+  const fdHeaders = buildHeaders({
+    body: fd,
+    headers: { "Content-Type": "multipart/form-data", "X-Test": "1" },
+  });
+  assert.equal("Content-Type" in fdHeaders, false);
+  assert.equal(fdHeaders["X-Test"], "1");
+  setStoredUser(null);
 });
 
-test("Response envelope unwrapping logic", () => {
-  // Scenario 1: Envelope wrapper with { data: ... }
-  const enveloped = {
-    data: { id: "DEP-CSE", name: "Computer Science" },
-    correlation_id: "corr-456",
-  };
-  const unwrapped1 = enveloped && typeof enveloped === "object" && "data" in enveloped
-    ? enveloped.data
-    : enveloped;
-  assert.deepEqual(unwrapped1, { id: "DEP-CSE", name: "Computer Science" });
-
-  // Scenario 2: Direct raw payload
-  const rawPayload = [{ id: "1" }, { id: "2" }];
-  const unwrapped2 = rawPayload && typeof rawPayload === "object" && "data" in rawPayload
-    ? (rawPayload).data
-    : rawPayload;
-  assert.deepEqual(unwrapped2, [{ id: "1" }, { id: "2" }]);
+test("extractErrorMessage unwraps structured backend error shapes", () => {
+  assert.equal(
+    extractErrorMessage({ error: { message: "Explicit API error" } }, "Fallback"),
+    "Explicit API error",
+  );
+  assert.equal(
+    extractErrorMessage({ detail: "FastAPI string detail" }, "Fallback"),
+    "FastAPI string detail",
+  );
+  assert.equal(
+    extractErrorMessage({ detail: [{ msg: "Validation failed" }] }, "Fallback"),
+    "Validation failed",
+  );
+  assert.equal(
+    extractErrorMessage(null, "Fallback message"),
+    "Fallback message",
+  );
 });
 
-test("Attendance percentage calculation invariants", () => {
-  const calculateAttendancePercent = (attended, conducted) => {
-    if (conducted === 0) {
-      return { display: "N/A", isNa: true };
+test("fetchFromApi and requestApiOrThrow unwrap real response envelopes and fail closed on HTTP errors", async () => {
+  const prevBackend = process.env.BACKEND_INTERNAL_URL;
+  const prevFetch = globalThis.fetch;
+  process.env.BACKEND_INTERNAL_URL = "https://api.example.test";
+  assert.equal(getApiBase(), "https://api.example.test/api/v1");
+
+  try {
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: { id: "DEP-CSE", name: "Computer Science" },
+          correlation_id: "corr-456",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+
+    const unwrapped = await fetchFromApi("/departments/DEP-CSE");
+    assert.deepEqual(unwrapped, { id: "DEP-CSE", name: "Computer Science" });
+
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({ error: { message: "Session revoked" } }),
+        { status: 401, headers: { "Content-Type": "application/json" } },
+      );
+
+    setStoredUser({
+      id: "usr-2",
+      email: "faculty@kucet.ac.in",
+      full_name: "Faculty",
+      role: "FACULTY",
+    });
+    await assert.rejects(
+      () =>
+        requestApiOrThrow("/sessions", {
+          requireAuth: true,
+          clearOn401: true,
+          fallbackError: "Request failed",
+        }),
+      /Session revoked/,
+    );
+    assert.equal(getStoredUser(), null);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevBackend === undefined) {
+      delete process.env.BACKEND_INTERNAL_URL;
+    } else {
+      process.env.BACKEND_INTERNAL_URL = prevBackend;
     }
-    const pct = (100 * attended) / conducted;
-    return { display: `${pct.toFixed(1)}%`, isNa: false };
-  };
-
-  // 100% attended
-  const full = calculateAttendancePercent(10, 10);
-  assert.equal(full.display, "100.0%");
-  assert.equal(full.isNa, false);
-
-  // 75% threshold
-  const threshold = calculateAttendancePercent(3, 4);
-  assert.equal(threshold.display, "75.0%");
-  assert.equal(threshold.isNa, false);
-
-  // Zero conducted units (Section 4.2 blueprint invariant: must evaluate to N/A, not 0.0%)
-  const zeroConducted = calculateAttendancePercent(0, 0);
-  assert.equal(zeroConducted.display, "N/A");
-  assert.equal(zeroConducted.isNa, true);
+    setStoredUser(null);
+  }
 });

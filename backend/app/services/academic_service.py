@@ -237,6 +237,11 @@ class AcademicService:
                 message="Access denied: Biometric class pack distribution is strictly restricted to assigned faculty and academic administrators.",
                 reason_code="ROLE_NOT_AUTHORIZED_FOR_BIOMETRIC_DISTRIBUTION",
             )
+        if not settings.PHOTO_CAPTURE_ENABLED:
+            raise BusinessRuleViolationError(
+                message="Offline biometric class packs are disabled when PHOTO_CAPTURE_ENABLED is false.",
+                reason_code="PHOTO_CAPTURE_DISABLED",
+            )
 
         offering = db.get(SubjectOffering, offering_id)
         if not offering:
@@ -268,7 +273,7 @@ class AcademicService:
                     message="Not authorized to download class pack for unassigned offering.",
                     reason_code="OFFERING_ACCESS_RESTRICTED",
                 )
-            today = utc_now().date()
+            today = settings.campus_today()
             effective_assignment = any(
                 a.is_active and a.offering_id == offering_id and a.start_date <= today <= a.end_date
                 for a in faculty.assignments
@@ -289,7 +294,7 @@ class AcademicService:
         from app.domain.models.model_registry import ModelArtifact
         from app.worker.adapters.recognizer_adapter import RecognizerAdapter
 
-        today = utc_now().date()
+        today = settings.campus_today()
         enrollments = db.query(Enrollment).filter(
             Enrollment.offering_id == offering_id,
             Enrollment.status == EnrollmentStatus.ACTIVE,
@@ -551,7 +556,7 @@ class AcademicService:
         Server-side authorization invariant:
         Validates faculty is actively assigned to the offering/group on check_date.
         """
-        target_date = check_date or date.today()
+        target_date = check_date or settings.campus_today()
         stmt = select(FacultyAssignment).where(
             and_(
                 FacultyAssignment.faculty_id == faculty_id,
@@ -668,7 +673,7 @@ class AcademicService:
                 )
 
             # Active faculty assignments
-            today = date.today()
+            today = settings.campus_today()
             assignments = list(
                 db.execute(
                     select(FacultyAssignment).where(
@@ -1603,7 +1608,7 @@ class AcademicService:
         start_date: Optional[date] = None,
         days: int = 7,
     ) -> List[FacultyScheduleEntry]:
-        anchor = start_date or date.today()
+        anchor = start_date or settings.campus_today()
         end_window = anchor + timedelta(days=max(0, days - 1))
 
         own_slots = list(

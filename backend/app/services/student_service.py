@@ -18,6 +18,11 @@ from app.domain.models.attendance import AttendanceRecord, AttendanceAppeal
 from app.domain.models.audit import AuditEvent, CommitReceipt
 from app.schemas.attendance import AttendanceAppealCreate
 from app.schemas.events import EventMessage, RealtimeEventType
+from app.services.analytics_service import (
+    AnalyticsService,
+    classify_attendance_status,
+    compute_attendance_percent,
+)
 from app.services.event_broadcaster import broadcaster
 
 
@@ -84,57 +89,19 @@ class StudentService:
             if not offering:
                 continue
 
-            # Find all finalized sessions for this offering
-            sessions = db.execute(
-                select(AttendanceSession)
-                .options(selectinload(AttendanceSession.units))
-                .where(
-                    and_(
-                        AttendanceSession.offering_id == offering.id,
-                        AttendanceSession.state == SessionState.FINALIZED,
-                    )
-                )
-            ).scalars().all()
-
-            eligible_conducted_units = 0
-            session_ids = []
-            for s in sessions:
-                session_ids.append(s.id)
-                eligible_conducted_units += sum(1 for u in s.units if u.is_conducted)
-
-            attended_conducted_units = 0
-            if session_ids:
-                attended_records = db.execute(
-                    select(AttendanceRecord).where(
-                        and_(
-                            AttendanceRecord.student_id == student.id,
-                            AttendanceRecord.session_id.in_(session_ids),
-                            AttendanceRecord.status.in_([
-                                AttendanceStatus.PRESENT_CONFIRMED,
-                                AttendanceStatus.EXCUSED,
-                            ]),
-                        )
-                    )
-                ).scalars().all()
-                attended_conducted_units = len(attended_records)
-
-            percent = None
-            status_label = "NOT_EVALUATED"
-            if eligible_conducted_units > 0:
-                percent = round((attended_conducted_units / eligible_conducted_units) * 100.0, 2)
-                if percent >= 75.0:
-                    status_label = "ELIGIBLE"
-                elif percent >= 65.0:
-                    status_label = "CONDONATION_REQUIRED"
-                else:
-                    status_label = "DETENTION_RISK"
+            total_sessions, _, metrics = AnalyticsService.compute_offering_student_metrics(
+                db, offering.id, student_ids=[student.id],
+            )
+            attended_conducted_units, eligible_conducted_units = metrics.get(student.id, (0, 0))
+            percent = compute_attendance_percent(attended_conducted_units, eligible_conducted_units)
+            status_label = classify_attendance_status(percent)
 
             summary.append({
                 "offering_id": offering.id,
                 "subject_code": offering.subject.code if offering.subject else "SUB",
                 "subject_name": offering.subject.name if offering.subject else "Subject Offering",
                 "section": offering.section,
-                "total_sessions": len(sessions),
+                "total_sessions": total_sessions,
                 "eligible_conducted_units": eligible_conducted_units,
                 "attended_conducted_units": attended_conducted_units,
                 "attendance_percent": percent,
@@ -191,10 +158,12 @@ class StudentService:
         receipts_map = {}
         if session_ids:
             receipts = db.execute(
-                select(CommitReceipt).where(CommitReceipt.session_id.in_(session_ids))
+                select(CommitReceipt)
+                .where(CommitReceipt.session_id.in_(session_ids))
+                .order_by(CommitReceipt.receipt_version.desc(), CommitReceipt.committed_at.desc())
             ).scalars().all()
             for r in receipts:
-                receipts_map[r.session_id] = r.receipt_hash
+                receipts_map.setdefault(r.session_id, r.receipt_hash)
 
         ledger_sessions = []
         for s in sessions:
@@ -424,6 +393,7 @@ class StudentService:
         appeal.reviewed_at = utc_now()
 
         receipt_id = None
+        decisions_digest = None
         if approved:
             # Update the attendance record to EXCUSED
             record = db.execute(
@@ -444,15 +414,19 @@ class StudentService:
                 receipt_id = CommitService.issue_correction_receipt(
                     db, appeal.session_id, reviewer.id, appeal.reviewed_at,
                 )
+                decisions_digest = CommitService.compute_session_decisions_digest(db, appeal.session_id)
 
         appeal_status_val = appeal.status.value if hasattr(appeal.status, "value") else str(appeal.status)
+        after_state = {"appeal_status": appeal_status_val, "approved": approved, "receipt_id": receipt_id}
+        if decisions_digest is not None:
+            after_state["decisions_digest"] = decisions_digest
         audit = AuditEvent(
             session_id=appeal.session_id,
             actor_id=reviewer.id,
             action=AuditAction.APPEAL_PROCESSED,
             reason=f"Appeal {appeal_id} decision: {appeal_status_val}",
             before_state={"appeal_status": AppealStatus.PENDING.value if hasattr(AppealStatus.PENDING, "value") else str(AppealStatus.PENDING)},
-            after_state={"appeal_status": appeal_status_val, "approved": approved, "receipt_id": receipt_id},
+            after_state=after_state,
             correlation_id=correlation_id,
         )
         db.add(audit)

@@ -41,6 +41,39 @@ def utc_now() -> datetime:
 class CommitService:
 
     @staticmethod
+    def compute_decisions_digest(rows) -> str:
+        """Computes a canonical SHA-256 digest over all finalized (unit_id, student_id, status) rows."""
+        normalized = sorted(
+            (
+                str(unit_id),
+                str(student_id),
+                status.value if hasattr(status, "value") else str(status),
+            )
+            for unit_id, student_id, status in rows
+        )
+        return hashlib.sha256(json.dumps(normalized, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def compute_session_decisions_digest(db: Session, session_id: str) -> str:
+        rows = db.execute(
+            select(AttendanceRecord.unit_id, AttendanceRecord.student_id, AttendanceRecord.status)
+            .where(AttendanceRecord.session_id == session_id)
+        ).all()
+        return CommitService.compute_decisions_digest(rows)
+
+    @staticmethod
+    def _receipt_signing_secret() -> bytes:
+        """Returns dedicated RECEIPT_SIGNING_KEY or domain-separated HMAC key distinct from JWT signing."""
+        explicit_key = settings.RECEIPT_SIGNING_KEY.get_secret_value().strip()
+        if explicit_key:
+            return explicit_key.encode("utf-8")
+        return hmac.new(
+            settings.SECRET_KEY.encode("utf-8"),
+            b"k2-frs-receipt-signing-domain-v2",
+            hashlib.sha256,
+        ).digest()
+
+    @staticmethod
     def compute_receipt_payload(
         session_id: str,
         idempotency_key: str,
@@ -51,6 +84,7 @@ class CommitService:
         committed_at: datetime,
         receipt_version: int = 1,
         parent_receipt_id: str | None = None,
+        decisions_digest: str | None = None,
     ) -> dict:
         normalized_ts = (
             committed_at.astimezone(timezone.utc)
@@ -66,17 +100,19 @@ class CommitService:
             "total_absent": total_absent,
             "timestamp": normalized_ts.isoformat(),
         }
+        if decisions_digest is not None:
+            payload["decisions_digest"] = decisions_digest
         if receipt_version > 1 or parent_receipt_id is not None:
             payload["receipt_version"] = receipt_version
             payload["parent_receipt_id"] = parent_receipt_id
         return payload
 
     @staticmethod
-    def compute_receipt_signature(payload: dict) -> str:
+    def compute_receipt_signature(payload: dict, *, key: bytes | None = None) -> str:
         """Computes authoritative server HMAC-SHA256 signature for commit receipts."""
         canonical_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
-        secret_bytes = settings.SECRET_KEY.encode("utf-8")
-        return hmac.new(secret_bytes, canonical_bytes, hashlib.sha256).hexdigest()
+        signing_key = key if key is not None else CommitService._receipt_signing_secret()
+        return hmac.new(signing_key, canonical_bytes, hashlib.sha256).hexdigest()
 
     @staticmethod
     def commit_session_attendance(
@@ -288,7 +324,10 @@ class CommitService:
         session.state = SessionState.FINALIZED
         session.finalized_at = utc_now()
 
-        # 5. Build Receipt Signature
+        # 5. Build Receipt Signature and canonical decision matrix digest
+        decisions_digest = CommitService.compute_decisions_digest(
+            (rec.unit_id, rec.student_id, rec.status) for rec in records_to_add
+        )
         receipt_payload = CommitService.compute_receipt_payload(
             session_id=session_id,
             idempotency_key=request.idempotency_key,
@@ -325,7 +364,12 @@ class CommitService:
             action=AuditAction.ATTENDANCE_COMMITTED,
             reason="Faculty explicitly confirmed and committed instructional unit attendance.",
             before_state={"state": SessionState.IN_REVIEW.value},
-            after_state={"state": SessionState.FINALIZED.value, "receipt_hash": receipt_hash, "request_hash": request_hash},
+            after_state={
+                "state": SessionState.FINALIZED.value,
+                "receipt_hash": receipt_hash,
+                "request_hash": request_hash,
+                "decisions_digest": decisions_digest,
+            },
             correlation_id=correlation_id,
         )
         db.add(audit)
@@ -535,7 +579,11 @@ class CommitService:
 
         receipt_id = CommitService.issue_correction_receipt(db, session_id, user.id, now)
         if receipt_id:
-            audit_event.after_state = {**audit_event.after_state, "receipt_id": receipt_id}
+            audit_event.after_state = {
+                **audit_event.after_state,
+                "receipt_id": receipt_id,
+                "decisions_digest": CommitService.compute_session_decisions_digest(db, session_id),
+            }
 
         db.add(audit_event)
         db.flush()
@@ -574,13 +622,13 @@ class CommitService:
         latest_receipt = CommitService._get_latest_receipt(db, session_id)
         if latest_receipt is None:
             return None
-        counts = dict(db.execute(
-            select(AttendanceRecord.status, func.count(AttendanceRecord.id))
+        ledger_rows = db.execute(
+            select(AttendanceRecord.unit_id, AttendanceRecord.student_id, AttendanceRecord.status)
             .where(AttendanceRecord.session_id == session_id)
-            .group_by(AttendanceRecord.status)
-        ).all())
-        new_present = counts.get(AttendanceStatus.PRESENT_CONFIRMED, 0)
-        new_absent = counts.get(AttendanceStatus.ABSENT_CONFIRMED, 0)
+        ).all()
+        new_present = sum(1 for _, _, st in ledger_rows if st == AttendanceStatus.PRESENT_CONFIRMED)
+        new_absent = sum(1 for _, _, st in ledger_rows if st == AttendanceStatus.ABSENT_CONFIRMED)
+        decisions_digest = CommitService.compute_decisions_digest(ledger_rows)
         next_version = (latest_receipt.receipt_version or 1) + 1
         correction_key = f"correction-{uuid.uuid4()}"
         correction_payload = CommitService.compute_receipt_payload(
@@ -629,7 +677,13 @@ class CommitService:
             "Only the conducting faculty member or an administrator may verify this receipt.",
         )
 
-        # 1. Recompute expected keyed HMAC-SHA256 signature (no unkeyed legacy SHA-256 acceptance)
+        ledger = db.execute(select(
+            AttendanceRecord.unit_id, AttendanceRecord.student_id, AttendanceRecord.status,
+        ).where(AttendanceRecord.session_id == session_id)).all()
+
+        decisions_digest = CommitService.compute_decisions_digest(ledger)
+
+        # 1. Recompute expected keyed HMAC-SHA256 signature on CommitReceipt metadata & totals
         payload = CommitService.compute_receipt_payload(
             session_id=session_id,
             idempotency_key=receipt.idempotency_key,
@@ -643,6 +697,12 @@ class CommitService:
         )
         expected_hmac = CommitService.compute_receipt_signature(payload)
         signature_verified = hmac.compare_digest(receipt.receipt_hash or "", expected_hmac)
+        if not signature_verified and not settings.RECEIPT_SIGNING_KEY.get_secret_value().strip():
+            # Legacy compatibility strictly for historical receipts signed with raw SECRET_KEY before v2 domain separation.
+            legacy_hmac = CommitService.compute_receipt_signature(
+                payload, key=settings.SECRET_KEY.encode("utf-8"),
+            )
+            signature_verified = hmac.compare_digest(receipt.receipt_hash or "", legacy_hmac)
 
         # A complete ledger has exactly one allowed status for each roster
         # member in each conducted unit, including excused decisions.
@@ -656,9 +716,35 @@ class CommitService:
                 AttendanceUnit.session_id == session_id, AttendanceUnit.is_conducted.is_(True),
             )
         ))
-        ledger = db.execute(select(
-            AttendanceRecord.unit_id, AttendanceRecord.student_id, AttendanceRecord.status,
-        ).where(AttendanceRecord.session_id == session_id)).all()
+        expected_digest = None
+        audit_rows = db.execute(
+            select(AuditEvent)
+            .where(AuditEvent.session_id == session_id)
+            .order_by(AuditEvent.timestamp.asc())
+        ).scalars().all()
+        matching_digests = [
+            (ev.after_state or {})["decisions_digest"]
+            for ev in audit_rows
+            if "decisions_digest" in (ev.after_state or {})
+            and (
+                (ev.after_state or {}).get("receipt_id") == receipt.id
+                or (ev.after_state or {}).get("receipt_hash") == receipt.receipt_hash
+            )
+        ]
+        if matching_digests:
+            # First immutable audit entry wins; any conflicting duplicate entry invalidates verification.
+            expected_digest = matching_digests[0]
+            if any(not hmac.compare_digest(d, expected_digest) for d in matching_digests[1:]):
+                expected_digest = "__CONFLICTING_AUDIT_DIGESTS__"
+        elif audit_rows:
+            digests = [
+                (ev.after_state or {})["decisions_digest"]
+                for ev in audit_rows
+                if "decisions_digest" in (ev.after_state or {})
+            ]
+            if digests:
+                expected_digest = digests[-1]
+
         allowed_statuses = set(AttendanceStatus)
         ledger_matched = (
             bool(students and units)
@@ -670,6 +756,7 @@ class CommitService:
                 == receipt.total_present_records
             and sum(status == AttendanceStatus.ABSENT_CONFIRMED for _, _, status in ledger)
                 == receipt.total_absent_records
+            and (expected_digest is None or hmac.compare_digest(decisions_digest, expected_digest))
         )
 
         return ReceiptVerificationResponse(

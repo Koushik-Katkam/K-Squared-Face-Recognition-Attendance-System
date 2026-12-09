@@ -8,6 +8,7 @@ import json
 from typing import List, Optional
 from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import selectinload, Session
+from app.core.config import settings
 from app.core.errors import BusinessRuleViolationError, ConflictError, IdempotencyConflictError, PermissionDeniedError, ResourceNotFoundError, StateTransitionError
 from app.domain.enums import SessionState, UnitStatus
 from app.domain.models.academic import FacultySubstitution, TimetableException, TimetableSlot
@@ -88,12 +89,17 @@ class SessionService:
         2. Creates session and configured unit structures (1-4).
         3. Freezes immutable roster snapshot.
         """
-        session_date = data.session_date or date.today()
+        session_date = data.session_date or settings.campus_today()
 
-        # Serialize occurrence selection with timetable changes and duplicate starts.
+        # Serialize occurrence selection per offering/date against timetable changes and duplicate starts.
         if db.get_bind().dialect.name == "postgresql":
             from sqlalchemy import text
-            db.execute(text("SELECT pg_advisory_xact_lock(16308, 1)"))
+            conflict_lock_key = int.from_bytes(
+                hashlib.sha256(f"{data.offering_id}:{session_date.isoformat()}".encode("utf-8")).digest()[:4],
+                "big",
+                signed=True,
+            )
+            db.execute(text("SELECT pg_advisory_xact_lock(16308, :k)"), {"k": conflict_lock_key})
         digest = None
         if data.client_request_id:
             canonical = json.dumps(data.model_dump(mode="json", exclude={"client_request_id"}), sort_keys=True)

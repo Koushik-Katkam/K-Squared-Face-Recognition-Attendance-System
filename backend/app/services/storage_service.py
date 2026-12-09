@@ -83,15 +83,15 @@ class CloudinaryStorageService:
     _configured: bool = False
 
     @classmethod
-    def _ensure_configured(cls) -> bool:
+    def _ensure_configured(cls, *, allow_remote_cleanup: bool = False) -> bool:
+        if settings.IMAGE_STORAGE_PROVIDER != "cloudinary" and not allow_remote_cleanup:
+            return False
         if cls._configured:
             return True
 
-        cloud_name = settings.CLOUDINARY_CLOUD_NAME or os.getenv("CLOUDINARY_CLOUD_NAME")
-        api_key = settings.CLOUDINARY_API_KEY or os.getenv("CLOUDINARY_API_KEY")
-        api_secret = settings.CLOUDINARY_API_SECRET or os.getenv("CLOUDINARY_API_SECRET")
-
-        if cloud_name and api_key and api_secret:
+        creds = settings.resolved_cloudinary_credentials()
+        if creds:
+            cloud_name, api_key, api_secret = creds
             cloudinary.config(
                 cloud_name=cloud_name,
                 api_key=api_key,
@@ -114,17 +114,18 @@ class CloudinaryStorageService:
         authenticated: bool = True,
     ) -> Dict[str, Any]:
         """
-        Uploads image buffer to Cloudinary with authenticated delivery mode.
-        Fails closed in production if Cloudinary is required but fails/unconfigured;
-        allows local shared volume when IMAGE_STORAGE_PROVIDER == 'local' or in dev/test.
+        Uploads image buffer via the explicitly configured IMAGE_STORAGE_PROVIDER.
+        When IMAGE_STORAGE_PROVIDER == 'local', Cloudinary is never contacted even if credentials exist.
+        Fails closed in production/staging if 'cloudinary' is selected without valid credentials.
         """
-        is_ready = cls._ensure_configured()
+        provider = settings.IMAGE_STORAGE_PROVIDER
+        is_ready = cls._ensure_configured() if provider == "cloudinary" else False
         require_cloudinary = (
             settings.ENVIRONMENT in ("production", "staging")
-            and settings.IMAGE_STORAGE_PROVIDER == "cloudinary"
+            and provider == "cloudinary"
         )
 
-        if is_ready:
+        if provider == "cloudinary" and is_ready:
             try:
                 buf = io.BytesIO(file_bytes)
                 options: Dict[str, Any] = {
@@ -233,7 +234,7 @@ class CloudinaryStorageService:
             return False
 
         is_remote = public_id_or_path.startswith("http://") or public_id_or_path.startswith("https://")
-        configured = cls._ensure_configured()
+        configured = cls._ensure_configured(allow_remote_cleanup=is_remote)
         if is_remote and not configured:
             return False
         if configured and (is_remote or not os.path.isabs(public_id_or_path)):
@@ -278,13 +279,14 @@ class CloudinaryStorageService:
         file_bytes: bytes,
         roll_number: str,
     ) -> str:
-        clean_roll = roll_number.strip().upper().replace("/", "_").replace(" ", "_")
-        pid = f"portrait_{clean_roll}_{uuid.uuid4().hex[:8]}"
+        # Use an opaque non-PII identifier so roll numbers never leak into object names or provider tags.
+        _ = roll_number
+        pid = f"portrait_{uuid.uuid4().hex}"
         res = cls.upload_image(
             file_bytes=file_bytes,
             folder="k2_frs/enrollments",
             public_id=pid,
-            tags=["enrollment", clean_roll],
+            tags=["enrollment"],
         )
         return res["url"]
 

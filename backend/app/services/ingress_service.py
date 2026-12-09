@@ -14,7 +14,13 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core.config import settings
-from app.core.errors import IdempotencyConflictError, IngressValidationError, ResourceNotFoundError, StateTransitionError
+from app.core.errors import (
+    BusinessRuleViolationError,
+    IdempotencyConflictError,
+    IngressValidationError,
+    ResourceNotFoundError,
+    StateTransitionError,
+)
 from app.domain.enums import JobState, JobType, SessionState
 from app.domain.models.session import AttendanceSession
 from app.domain.models.capture import CaptureBatch, Frame
@@ -72,6 +78,12 @@ class IngressService:
         """
         Validates, sanitizes, hashes, and stores an incoming classroom photo frame.
         """
+        if not settings.PHOTO_CAPTURE_ENABLED:
+            raise BusinessRuleViolationError(
+                message="Classroom photo capture is disabled for this deployment; complete manual roll call instead.",
+                reason_code="PHOTO_CAPTURE_DISABLED",
+            )
+
         cls.get_storage_dir()
 
         max_bytes = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024

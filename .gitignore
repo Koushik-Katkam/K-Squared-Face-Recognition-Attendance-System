@@ -17,6 +17,7 @@ desktop.ini
 !.vscode/extensions.json
 roadmap.md
 K-Squared-FRS-Forensic-Audit-and-Release-Roadmap.md
+pdf.pdf
 
 # Environment Variables & Secrets (Keep .env.example)
 .env
@@ -165,6 +166,7 @@ research/**/checkpoints/
 # Kaggle Workspaces & Notebooks (Stored locally / untracked per user direction)
 # ==============================================================================
 kaggle/
+research/kaggle_model_lab/
 
 # ==============================================================================
 # Local Private Galleries & Readonly Research Notes

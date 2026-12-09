@@ -4,10 +4,13 @@ Adheres to Pydantic V2 and Clean Architecture principles.
 """
 
 import base64
+from datetime import date, datetime
+import os
 from pathlib import Path
 import tempfile
-from typing import List, Literal, Optional
-from urllib.parse import urlsplit, urlunsplit
+from typing import List, Literal, Optional, Tuple
+from urllib.parse import unquote, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -69,6 +72,9 @@ class Settings(BaseSettings):
     AUTH_SESSION_MAX_HOURS: int = Field(default=168, ge=1)
     AUTH_MFA_ENCRYPTION_KEY: SecretStr = SecretStr("")
     AUTH_REQUIRE_PRIVILEGED_MFA: bool = False
+    RECEIPT_SIGNING_KEY: SecretStr = SecretStr("")
+    CAMPUS_TIMEZONE: str = "Asia/Kolkata"
+    PHOTO_CAPTURE_ENABLED: bool = True
 
     # Persistence Store (Authoritative PostgreSQL in production; SQLite in dev/test)
     DATABASE_URL: str = Field(
@@ -135,6 +141,39 @@ class Settings(BaseSettings):
         case_sensitive=True,
         extra="ignore",
     )
+
+    @property
+    def campus_zoneinfo(self) -> ZoneInfo:
+        """Returns configured campus ZoneInfo (defaults to Asia/Kolkata)."""
+        return ZoneInfo(self.CAMPUS_TIMEZONE)
+
+    def campus_today(self) -> date:
+        """Returns the current calendar date in the configured campus timezone."""
+        return datetime.now(self.campus_zoneinfo).date()
+
+    def resolved_cloudinary_credentials(self) -> Optional[Tuple[str, str, str]]:
+        """Resolves (cloud_name, api_key, api_secret) from explicit settings/env or CLOUDINARY_URL."""
+        cloud_name = self.CLOUDINARY_CLOUD_NAME or os.getenv("CLOUDINARY_CLOUD_NAME")
+        api_key = self.CLOUDINARY_API_KEY or os.getenv("CLOUDINARY_API_KEY")
+        api_secret = self.CLOUDINARY_API_SECRET or os.getenv("CLOUDINARY_API_SECRET")
+        if cloud_name and api_key and api_secret:
+            return cloud_name.strip(), api_key.strip(), api_secret.strip()
+
+        raw_url = (self.CLOUDINARY_URL or os.getenv("CLOUDINARY_URL") or "").strip()
+        if raw_url:
+            parsed = urlsplit(raw_url)
+            if parsed.scheme == "cloudinary" and parsed.username and parsed.password and parsed.hostname:
+                return unquote(parsed.hostname), unquote(parsed.username), unquote(parsed.password)
+        return None
+
+    @field_validator("CAMPUS_TIMEZONE")
+    @classmethod
+    def validate_campus_timezone(cls, v: str) -> str:
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"Invalid CAMPUS_TIMEZONE '{v}': must be a valid IANA timezone.") from exc
+        return v
 
     @property
     def sync_database_url(self) -> str:
