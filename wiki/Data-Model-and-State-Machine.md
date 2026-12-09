@@ -1,6 +1,6 @@
 # Data Model & State Machine Specifications
 
-The K² FRS persistence tier runs on **PostgreSQL 16** (with `FORCE ROW LEVEL SECURITY` for `k2_app` and `k2_worker` in production Compose), managing **41 ORM tables** across **30 Alembic migrations** (`3a42e90c6daf_initial_v7_1_baseline.py` through `k2v9_report_audit`). Biometric embeddings are stored as normalized float JSON arrays (`enrollment_profiles.vector_data`) rather than `pgvector`.
+The K² FRS persistence tier runs on **PostgreSQL 16** (with `FORCE ROW LEVEL SECURITY` for `k2_app` and `k2_worker` in production Compose), managing **41 ORM tables** across **30 Alembic migrations** (`3a42e90c6daf` through `k2v9_report_audit`). Biometric embeddings are stored as normalized float JSON arrays (`enrollment_profiles.vector_data`) rather than `pgvector`.
 
 ---
 
