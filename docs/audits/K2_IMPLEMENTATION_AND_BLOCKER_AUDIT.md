@@ -1,8 +1,10 @@
 # K² FRS — Implementation & Blocker Audit
 
+> **Historical Point-in-Time Baseline (`97b6f8a`, 2026-11-09):** All code defects (`DEF-01`..`DEF-06`, `POT-01`..`POT-02`, `MIS-02`..`MIS-04`) have since been resolved on `main` (`89d1476`), and `research/kaggle_model_lab/` (`MIS-01`) was removed from git tracking in PR #51 (`89d1476`) while kept locally gitignored.
+
 **Document ID:** `K2-AUDIT-2026-11-09-MONOREPO-UPGRADE`  
 **Date:** 9 November 2026  
-**Repository:** `KatkamKoushik/K-Squared-Face-Recognition-Attendance-System`  
+**Repository:** `Koushik-Katkam/K-Squared-Face-Recognition-Attendance-System`  
 **Starting Commit Baseline:** `97b6f8a` (`feat: live demo readiness with real camera capture, onnx inference, and 5-landmark face alignment`)  
 **Target Feature Branch:** `feat/k2-kaggle-strict-enrollment-admin`  
 

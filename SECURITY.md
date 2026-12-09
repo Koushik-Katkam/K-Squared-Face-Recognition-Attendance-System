@@ -10,8 +10,8 @@ Security updates and patches are actively applied to the following release lines
 
 | Version | Supported | Status |
 | :--- | :--- | :--- |
-| **7.1.x (Canonical Baseline)** | Yes | Active Primary Support |
-| < 7.1.0 | No | End of Life / Superseded |
+| **V9 (`main`)** | Yes | Active Primary Support |
+| < V8 | No | End of Life / Superseded |
 
 ---
 
@@ -43,9 +43,9 @@ Please report vulnerabilities via confidential communication to:
 
 ## Biometric Privacy & Invariant Protections
 
-Security audits should verify that the system strictly adheres to our privacy invariants:
-* Irreversible 128-dimensional OpenCV SFace vector representations (unit hypersphere normalized $\|\mathbf{v}\|_2 = 1.0$).
-* Ephemeral photo frame purging following session finalization.
-* Complete biometric redaction across administrative views and audit trails.
-* Enforced role-based access control preventing non-faculty accounts from signing attendance receipts.
+Security audits should verify that the system strictly adheres to our privacy and security invariants:
+* Biometric embeddings normalized on the unit hypersphere (`128-D` OpenCV SFace in backend/worker; `512-D` MobileFaceNet ArcFace and `128-D` SFace on-device and in gated enrollment/demo paths) with model SHA-256 provenance checks.
+* Ephemeral classroom photo frame purging (`purge_raw_frames`) and durable `biometric_deletion_records` processing after the configurable retention window (`RAW_FRAME_RETENTION_DAYS`, default 7 days).
+* Complete biometric redaction across administrative views (`SafePrivacyFormatter`), audit logs, and BFF `HttpOnly` cookie sessions (`/control-plane/[...segments]`).
+* Role-based access control (`SUPER_ADMIN`, `ADMIN`, `SUB_ADMIN`, `FACULTY`, `STUDENT`, `OPERATOR`, `DEVELOPER`, `WORKER`), PostgreSQL 16 `FORCE ROW LEVEL SECURITY`, privileged TOTP MFA (`AUTH_MFA_ENCRYPTION_KEY`, `AUTH_REQUIRE_PRIVILEGED_MFA`), dedicated HMAC-SHA256 `RECEIPT_SIGNING_KEY`, Cloudinary SSRF host validation, and SQLCipher v10 AES-256 mobile storage.
 

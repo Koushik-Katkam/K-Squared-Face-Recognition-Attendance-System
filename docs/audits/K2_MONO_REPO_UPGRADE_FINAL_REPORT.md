@@ -1,6 +1,8 @@
 # K² FRS — Mono-Repo Engineering Upgrade Final Report
 
-**Repository:** `https://github.com/KatkamKoushik/K-Squared-Face-Recognition-Attendance-System`  
+> **Historical Point-in-Time Report (2026-11-10):** Captures the November 2026 upgrade milestone. On current `main` (`89d1476`), schema grew to 41 tables across 30 migrations, worker uses YuNet + SFace (with `/app/models` baked into production images via `Dockerfile`), `IMAGE_STORAGE_PROVIDER` supports `cloudinary` or `local`, and `research/kaggle_model_lab/` was untracked from GitHub in PR #51.
+
+**Repository:** `https://github.com/Koushik-Katkam/K-Squared-Face-Recognition-Attendance-System`  
 **Date:** 10 November 2026  
 **Engineering Invariant:** Strict Real Model Inference, Fail-Closed Biometrics, Verified Attendance Decisions  
 **Target Environment:** Kakatiya University College of Engineering & Technology (KUCET)  

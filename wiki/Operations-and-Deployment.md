@@ -1,26 +1,32 @@
 # Operations, Infrastructure & Deployment
 
-K² FRS provides containerized configurations for both single-node on-premise servers and multi-node clustered institutional environments.
+K² FRS provides Docker Compose stacks for local development (`docker-compose.yml`) and hardened TLS production rollout (`docker-compose.prod.yml` + `infra/Caddyfile`).
 
 ---
 
-## Container Stack Topology
+## Container Stack Topology (`docker-compose.prod.yml`)
 
 ```mermaid
 flowchart TD
     subgraph Host Server / Docker Network
-        C1["frs-k2-postgres / Supabase<br/>PostgreSQL 16 + pgvector<br/>Port :5432 / SSL Cloud"]
-        C2["frs-k2-backend-api<br/>FastAPI / Python 3.12<br/>Port :8000"]
-        C3["frs-k2-vision-worker<br/>OpenCV Zoo YuNet + SFace Daemon<br/>Internal Worker"]
-        C4["frs-k2-admin-console<br/>Next.js 15 Standalone<br/>Port :3000"]
+        C0["frs-k2-caddy-prod<br/>Caddy Reverse Proxy + Auto TLS<br/>Port :80 / :443"]
+        C1["frs-k2-postgres-prod<br/>PostgreSQL 16 (FORCE RLS Roles)<br/>Port 127.0.0.1:5432"]
+        CM["frs-k2-migration-prod<br/>alembic upgrade head (init gate)"]
+        C2["frs-k2-backend-api-prod<br/>FastAPI / Python 3.12<br/>Port 127.0.0.1:8000"]
+        C3["frs-k2-vision-worker-prod<br/>OpenCV Zoo YuNet + SFace Daemon<br/>Internal Worker"]
+        C4["frs-k2-admin-console-prod<br/>Next.js 16.5 Standalone<br/>Port 127.0.0.1:3000"]
     end
 
-    C2 -->|Depends on Healthy| C1
-    C3 -->|Depends on Started| C2
-    C3 -->|Polls Queue| C1
-    C4 -->|Depends on Started| C2
+    C0 -->|"/api/* & /docs"| C2
+    C0 -->|"/*"| C4
+    CM -->|Depends on Healthy| C1
+    C2 -->|Depends on Migration & Healthy DB| C1
+    C3 -->|Depends on Healthy| C2
+    C3 -->|SKIP LOCKED Queue| C1
 
+    style C0 fill:#f1f5f9,stroke:#475569
     style C1 fill:#f5f3ff,stroke:#8b5cf6
+    style CM fill:#fef9c3,stroke:#ca8a04
     style C2 fill:#ecfdf5,stroke:#10b981
     style C3 fill:#fffbeb,stroke:#f59e0b
     style C4 fill:#eff6ff,stroke:#3b82f6
@@ -30,121 +36,48 @@ flowchart TD
 
 ## Local Single-Node Quickstart
 
-### 1. Clone Repository & Prepare Environment
 ```bash
-git clone https://github.com/KatkamKoushik/K-Squared-Face-Recognition-Attendance-System.git
-cd frs-v7-1-k2
+git clone https://github.com/Koushik-Katkam/K-Squared-Face-Recognition-Attendance-System.git
+cd K-Squared-Face-Recognition-Attendance-System
 
-# Copy baseline configuration
-cp .env.example .env
-```
+# Copy configuration and download verified ONNX models
+cp backend/.env.example backend/.env
+python scripts/download_vision_models.py
 
-### 2. Launch Container Stack via Docker Compose
-```bash
-# Local development stack
+# Launch local stack or production stack
 docker compose up -d
-
-# Hardened production stack with automated migration gating
-docker compose -f docker-compose.prod.yml up -d
+# Production: docker compose -f docker-compose.prod.yml up -d
 ```
-
-This launches:
-* `postgres:16-alpine`: PostgreSQL database on internal network with health check.
-* `alembic-migration` (Production only): Init container running `alembic upgrade head` to ensure zero drift before API start.
-* `backend-api`: FastAPI control plane with fail-closed production environment checks.
-* `vision-worker`: Background ONNX inference worker polling for vision jobs with CPU/GPU constraints.
-* `admin-console`: Next.js admin portal running standalone bundle with non-root security.
-
-### 3. Verify Health & Schema Migrations
-```bash
-# Check running containers
-docker compose ps
-
-# Apply latest Alembic schema migrations
-docker compose exec backend-api alembic upgrade head
-
-# Probe control-plane readiness
-curl -s http://localhost:8000/api/v1/health/readiness | jq .
-```
-
----
-
-## Multi-Stage Container Image Architecture
-
-Each container uses minimal base images and non-root system users for security:
-
-### 1. Backend API (`backend/Dockerfile`)
-* **Base:** `python:3.12-slim`
-* **Builder Stage:** Compiles system dependencies, wheels, and dev tools.
-* **Runner Stage:** Strips build compilers, creates unprivileged user `appuser (uid 1000)`, runs Uvicorn ASGI server with `--host 0.0.0.0 --port 8000`.
-
-### 2. Vision Worker (`backend/Dockerfile.worker`)
-* **Base:** `python:3.12-slim` (or `nvidia/cuda:12.4.1-runtime-ubuntu22.04` for GPU nodes).
-* **Entrypoint:** `python -m app.worker.worker` pulling `PENDING` queue items with exponential backoff.
-
-### 3. Admin Console (`apps/admin_console/Dockerfile`)
-* **Base:** `node:22-alpine`
-* **Builder Stage:** Executes `npm ci` and compiles Next.js standalone output (`output: "standalone"`).
-* **Runner Stage:** Copies standalone bundle, creates unprivileged user `nextjs (uid 1001)`, runs `node server.js` on port `3000`.
 
 ---
 
 ## Database Migration & Connection Pool Architecture
 
-Database schemas are strictly versioned using Alembic with asynchronous engine routing (`backend/alembic/env.py`) and sync driver translation:
-
-```bash
-cd backend
-
-# View migration history
-alembic history --verbose
-
-# Apply migrations to head (baseline: 3a42e90c6daf, 27 tables)
-alembic upgrade head
-
-# Generate offline SQL script for air-gapped DBA review
-alembic upgrade head --sql > migration_plan.sql
-
-# Generate a new auto-detected migration revision
-alembic revision --autogenerate -m "describe_schema_change"
-
-# Rollback one migration
-alembic downgrade -1
-```
-
-### Production Connection Pool Settings
-The PostgreSQL engine (`backend/app/core/database.py`) enforces strict connection lifecycle policies:
-* **`pool_size = 10`**: Baseline persistent connection count per worker instance.
-* **`max_overflow = 20`**: Burst connection headroom during high-traffic classroom sweep bursts.
-* **`pool_pre_ping = True`**: Proactively verifies socket vitality before checkout, preventing `ConnectionResetError` drops.
-* **`pool_recycle = 1800`**: Recycles connections after 30 minutes to prevent PostgreSQL server-side connection timeout drops.
-* **Fail-Closed URL Validation**: Production startup strictly aborts if `DATABASE_URL` is unconfigured, defaults to SQLite, or points to dummy credentials (`validate_database_url`).
-* **Safe Credential Masking**: Password strings are strictly redacted (`***`) in startup logs, exception traces, and telemetry endpoints (`mask_database_url`).
+- **Schema Versioning:** Managed by Alembic (`backend/alembic/versions/`) across **30 revisions** (`3a42e90c6daf` baseline through `k2v9_report_audit`, defining **41 tables**).
+- **Pool Configuration (`backend/app/core/config.py` & `database.py`):** Uses synchronous SQLAlchemy 2.0 (`create_engine`) with **`DATABASE_POOL_SIZE = 20`**, **`DATABASE_MAX_OVERFLOW = 10`**, `pool_pre_ping = True`, `pool_recycle = 1800`, fail-closed production URL validation (`validate_database_url`), and secret masking (`mask_database_url`).
 
 ---
 
 ## Verification & Automated Testing Commands
 
 ```bash
-# 1. Backend Pytest Suite (118 unit, security, persistence, and E2E tests)
-cd backend && python -m pytest tests/ -v
+# 1. Backend Pytest Suite (non-Playwright: 276 passed, 41 skipped locally without external Postgres)
+cd backend && python -m pytest tests/ -m "not playwright" -q
 
-# 2. Playwright Browser E2E Automation (15 browser routes verified on Chromium)
+# 2. Playwright Browser E2E Suite (16 tests; executed against standalone Next.js build in CI)
 cd backend && python -m pytest tests/test_playwright_admin_console.py -v
 
-# 3. Domain Invariant Acceptance Runner (5 suites, 100% fidelity)
+# 3. Domain Invariant Acceptance Runner
 cd backend && python verify_backend.py
 
-# 4. Kaggle Model Lab Evaluation Suite (Models, YuNet, SFace, Roster Calibration)
-python research/kaggle_model_lab/scripts/01_download_verify_models.py
-python research/kaggle_model_lab/scripts/02_face_detection_test.py
-python research/kaggle_model_lab/scripts/03_face_recognition_test.py
-python research/kaggle_model_lab/scripts/04_retrieval_and_calibration.py
+# 4. Shared Contract Parity & Monorepo Script Tests (97 passed)
+python scripts/sync_contracts.py --check
+python -m pytest scripts/tests/ -q
 
-# 5. Admin Console Typecheck & Standalone Compilation
-cd apps/admin_console && npm run typecheck && npm run build
+# 5. Admin Console Tests, Typecheck & Build (3/3 passed)
+cd apps/admin_console && npm test && npm run typecheck && npm run build
 
-# 6. Teacher Mobile Static Analysis & Automated Widget Tests (26 passing tests)
+# 6. Teacher Mobile Analysis & Widget/Vision Tests (0 issues, 69/69 passed)
 cd apps/teacher_mobile && flutter analyze && flutter test
 ```
 
@@ -152,14 +85,16 @@ cd apps/teacher_mobile && flutter analyze && flutter test
 
 ## Environment Variables Reference
 
-| Variable | Target Service | Default | Description |
+| Variable | Target | Default / Note | Description |
 | :--- | :--- | :--- | :--- |
-| `DATABASE_URL` | `backend-api`, `worker` | `postgresql+psycopg2://...` | PostgreSQL connection string (supports local & Supabase SSL pgvector). |
-| `SECRET_KEY` | `backend-api` | *Required in Prod* | Minimum 32-byte secret key for JWT session signing. |
-| `ENVIRONMENT` | `backend-api`, `worker` | `development` | Runtime environment (`development`, `staging`, `production`). |
-| `PORT` | `backend-api` | `8000` | Port for FastAPI control plane server. |
-| `NEXT_PUBLIC_API_URL` | `admin-console` | `http://localhost:8000/api/v1` | URL of the FastAPI control plane accessed by web clients. |
-| `NODE_ENV` | `admin-console` | `production` | Node.js production runtime flag. |
-| `API_URL` | `teacher_mobile` | `https://...ngrok-free.dev/api/v1` | Control plane endpoint (supports Ngrok, Wi-Fi LAN `192.168.0.2`, ADB Reverse `127.0.0.1:8000`). |
-| `KEYSTORE_PATH` | `teacher_mobile` | *Optional* | Android production release signing keystore file path. |
-
+| `DATABASE_URL` | `backend-api`, `worker` | `sqlite:///<tempdir>/frs_dev.db` | Sync DB URL (`postgresql+psycopg2://...` required outside dev/test). |
+| `SECRET_KEY` / `RECEIPT_SIGNING_KEY` | `backend-api`, `worker` | Required in prod | JWT signing key & dedicated `CommitReceipt` HMAC-SHA256 signing key. |
+| `APP_DB_PASSWORD` / `APP_DB_WORKER_PASSWORD` | `postgres`, `backend-api`, `worker` | Required in prod Compose | Passwords for RLS-restricted `k2_app` and `k2_worker` Postgres roles. |
+| `AUTH_REQUIRE_PRIVILEGED_MFA` / `AUTH_MFA_ENCRYPTION_KEY` | `backend-api` | `false` / `""` | Enforces TOTP MFA for privileged roles & encrypts TOTP secrets (Fernet). |
+| `CLASS_PACK_SIGNING_PRIVATE_KEY_PEM` / `CLASS_PACK_PUBLIC_KEY_B64` | `backend-api` / Mobile | Optional in dev | ECDSA P-256 keypair signing & verifying offline class packs. |
+| `CAMPUS_TIMEZONE` / `PHOTO_CAPTURE_ENABLED` | `backend-api` | `Asia/Kolkata` / `true` | Institutional timezone & server capture kill switch. |
+| `IMAGE_STORAGE_PROVIDER` / `CLOUDINARY_URL` | `backend-api`, `worker` | `cloudinary` (`local` in Compose prod default) | Chooses Cloudinary authenticated CDN or local `/data/frames` disk storage. |
+| `USE_FINETUNED_MODEL` / `STRICT_INFERENCE` | `worker`, `backend-api` | `false` / `"1"` (prod) | Fine-tuned SFace toggle & fail-closed ONNX model check. |
+| `ALLOWED_HOSTS` / `ALLOWED_ORIGINS` (`CORS_ORIGINS`) | `backend-api` | Localhost / `APP_DOMAIN` | Trusted Host headers & CORS allowlists. |
+| `NEXT_PUBLIC_API_URL` / `BACKEND_INTERNAL_URL` | `admin-console` | `http://localhost:8000/api/v1` (`/api/v1` prod) | Browser base path & BFF proxy target URL. |
+| `API_URL` | `teacher_mobile` | `http://127.0.0.1:8000/api/v1` | Mobile backend base URL (`--dart-define` in release). |

@@ -7,6 +7,6 @@
    - `validate-findings.cjs` and `validate-coverage-ledger.cjs` require POSIX `O_NOFOLLOW` / `O_NONBLOCK` (`OS no-follow and nonblocking input protection is unavailable` on Windows Node). Docker Linux `node:22-alpine` validation can be executed once Docker Desktop daemon is started.
 3. **Production Deployment, TLS Cutover & Held-Out KUCET Pilot (`OPEN_DEPLOYMENT_PHASE`)**:
    - Permanent VPS provisioning, Caddy TLS 1.3 (`https://api.frs.kucet.ac.in`), `heldout_kucet` multi-row classroom evaluation, and custodial credential rotation in live institutional Supabase/Firebase remain outside the local-only boundary.
-4. **GitHub Actions SHA Pinning (`INF-04`) & Legacy `mypy` Annotations**:
-   - `.github/workflows/*.yml` still reference major tags (`@v2..@v7`); full 40-char commit SHA pinning is recommended before production release.
-   - `mypy app --explicit-package-bases --ignore-missing-imports` reports `64` pre-existing type annotation mismatches in `13` legacy files (non-blocking for runtime, tracked for incremental cleanup).
+4. **GitHub Actions SHA Pinning (`INF-04` RESOLVED) & Legacy `mypy` Annotations**:
+   - **Resolved on `main` (`89d1476`):** All GitHub Actions references in `.github/workflows/ci.yml`, `deploy.yml`, and `security.yml` are now pinned to 40-character commit SHAs.
+   - Incremental `mypy` strict-typing cleanup across legacy backend modules remains tracked as non-blocking maintenance.

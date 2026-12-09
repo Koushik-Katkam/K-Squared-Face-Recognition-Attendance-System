@@ -1,5 +1,7 @@
 # 18 — Engineering Evidence Register
 
+> **Historical Evidence Snapshot (`8249a44`, 2026-11-28):** Baseline pre-remediation measurements. For current test, contract, and security verification on `main` (`89d1476`), see [`V9_FULL_SPRINT_EVIDENCE.md`](remediation/V9_FULL_SPRINT_EVIDENCE.md) and [`README.md`](../../README.md).
+
 All measurements, static scans, commands, and database queries below were executed directly during this session on commit `8249a44d86e1994e6dd2ab930033cce66cbadf82` (`feat/v8-production-upgrade`).
 
 ---

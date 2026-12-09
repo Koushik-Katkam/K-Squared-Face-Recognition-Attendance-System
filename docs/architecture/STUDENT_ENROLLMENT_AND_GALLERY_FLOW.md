@@ -6,136 +6,61 @@
 
 ## 1. Overview & Architectural Principles
 
-The Student Enrollment and Biometric Gallery system in K² FRS governs the complete lifecycle of student onboarding from identity registration to active biometric gallery matching. 
+The Student Enrollment and Biometric Gallery system governs student onboarding, explicit DPDP consent tracking, EXIF-sanitized portrait storage, multi-model biometric template extraction, and durable right-to-be-forgotten deletion workflows.
 
 ### Core Invariants
-1. **Zero Synthetic Identities:** No fake faces, dummy embeddings, or synthetic vectors are ever written to the production database or matched in session attendance.
-2. **Fail-Closed Biometrics:** Inconclusive quality, ambiguous face crops, or presentation attack anomalies block promotion to the gallery.
-3. **Explicit Consent & Provenance:** Biometric processing requires explicit informed consent, immutable timestamping, and end-to-end audit logging.
-4. **Staged Approval Pipeline:** Student submissions are staged in `enrollment_submissions` in `PENDING` state and must be explicitly approved by an authorized administrator or faculty member before biometric feature extraction and gallery inclusion.
-5. **Separation of Concerns:** Raw biometric photographs are stored in protected disk storage outside the web root and served exclusively through authenticated, role-authorized endpoints.
+1. **Zero Synthetic Identities:** Production/staging enrollment paths reject mock or synthetic feature vectors.
+2. **Fail-Closed Quality & Consent Gating:** Blurry, occluded, or multi-face photos are rejected or flagged (`RECAPTURE_REQUIRED`). Biometric promotion requires active DPDP consent (`BiometricConsentRevision`).
+3. **Explicit Provenance & Versioning:** Extracted embeddings are recorded in `enrollment_profiles` with explicit `embedding_namespace` (`sface_128d_v1`, `mobilefacenet_512d_v1`, `kucet_frs_sface_finetuned_v2`) and recognizer SHA-256 provenance.
+4. **Staged Approval Pipeline:** Student submissions are staged in `enrollment_submissions` (`PENDING_REVIEW`) and must be approved by an authorized `ADMIN` / `SUPER_ADMIN` / `FACULTY` user before promotion to `enrollment_profiles`.
+5. **Protected Object Storage & Deletion Governance:** Sanitized portraits are stored in Cloudinary (`IMAGE_STORAGE_PROVIDER=cloudinary`, `k2_frs/enrollments/portrait_<uuid>`) or local disk (`STORAGE_DIR/k2_frs_enrollments/portrait_<uuid>.jpg` when `local`), with authenticated admin streaming and durable `BiometricDeletionRecord` cleanup queues.
 
 ---
 
-## 2. End-to-End Enrollment Lifecycle
+## 2. End-to-End Enrollment Lifecycles
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Student
-    participant Web as Public Enrollment Portal (Next.js)
-    participant API as Backend Enrollment API (/api/v1/enrollment)
-    participant DB as PostgreSQL Database
-    actor Admin as Institution Administrator
-    participant AdminPortal as Admin Console (/admin/enrollment)
-    participant Worker as SFace Vision Pipeline
-    participant Gallery as Production Gallery (student_embeddings)
+### A. Student Portal Staged Enrollment (`/enroll` / `/enrollment`)
+1. Authenticated student (`UserRole.STUDENT`) signs in on `/student/login`, reviews DPDP policy (`DPDP_ACT_2023_V1`), and submits portrait via `POST /api/v1/enrollment/submit`.
+2. Control plane (`enrollment_service.py`) validates linked student identity, strips EXIF metadata, checks MIME & image bounds (`MAX_UPLOAD_SIZE_MB`, `MAX_IMAGE_WIDTH`/`HEIGHT`), verifies single frontal face detection via YuNet (`DetectorAdapter`), computes `photo_sha256`, stores the portrait via `StorageService`, and creates an `enrollment_submissions` record (`status='PENDING_REVIEW'`) plus a `biometric_consent_revisions` record.
+3. Administrators review queued items at `/admin/enrollment`, streaming the portrait through `GET /api/v1/enrollment/submissions/{id}/photo` (authenticated `Cache-Control: private`):
+   - `POST /submissions/{id}/reject` -> updates status to `REJECTED` with `rejection_reason` and logs an `AuditEvent`.
+   - `POST /submissions/{id}/recapture` -> flags `RECAPTURE_REQUIRED` with retake guidance.
+   - `POST /submissions/{id}/approve` -> extracts L2-normalized 128-D SFace (and configured fine-tuned/ArcFace) templates, upserts into `enrollment_profiles`, marks submission `APPROVED`, and logs an `AuditEvent`.
 
-    Student->>Web: Complete form (Roll, Name, Email, Department)
-    Student->>Web: Capture / Select portrait photo
-    Student->>Web: Read & Accept Biometric Notice & Consent
-    Web->>API: POST /submit (multipart/form-data)
-    Note over API: 1. Validate Roll No & Email uniqueness<br/>2. Strip EXIF metadata (GPS, device ID)<br/>3. Verify image integrity & dimensions<br/>4. Save photo to protected storage
-    API->>DB: INSERT enrollment_submissions (status='PENDING')
-    API-->>Web: 201 Created (submission_id, tracking details)
-
-    Admin->>AdminPortal: Access Enrollment Queue (/admin/enrollment)
-    AdminPortal->>API: GET /submissions?status=PENDING
-    API-->>AdminPortal: Submissions list with metadata
-    Admin->>AdminPortal: Inspect student portrait & metadata
-    AdminPortal->>API: GET /submissions/{id}/photo (Bearer JWT)
-    API-->>AdminPortal: Photo stream (Cache-Control: private)
-
-    alt Admin Rejects
-        Admin->>AdminPortal: Reject with reason (e.g. "Blurry photo")
-        AdminPortal->>API: POST /submissions/{id}/reject
-        API->>DB: UPDATE status='REJECTED', record audit event
-    else Admin Requests Recapture
-        Admin->>AdminPortal: Request Recapture (e.g. "Low lighting, sunglasses")
-        AdminPortal->>API: POST /submissions/{id}/recapture
-        API->>DB: UPDATE status='RECAPTURE_REQUIRED', record audit event
-    else Admin Approves
-        Admin->>AdminPortal: Approve submission
-        AdminPortal->>API: POST /submissions/{id}/approve
-        Note over API,Worker: 1. Detect face bounding box (YOLOv8n-Face)<br/>2. Extract 5 facial landmarks<br/>3. Align crop (112x112)<br/>4. Compute 128-D SFace embedding<br/>5. L2-normalize onto S^127 unit hypersphere
-        API->>DB: Upsert Student record in `students`
-        API->>DB: Insert normalized vector in `student_embeddings`
-        API->>DB: UPDATE status='APPROVED', processed_at=now()
-        API->>DB: Record immutable AuditEvent (ENROLLMENT_APPROVED)
-        API-->>AdminPortal: 200 OK (student_id, embedding_id)
-        Note over Gallery: Student is now active for session attendance matching
-    end
-```
+### B. Administrative Direct Enrollment & Departmental Batch Tools
+- **Mobile Direct Enroll (`POST /api/v1/enrollment/mobile/direct-enroll`):** Authenticated faculty/admin upload creates/updates a student profile, uploads portrait via `StorageService`, and extracts multi-model embeddings (`mobilefacenet_512d_v1` 512-D, `sface_128d_v1` 128-D, and fine-tuned SFace when enabled) into `enrollment_profiles`.
+- **Standalone Offline SQLCipher Enrollment (Teacher Mobile):** Teachers can also enroll portraits and apply reference recorrections directly into encrypted SQLCipher (`LocalDatabaseService` schema v10) for 100% offline dual-fusion inference.
 
 ---
 
-## 3. Storage & Processing Architecture
+## 3. Database Schema (`enrollment_submissions` & `enrollment_profiles`)
 
-### 3.1 Metadata Stripping (EXIF Sanitization)
-When a photograph is submitted via `POST /api/v1/enrollment/submit`:
-1. The byte stream is decoded via `PIL.Image`.
-2. Image orientation is normalized according to EXIF tags.
-3. The image is rewritten into a clean RGB buffer without EXIF metadata, removing GPS coordinates, device serial numbers, camera model details, and timestamps.
-4. The sanitized image is saved with a cryptographic UUID filename to `STORAGE_BASE_PATH/enrollment_photos/{submission_id}.jpg`.
+Managed in `backend/app/domain/models/student.py` via Alembic migrations (`4b51cc1e9e8f`..`k2v9_report_audit`):
 
-### 3.2 Database Schema
-The enrollment subsystem introduces the `enrollment_submissions` table managed via Alembic migration `4b51cc1e9e8f`:
+### `enrollment_submissions` Key Columns
+| Column | Type | Description |
+| :--- | :--- | :--- |
+| `id` | UUID (PK) | Unique submission identifier |
+| `roll_number` | VARCHAR | Unique institutional student roll number index |
+| `full_name` | VARCHAR | Student full legal name |
+| `institutional_email` | VARCHAR | Institutional email address |
+| `department_code` | VARCHAR | Department identifier |
+| `academic_year` | INTEGER | Cohort academic year (1–4) |
+| `cohort_id` | UUID (FK, nullable) | Linked `cohorts.id` |
+| `photo_storage_path` | VARCHAR | Cloudinary HTTPS URL or local storage key |
+| `photo_sha256` / `photo_mime` | VARCHAR | Portrait integrity digest & sanitized MIME type |
+| `consent_revision` / `consent_acknowledged` | VARCHAR / BOOLEAN | Accepted policy revision (`DPDP_ACT_2023_V1`) & boolean acknowledgement |
+| `status` | Enum | `PENDING_REVIEW`, `APPROVED`, `REJECTED`, `RECAPTURE_REQUIRED`, `WITHDRAWN` |
+| `rejection_reason` / `reviewed_by_user_id` / `reviewed_at` | TEXT / UUID / TIMESTAMPTZ | Review decision & reviewer audit metadata |
+| `created_at` | TIMESTAMPTZ | Submission timestamp |
 
-| Column | Type | Constraints | Description |
-|---|---|---|---|
-| `id` | UUID | PRIMARY KEY | Unique submission identifier |
-| `student_id` | UUID | NULLABLE, FK -> `students.id` | Populated once promoted to active student |
-| `roll_number` | VARCHAR(64) | NOT NULL, INDEXED | Institutional student roll number |
-| `first_name` | VARCHAR(128) | NOT NULL | Student's legal first name |
-| `last_name` | VARCHAR(128) | NOT NULL | Student's legal last name |
-| `email` | VARCHAR(255) | NOT NULL | Official institutional email |
-| `department` | VARCHAR(128) | NOT NULL | Academic department / branch |
-| `photo_storage_path` | VARCHAR(512) | NOT NULL | Relative path to sanitized photo on disk |
-| `status` | VARCHAR(32) | NOT NULL, DEFAULT 'PENDING' | `PENDING`, `APPROVED`, `REJECTED`, `RECAPTURE_REQUIRED` |
-| `review_notes` | TEXT | NULLABLE | Feedback / rejection rationale from administrator |
-| `reviewed_by` | UUID | NULLABLE, FK -> `users.id` | Administrator user ID |
-| `consent_timestamp` | TIMESTAMPTZ | NOT NULL | Exact time student accepted biometric policy |
-| `consent_version` | VARCHAR(32) | NOT NULL | Policy document version (e.g. `2026.1-v1`) |
-| `quality_score` | FLOAT | NULLABLE | Quantitative image sharpness/blur score |
-| `created_at` | TIMESTAMPTZ | NOT NULL | Submission time |
-| `updated_at` | TIMESTAMPTZ | NOT NULL | Last status transition |
+Consent transitions are appended to immutable `biometric_consent_revisions`, and extracted embeddings live in `enrollment_profiles` (`vector_data`, `embedding_namespace`, `recognizer_sha256`, `is_active`).
 
 ---
 
-## 4. Biometric Feature Extraction & Gallery Promotion
+## 4. Similarity Matching & Consent Withdrawal
 
-Promotion from `PENDING` to active gallery status executes synchronously within `enrollment_service.approve_submission`:
-
-```python
-# SFace Feature Extraction & L2 Normalization Flow
-face_crop = detector.align_crop(raw_image, landmarks)  # 112x112 RGB
-raw_embedding = recognizer.forward(face_crop)          # 128-D float32 vector
-
-# Strict L2 unit normalization onto S^127
-norm = np.linalg.norm(raw_embedding)
-if norm < 1e-6:
-    raise ValueError("Degenerate embedding with near-zero Euclidean norm")
-unit_embedding = raw_embedding / norm
-```
-
-The resulting 128-dimensional vector is persisted into `student_embeddings` linked to the active `student_id`. During session inference, cosine similarity between a probe feature $\mathbf{p}$ and gallery feature $\mathbf{g}$ simplifies to their dot product:
-$$\text{sim}(\mathbf{p}, \mathbf{g}) = \mathbf{p} \cdot \mathbf{g}$$
-
-Thresholds:
-- **High-confidence threshold:** $\ge 0.65$
-- **Ambiguity / Review threshold:** $0.50 \le \text{sim} < 0.65$
-- **Unknown threshold:** $< 0.50$
-
----
-
-## 5. Security, Privacy & Compliance Invariants
-
-1. **Role-Based Access Control (RBAC):**
-   - The public submission endpoint (`POST /submit`) requires no prior login but rate-limits by IP and validates unique roll numbers.
-   - Review, photo download, approval, and rejection endpoints require authenticated JWT tokens with `ADMIN` or `FACULTY` roles.
-2. **FERPA / DPDP Compliance:**
-   - Biometric processing is governed by an explicit opt-in agreement recorded with timestamp and version.
-   - Biometric templates are stored as mathematical vector representations, not reversible raw images.
-   - De-enrollment (Right to be Forgotten) purges biometric embeddings and archives audit logs.
-3. **No Synthetic Biometrics:**
-   - Any attempt to mock or synthesize random vectors in production enrollment paths raises `RuntimeError`.
+During attendance matching:
+- Backend SFace worker defaults (`PolicyVersion`): cosine match threshold `0.363`, separation margin `0.10`, minimum face size `32px`.
+- Mobile `OnDeviceVisionService` defaults: `0.380–0.425` cosine threshold depending on active model (`fusion_dual` / `option_1` / `option_3`), `0.080–0.10` separation margin.
+- **Consent Withdrawal / Deletion:** Withdrawing consent records a `BiometricConsentRevision`, clears active `EnrollmentProfile.vector_data = []`, and queues `BiometricDeletionRecord` rows for verified portrait and template erasure.

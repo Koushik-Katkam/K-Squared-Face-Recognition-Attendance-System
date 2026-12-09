@@ -1,5 +1,7 @@
 # Phase 0 Verification & Test Evidence
 
+> **Historical Phase-0 Snapshot (2026-11-28):** Superseded on `main` (`89d1476`) by [`V9_FULL_SPRINT_EVIDENCE.md`](V9_FULL_SPRINT_EVIDENCE.md) and [`LOCAL_TEST_EVIDENCE.md`](LOCAL_TEST_EVIDENCE.md). Prior Phase-0 `PG-CONCURRENCY`, `Next.js`, and `requirements.lock` blockers were subsequently resolved.
+
 All automated checks below were executed cleanly against the final remediated working tree on branch `feat/v8-production-upgrade` (`2026-11-28`), except where marked `BLOCKED`.
 
 | Suite / Check | Exact Command | Observed Result | Scope & Conditions |

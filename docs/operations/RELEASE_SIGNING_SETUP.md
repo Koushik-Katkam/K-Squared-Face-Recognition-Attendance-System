@@ -6,47 +6,25 @@
 
 ## 1. Overview & Security Mandate
 
-K² FRS mandates that all production and staging Android APK / AAB artifacts for the Teacher Mobile application (`apps/teacher_mobile`) must be signed exclusively using approved institutional release keystores. 
+All release Android APK builds for the Teacher Mobile application (`apps/teacher_mobile`) are fail-closed on institutional release signing credentials and signed class-pack verification keys.
 
 ### Critical Invariants
-1. **Production Keystore Priority:** Production APKs are signed with the official institutional keystore when repository secrets (`KEYSTORE_BASE64`, etc.) are configured.
-2. **Graceful CI / Staging Keystore Generation:** When repository secrets are not yet configured in CI/CD, the deployment workflow generates a temporary self-signed CI release keystore so build artifact verification and testing remain unblocked without halting the pipeline.
-3. **Zero Secret Leakage:** Keystore files (`.jks`, `.keystore`), base64 blobs, and cleartext passwords must NEVER be committed to Git. `.gitignore` strictly rejects these patterns.
+1. **Fail-Closed Release Builds:** `apps/teacher_mobile/android/app/build.gradle.kts` and `.github/workflows/deploy.yml` abort any `*Release` build if the keystore or passwords are missing — CI does **not** mint fallback self-signed keystores.
+2. **Embedded Class-Pack Public Key & Signer Pinning:** `.github/workflows/deploy.yml` injects `CLASS_PACK_PUBLIC_KEY_B64` via `--dart-define` and verifies the APK signing certificate SHA-256 against `EXPECTED_SIGNER_SHA256` using `apksigner`.
+3. **Zero Secret Leakage:** Keystore files (`.jks`, `.keystore`) and credentials must never be committed to Git (`.gitignore` excludes keystore patterns).
 
 ---
 
 ## 2. Gradle Signing Architecture (`build.gradle.kts`)
 
-The signing configuration in `apps/teacher_mobile/android/app/build.gradle.kts` enforces release signing verification:
+`apps/teacher_mobile/android/app/build.gradle.kts` reads `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` (via environment variables or Gradle properties) and searches common relative keystore filenames (`ci-release-keystore.jks`, `upload-keystore.jks`):
 
 ```kotlin
 signingConfigs {
     create("release") {
-        val keystoreFileProp = project.findProperty("RELEASE_STORE_FILE") as String?
-            ?: System.getenv("RELEASE_STORE_FILE")
-        val keystorePasswordProp = project.findProperty("RELEASE_STORE_PASSWORD") as String?
-            ?: System.getenv("KEYSTORE_PASSWORD")
-        val keyAliasProp = project.findProperty("RELEASE_KEY_ALIAS") as String?
-            ?: System.getenv("KEY_ALIAS")
-        val keyPasswordProp = project.findProperty("RELEASE_KEY_PASSWORD") as String?
-            ?: System.getenv("KEY_PASSWORD")
-
-        val isReleaseTask = gradle.startParameter.taskNames.any {
-            it.contains("Release", ignoreCase = true)
-        }
-
-        if (keystoreFileProp != null && File(keystoreFileProp).exists()) {
-            storeFile = File(keystoreFileProp)
-            storePassword = keystorePasswordProp
-            keyAlias = keyAliasProp
-            keyPassword = keyPasswordProp
-        } else if (isReleaseTask) {
-            throw GradleException(
-                "CRITICAL SECURITY FAILURE: Release signing keystore is missing! " +
-                "Production APKs must be signed with the official institutional keystore. " +
-                "Configure RELEASE_STORE_FILE or GitHub Action secrets KEYSTORE_BASE64."
-            )
-        }
+        val keystorePath = System.getenv("KEYSTORE_PATH") ?: project.findProperty("KEYSTORE_PATH") as String?
+        // Searches keystorePath plus ci-release-keystore.jks / upload-keystore.jks
+        // Fails closed with GradleException if any Release task runs without a valid keystore & credentials
     }
 }
 ```
@@ -55,85 +33,55 @@ signingConfigs {
 
 ## 3. GitHub Actions CI/CD Secrets Setup
 
-To enable automated release builds via `.github/workflows/deploy.yml`, configure the following four repository secrets in GitHub:
+Configure the following secrets in **GitHub Repository Settings -> Secrets and variables -> Actions**:
 
-| Secret Name | Description | Example Format |
-|---|---|---|
-| `KEYSTORE_BASE64` | Base64-encoded binary content of the `.jks` file | `base64 -w 0 institutional.jks` |
-| `KEYSTORE_PASSWORD` | Passphrase encrypting the Java KeyStore | `institution_strong_keystore_pass` |
-| `KEY_ALIAS` | Alias identifying the signing private key | `k2_frs_release_key` |
-| `KEY_PASSWORD` | Passphrase protecting the specific private key | `institution_strong_key_pass` |
+| Secret Name | Description | Required |
+| :--- | :--- | :---: |
+| `KEYSTORE_BASE64` | Base64-encoded `.jks` keystore file | Yes |
+| `KEYSTORE_PASSWORD` | KeyStore password | Yes |
+| `KEY_ALIAS` | Signing key alias (e.g., `k2_frs_release_key`) | Yes |
+| `KEY_PASSWORD` | Private key password | Yes |
+| `CLASS_PACK_PUBLIC_KEY_B64` | Base64 ECDSA P-256 public key for verifying offline class packs | Yes |
+| `EXPECTED_SIGNER_SHA256` | Expected SHA-256 certificate digest validated by `apksigner` | Yes |
+| `PROD_API_URL` | Backend API URL (`--dart-define=API_URL=...`, defaults to `https://api.frs.kucet.ac.in/api/v1`) | Optional |
 
-### Step-by-Step Keystore Generation (Institutional Administrators)
-
+### Generating an Institutional Keystore
 ```bash
-# 1. Generate a 4096-bit RSA key pair valid for 25 years (10,000 days)
 keytool -genkeypair -v \
-  -keystore kucet_frs_release.jks \
+  -keystore upload-keystore.jks \
   -alias k2_frs_release_key \
   -keyalg RSA \
   -keysize 4096 \
   -validity 10000 \
   -storetype JKS
 
-# 2. Convert keystore binary into single-line Base64 string for GitHub Secret
-base64 -w 0 kucet_frs_release.jks > keystore_base64.txt
-
-# 3. Add to GitHub Repository Settings -> Secrets and variables -> Actions
-# Copy content of keystore_base64.txt into KEYSTORE_BASE64
-# Record passwords into KEYSTORE_PASSWORD and KEY_PASSWORD
-# Store kucet_frs_release.jks in the institutional hardware security vault / offline backup
+base64 -w 0 upload-keystore.jks > keystore_base64.txt
+# Copy into GitHub Secret KEYSTORE_BASE64, then delete temporary txt file
 rm keystore_base64.txt
 ```
 
 ---
 
-## 4. GitHub Actions CI/CD Pipeline Integration
+## 4. GitHub Actions Workflow (`.github/workflows/deploy.yml`)
 
-The GitHub Actions workflow `.github/workflows/deploy.yml` decodes the base64 keystore into an ephemeral file within the build runner and injects the credentials:
-
-```yaml
-      - name: Verify Release Signing Prerequisites
-        run: |
-          if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ]; then
-            echo "::error::KEYSTORE_BASE64 secret is not configured. Release builds require production signing credentials."
-            exit 1
-          fi
-
-      - name: Decode Release Keystore
-        run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > apps/teacher_mobile/android/app/release.jks
-          echo "RELEASE_STORE_FILE=release.jks" >> apps/teacher_mobile/android/key.properties
-          echo "RELEASE_STORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> apps/teacher_mobile/android/key.properties
-          echo "RELEASE_KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> apps/teacher_mobile/android/key.properties
-          echo "RELEASE_KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> apps/teacher_mobile/android/key.properties
-
-      - name: Build Android Release APK
-        run: |
-          cd apps/teacher_mobile
-          flutter build apk --release
-```
+The `build-mobile-apk` job in `.github/workflows/deploy.yml`:
+1. Validates `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD` are non-empty and decodes `$RUNNER_TEMP/upload-keystore.jks` (`chmod 600`).
+2. Checks `CLASS_PACK_PUBLIC_KEY_B64` and builds the APK with `--dart-define="API_URL=$PROD_API_URL"` and `--dart-define="CLASS_PACK_PUBLIC_KEY_B64=$CLASS_PACK_PUBLIC_KEY_B64"`.
+3. Extracts signing cert digest with `apksigner verify --print-certs` and verifies an exact match with `EXPECTED_SIGNER_SHA256`.
+4. Scans the APK (`python scripts/scan_biometric_artifacts.py --archive ...`) before uploading artifact `frs-teacher-app-official-release`.
 
 ---
 
-## 5. Local Release Build Runbook (Developers)
+## 5. Local Release Build Runbook
 
-Developers building release candidates locally should define signing properties without committing credentials:
+Set environment variables (or Gradle `-P` properties) without committing credentials:
 
-1. Create `apps/teacher_mobile/android/key.properties` (ignored by Git):
-   ```properties
-   RELEASE_STORE_FILE=/path/to/local/developer_release.jks
-   RELEASE_STORE_PASSWORD=your_keystore_password
-   RELEASE_KEY_ALIAS=your_key_alias
-   RELEASE_KEY_PASSWORD=your_key_password
-   ```
-2. Or set environment variables before invoking Flutter:
-   ```bash
-   export RELEASE_STORE_FILE="/path/to/kucet_frs_release.jks"
-   export KEYSTORE_PASSWORD="your_keystore_password"
-   export KEY_ALIAS="k2_frs_release_key"
-   export KEY_PASSWORD="your_key_password"
-   
-   cd apps/teacher_mobile
-   flutter build apk --release
-   ```
+```bash
+export KEYSTORE_PATH="/path/to/upload-keystore.jks"
+export KEYSTORE_PASSWORD="your_keystore_password"
+export KEY_ALIAS="k2_frs_release_key"
+export KEY_PASSWORD="your_key_password"
+
+cd apps/teacher_mobile
+flutter build apk --release --dart-define="CLASS_PACK_PUBLIC_KEY_B64=<b64_key>"
+```

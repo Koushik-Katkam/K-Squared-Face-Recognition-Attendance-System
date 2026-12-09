@@ -1,12 +1,13 @@
 # K^2 FRS Local Remediation Tracker
 
-- **Branch**: `feat/v8-production-upgrade`
-- **Audited Commit Base**: `8249a44d86e1994e6dd2ab930033cce66cbadf82`
-- **Scope**: Combined Phase 0 + Local Remediation & Verification status across all audit finding IDs.
+> **Status Note (`main` @ `89d1476`):** Originally logged on `feat/v8-production-upgrade` (`8249a44`). V8 and V9 remediation plus PR #51 Dependabot/CodeRabbit fixes are now merged on `main` (`89d1476`), including `RECEIPT_SIGNING_KEY`, `PHOTO_CAPTURE_ENABLED`, `CAMPUS_TIMEZONE`, `IMAGE_STORAGE_PROVIDER`/`CLOUDINARY_URL`, Dual Fusion AI, SQLCipher v10, `69` Flutter tests, and `82`-package `backend/requirements.lock`.
+
+- **Base Audit Branch / Commit**: `feat/v8-production-upgrade` (`8249a44d86e1994e6dd2ab930033cce66cbadf82`) -> Merged & superseded on `main` (`89d1476`)
+- **Scope**: Combined Phase 0 + V8/V9 Remediation & Verification status across audit finding IDs.
 
 | Finding ID | Description | Final Status | Local Verification Basis & Scope |
 | :--- | :--- | :---: | :--- |
-| **SEC-01 / FB-01** | Client hardcoded root credentials & one-click dev login (`login/page.tsx`, `students/page.tsx`, `kucet_seed.py`) | **CLOSED** | Removed across web & mobile; verified on physical RMX5003 UI ([rmx5003_verified.png](file:///d:/k%5E2/docs/audit/remediation/rmx5003_verified.png)) and real-auth Playwright E2E |
+| **SEC-01 / FB-01** | Client hardcoded root credentials & one-click dev login (`login/page.tsx`, `students/page.tsx`, `kucet_seed.py`) | **CLOSED** | Removed across web & mobile; verified on physical RMX5003 UI (screenshot purged per `NEW-12`) and real-auth Playwright E2E |
 | **SEC-02 / FB-02** | Client `ensureDeveloperSession()` & `\|\| true` authz bypass (`students/page.tsx`) | **CLOSED** | Removed; RBAC UI & backend `require_roles` enforcement verified |
 | **SEC-03 / FB-03 / FB-04** | Unauthenticated `/api/fallback` & synthetic telemetry (`route.ts`, `supabaseFallback.ts`, `api.ts`) | **CLOSED** | Files deleted; `lib/api` refactored into modular domain files returning fail-closed errors; `0` `.next/static` hits |
 | **SEC-04** | Personal email backdoor & unauthenticated fallback (`academic.py`, `academic_service.py`) | **CLOSED** | Removed; RBAC + spoofed-email 401/403 tests pass |

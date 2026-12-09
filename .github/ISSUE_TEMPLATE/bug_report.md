@@ -23,7 +23,7 @@ A clear and concise description of what the bug is.
 
 ## Environment Information
 
-* OS: (Ubuntu 22.04 / Windows 11 / macOS)
+* OS: (Ubuntu 24.04 / Windows 11 / macOS)
 * Python Version:
 * Node Version:
 * Flutter Version:

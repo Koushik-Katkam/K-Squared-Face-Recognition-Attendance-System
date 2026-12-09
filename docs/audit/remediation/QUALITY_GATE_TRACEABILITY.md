@@ -1,7 +1,6 @@
 # K2 FRS — Quality Gate Traceability Matrix
 
-- **Branch**: `feat/v8-production-upgrade`
-- **Base Commit**: `8249a44d86e1994e6dd2ab930033cce66cbadf82`
+- **Branch**: `main` (`89d1476`) (evolved from `feat/v8-production-upgrade` @ `8249a44`)
 - **Scope**: Consolidates K2 FRS checklist sources into canonical executable quality gates, K2 FRS biometric/attendance invariants, and honest disposition labels.
 
 ---
@@ -21,13 +20,13 @@
 
 | Gate | Domain | Canonical Local Command / Check | Mapped Checklist Domains | Current Status |
 | :--- | :--- | :--- | :--- | :--- |
-| **Gate 1** | Static Analysis, Types & Contract Parity | `ruff check`, `mypy app`, `npm run typecheck`, `flutter analyze`, `python scripts/sync_contracts.py --check` | SPM-L4 (Languages/Quality), ARCH-06, CI-Static | Active — re-verify in Phase F |
-| **Gate 2** | Backend Unit, Security, PG16 RLS & Concurrency | `pytest` (unit + isolated PG16 `127.0.0.1:5434` integration, concurrency, RLS, readiness) | K2 Invariants, SEC-01..14, ARC-01..02, DB-01, PG-CONCURRENCY | Active — re-verify & harden RLS/readiness in Phase E |
-| **Gate 3** | Web Build & Real-Auth E2E | `npm run build`, Playwright E2E (`apps/admin_console`) | NEXTJS-ADVISORY, SEC-01..03, FB-01..04, FB-10 | Active — re-verify in Phase F |
-| **Gate 4** | Mobile Tests, SQLCipher & Signed Release APK | `flutter test`, `flutter build apk --release --split-per-abi` (with real keystore), `apksigner verify` | SEC-05, FB-08..09, FB-21, Mobile Checklist | Active — optimize APK size in Phase H |
-| **Gate 5** | Dependency, Supply-Chain & Secret Hygiene | `pip-audit -r requirements.lock`, `npm audit --omit=dev`, Socket CLI/MCP, CodeRabbit CLI, CycloneDX SBOMs | DEP-LOCK, Supply-Chain Security, CI-Security | Active — verify Socket & CodeRabbit in Phase D |
-| **Gate 6** | Container Build, Health & Readiness | `docker compose` build + health/readiness (`503` fail-closed vs `200 READY`), image size audit | Infrastructure & Runtime Gates, PERF-06 | Active — optimize Docker size in Phase H |
-| **Gate 7** | End-to-End Biometric Pipeline & Physical Acceptance | Vision pipeline benchmark (`ICFD_Samples`), Rust equivalence, physical RMX5003 18-step verification | PILOT-ACCURACY, Physical Acceptance 1–18 | Partial / Hardware-Gated (`RMX5003` & `heldout_kucet` pending) |
+| **Gate 1** | Static Analysis, Types & Contract Parity | `ruff check`, `mypy app`, `npm run typecheck`, `flutter analyze`, `python scripts/sync_contracts.py --check` | SPM-L4 (Languages/Quality), ARCH-06, CI-Static | **DONE / Verified** (`SHA-256=f65d0e469484`) |
+| **Gate 2** | Backend Unit, Security, PG16 RLS & Concurrency | `pytest` (unit + PG16 integration, concurrency, RLS, readiness) | K2 Invariants, SEC-01..14, ARC-01..02, DB-01, PG-CONCURRENCY | **DONE / Verified** (local + `ci.yml` PG16 jobs) |
+| **Gate 3** | Web Build & Real-Auth E2E | `npm test && npm run typecheck && npm run build`, Playwright E2E | NEXTJS-ADVISORY, SEC-01..03, FB-01..04, FB-10 | **DONE / Verified** (`3/3` web tests, `16` Playwright CI tests) |
+| **Gate 4** | Mobile Tests, SQLCipher & Signed Release APK | `flutter test` (`69` tests), `flutter build apk --release` (with keystore + `CLASS_PACK_PUBLIC_KEY_B64`), `apksigner` | SEC-05, FB-08..09, FB-21, Mobile Checklist | **DONE / Verified** (hardware acceptance pending `RMX5003`) |
+| **Gate 5** | Dependency, Supply-Chain & Secret Hygiene | `pip-audit -r backend/requirements.lock`, `npm audit`, SonarCloud, Snyk, Socket, CodeRabbit | DEP-LOCK, Supply-Chain Security, CI-Security | **DONE / Verified** (PR #51 checks green) |
+| **Gate 6** | Container Build, Health & Readiness | `docker compose -f docker-compose.prod.yml` build + health/readiness (`503 DEGRADED` vs `200 READY`) | Infrastructure & Runtime Gates, PERF-06 | **DONE / Verified locally** (live VPS rollout pending) |
+| **Gate 7** | End-to-End Biometric Pipeline & Physical Acceptance | Vision pipeline benchmark, physical RMX5003 18-step verification | PILOT-ACCURACY, Physical Acceptance 1–18 | Partial / Hardware-Gated (`RMX5003` & `heldout_kucet` pending) |
 
 ---
 
@@ -39,5 +38,5 @@
 | **INV-02** | Immutable roster snapshot freeze on session creation | `backend/app/services/session_service.py` | `test_roster_snapshot.py` |
 | **INV-03** | Non-binding AI proposals (`MATCHED`, `REVIEW`, `UNKNOWN`, `INSUFFICIENT_EVIDENCE` — never auto `ABSENT`) | `backend/app/worker/worker.py`, `proposal_service.py` | `test_state_machine.py`, worker tests |
 | **INV-04** | Atomic PostgreSQL ACID commit + HMAC-SHA256 `CommitReceipt` idempotency | `backend/app/services/commit_service.py` | `test_commit_acid.py`, PG16 E2E |
-| **INV-05** | DPDP consent gate & biometric redaction (no raw photos/embeddings in logs, telemetry, or external SaaS) | `telemetry.py`, `.coderabbit.yaml`, `.sentryignore`, RBAC | Security audit + PII scrubbing tests |
-| **INV-06** | Strict RBAC & PostgreSQL RLS (`SUB_ADMIN` / `FACULTY` department & owner isolation) | `dependencies.py`, `event_broadcaster.py`, Alembic `c3d4e5f6a7b8` | PG16 RLS non-superuser role tests |
+| **INV-05** | DPDP consent gate & biometric redaction (no raw photos/embeddings in logs, telemetry, or external SaaS) | `telemetry.py`, `sentry_setup.py`, `.coderabbit.yaml`, `.sentryignore`, RBAC | Security audit + PII scrubbing tests |
+| **INV-06** | Strict RBAC & PostgreSQL RLS (`SUB_ADMIN` / `FACULTY` department & owner isolation) | `dependencies.py`, `event_broadcaster.py`, Alembic `c3d4e5f6a7b8`..`k2v9_report_audit` | PG16 RLS non-superuser role tests |

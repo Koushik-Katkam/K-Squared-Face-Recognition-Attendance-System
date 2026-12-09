@@ -1,6 +1,8 @@
 # K^2 FRS Local Security Verification
 
-- **Branch**: `feat/v8-production-upgrade`
+> **V8 Security Snapshot (`feat/v8-production-upgrade`):** V8 RMX5003 SQLCipher & local PG16 verification baseline; further strengthened on `main` (`89d1476`) with `next@^16.5.0`, `82`-package `backend/requirements.lock` (`fastapi==0.162.5`), `/control-plane` `HttpOnly` cookie BFF, dedicated `RECEIPT_SIGNING_KEY`, `PHOTO_CAPTURE_ENABLED` kill switch, explicit `IMAGE_STORAGE_PROVIDER`/`CLOUDINARY_URL`, SQLCipher v10, and SonarCloud/Snyk/Socket CI gates. *(Archived CycloneDX SBOM files under `sbom/` reflect the V8 62-package lockfile baseline and have not yet been regenerated for 82 packages.)*
+
+- **Snapshot Branch**: `feat/v8-production-upgrade` (evolved on `main` @ `89d1476`)
 - **Verification Scope**: Strictly local execution on Windows host, WSL2 Ubuntu PostgreSQL 16.16, local Docker containers, Next.js 16.4.6 build output, and physical Android `realme RMX5003`.
 
 ## 1. Web Framework & Supply-Chain Hardening (`NEXTJS-ADVISORY`)

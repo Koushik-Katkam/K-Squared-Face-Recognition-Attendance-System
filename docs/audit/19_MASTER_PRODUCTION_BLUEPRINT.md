@@ -1,5 +1,7 @@
 # 19 — Master Production Blueprint (Consolidated K² FRS V8 + Engineering Audit)
 
+> **V8 Baseline Blueprint:** Implementation progressed from this V8 blueprint through V9 and PR #51 on `main` (`89d1476`; 41 ORM tables, 30 Alembic migrations, `HttpOnly` cookie BFF, SQLCipher v10 + Dual Fusion AI).
+
 This blueprint consolidates the existing V8 Production Upgrade Blueprint with empirical repository audit findings into a single authoritative execution specification for Kakatiya University College of Engineering & Technology (KUCET).
 
 ---

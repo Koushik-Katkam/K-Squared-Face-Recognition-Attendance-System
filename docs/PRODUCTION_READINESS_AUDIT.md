@@ -7,16 +7,16 @@
 ## Executive Status Dashboard
 
 * **Status Convention:** `[x]` Verified & Implemented · `[~]` In progress / Planned · `[N/A]` Not Applicable (with rationale)
-* **Overall Readiness Rating:** **Production-Grade (Institutional Baseline)**
-* **Audit Version:** K² FRS.0-RC1
-* **Date of Verification:** November 2026
+* **Overall Readiness Rating:** **Software & CI Verified on `main` (`89d1476`) — Live Campus Rollout & Physical Device Sign-off Pending**
+* **Audit Version:** V9 (`main`, PR #51)
+* **Date of Verification:** December 2026
 
 ```text
-[x] Architecture & Domain Invariants: 100% Enforced (ACID Commit, Immutable Roster, Zero Unconducted Unit Coercion)
-[x] Security & Governance: 100% Enforced (Security Headers, Rate Limiting, Signed JWT, DPDP Consent, Audit Log)
-[x] Frontend Resilience: 100% Enforced (Next.js 15 SSR/ISR, Error Boundaries, 404 Handlers, WCAG Skip-Links)
-[x] Mobile Client: 100% Enforced (Flutter 3.27, Riverpod, Offline Fallback, Manual Roll-Call IDE-20)
-[x] Operations & CI/CD: 100% Enforced (Multi-stage Docker, GitHub Actions, Prometheus /metrics, Operations Runbook)
+[x] Architecture & Domain Invariants: Enforced (ACID Commit, Immutable Roster, Zero Unconducted Unit Coercion)
+[x] Security & Governance: Enforced (HttpOnly Cookie BFF, FORCE RLS, RECEIPT_SIGNING_KEY, Privileged MFA, DPDP Consent, Audit Log)
+[x] Frontend Resilience: Enforced (Next.js 16.5 App Router, Error Boundaries, 404 Handlers, WCAG Skip-Links)
+[x] Mobile Client: Enforced (Flutter 3.47, Riverpod 2.6, Dual Fusion AI ONNX, SQLCipher v10, Manual Roll-Call)
+[x] Operations & CI/CD: Enforced (Multi-stage Docker, 15-job ci.yml + SonarCloud/Snyk/Socket, Prometheus /metrics, Operations Runbook)
 ```
 
 ---
@@ -27,7 +27,7 @@
 - [x] **Target Users & Workflows:** Faculty instructors taking attendance; Academic Administrators reviewing reports and audit logs.
 - [x] **Measurable Success Criteria:** Attendance recorded in $\le 90$ seconds per lecture; zero unverified absent marks; 100% auditable commit receipts.
 - [x] **Explicit Non-Goals:** Autonomous absence marking without faculty review is strictly prohibited. Biometric surveillance or passive CCTV tracking is excluded.
-- [x] **Supported Platforms:** Web (Chrome, Edge, Firefox, Safari on Desktop/Tablet), Mobile (Android 8.0+ / API 26+, iOS 14+).
+- [x] **Supported Platforms:** Web (Chrome, Edge, Firefox, Safari on Desktop/Tablet), Mobile (Android 5.0+ / API 21+ minSdk targeting Android 16 / API 36, iOS 14+).
 
 ### 2. Product Design, UX Research, and Design Systems (Tier: Core)
 - [x] **Institutional Design System:** Standardized navy (`#0F172A`), institutional blue (`#1E3A8A`), gold (`#D97706`), and slate surfaces.
@@ -46,10 +46,10 @@
 - [x] **Idempotency Guarantees:** Replaying commit with identical idempotency key returns cached receipt without double-insertion.
 
 ### 5. Frontend Engineering (Tier: Core)
-- [x] **Next.js 15 App Router:** 12 pre-rendered static/ISR pages with 10-second revalidation windows.
+- [x] **Next.js 16.5 App Router:** 24 `page.tsx` routes + same-origin `/control-plane/[...segments]` `HttpOnly` cookie BFF proxy.
 - [x] **Error Boundaries & Recovery:** `app/error.tsx` client error boundary with reset action; `app/not-found.tsx` for 404s.
 - [x] **Accessible Focus & Navigation:** Semantic HTML with skip-to-content links and keyboard focus rings.
-- [x] **Zero Secrets in Client:** All database operations and privileged keys restricted to server environment.
+- [x] **Zero Secrets in Client:** All database operations and privileged keys restricted to server environment; tokens stored in `HttpOnly` cookies rather than `localStorage`.
 
 ### 6. Backend Engineering (Tier: Core)
 - [x] **Input Validation:** Strict Pydantic V2 schemas with bounded field lengths and enum coercion.
@@ -73,7 +73,7 @@
 - [x] **Session Expiry:** Explicit 60-minute token validity window.
 
 ### 10. Authorization and Access Control (Tier: Core)
-- [x] **Role-Based Access Control (RBAC):** `ADMIN`, `FACULTY`, `STUDENT` roles enforced on server endpoints.
+- [x] **Role-Based Access Control (RBAC):** `SUPER_ADMIN`, `ADMIN`, `SUB_ADMIN`, `FACULTY`, `STUDENT`, `OPERATOR`, `DEVELOPER`, `WORKER` roles (`UserRole`) plus PostgreSQL 16 `FORCE ROW LEVEL SECURITY` (`k2_app`, `k2_worker`).
 - [x] **Object-Level Authorization:** Faculty can only commit attendance sessions for course offerings they are actively assigned to.
 
 ### 11. Application, Network, and Platform Security (Tier: Core)
@@ -112,10 +112,10 @@
 - [x] **Polling Engine:** Mobile client polls batch progress with exponential backoff and timeout fallbacks.
 
 ### 21. Testing and Quality Assurance (Tier: Core)
-- [x] **Backend Pytest Suite:** 15/15 unit and integration tests covering security, math invariants, state machine, and health.
-- [x] **Acceptance Verification:** `backend/verify_backend.py` proving all 5 core invariant suites.
-- [x] **Admin Typecheck & Build:** 100% clean Next.js build (12/12 static pages).
-- [x] **Dart Analysis:** `dart analyze apps/teacher_mobile` clean with 0 issues.
+- [x] **Backend Pytest Suite:** 62 test modules (`333` collected cases; `276 passed, 41 skipped` locally without external Postgres; `16` Playwright E2E tests).
+- [x] **Acceptance Verification:** `backend/verify_backend.py` and PostgreSQL 16 stress suites.
+- [x] **Admin Typecheck, Tests & Build:** `npm test` (3/3 passed) and clean Next.js 16.5 build (24 routes).
+- [x] **Mobile Analysis & Tests:** `flutter analyze` clean (0 issues) and `flutter test` (`69/69` passed).
 
 ### 22. Code Quality and Maintainability (Tier: Core)
 - [x] **Clean Architecture:** Strict layering separating transport, application services, domain models, and worker adapters.
@@ -186,7 +186,7 @@
 - [N/A] **Internal Intranet System:** Private academic campus application protected by institutional authentication.
 
 ### 41. Product Analytics and Measurement (Tier: Core concern)
-- [x] **Audit Event Logging:** Every state change recorded in `audit_ledger_events` table with actor role and timestamp.
+- [x] **Audit Event Logging:** Every state change recorded in `audit_events` table with actor ID and timestamp.
 
 ### 42. Growth, Onboarding, and Lifecycle (Tier: Conditional)
 - [x] **Faculty Portal Onboarding:** Zero-configuration default views populated with active semester teaching assignments.
@@ -210,9 +210,9 @@
 - [x] **University Regulatory Compliance:** UGC / AICTE attendance percentage compliance verified per conducted unit.
 
 ### 49. AI and Machine-Learning Features (Tier: Conditional)
-- [x] **Open-Set Rejection Gate:** Rejects unregistered faces when cosine similarity $< 0.45$.
-- [x] **Lookalike Routing:** Ambiguous separation margin $\Delta s < 0.15$ routed to faculty review.
-- [x] **Human-in-the-Loop Requirement:** Machine predictions are strictly non-binding proposals until committed by faculty.
+- [x] **Open-Set Rejection Gate:** Worker `PolicyVersion` defaults route cosine similarity $< 0.363$ to `UNKNOWN` (`BELOW_MATCH_THRESHOLD`).
+- [x] **Lookalike Routing:** Ambiguous separation margin $\Delta s < 0.10$ (or small-face review gate) routed to faculty review.
+- [x] **Human-in-the-Loop Requirement:** Machine predictions are strictly non-binding proposals until committed by faculty; production worker fails closed (`STRICT_INFERENCE=1`) rather than fabricating mock fallbacks.
 
 ### 50. Security Operations and Supply Chain (Tier: Core concern)
 - [x] **Pinned Dependencies:** Explicit dependency ranges in `pyproject.toml`, `package-lock.json`, and `pubspec.yaml`.
@@ -227,7 +227,7 @@
 - [x] **Helpdesk Triage:** Runbook outlines department lab technician escalation procedures.
 
 ### 54. Maintenance, Upgrades, and Technical Debt (Tier: Core)
-- [x] **Modern Stacks:** Python 3.12, Node.js 22, Flutter 3.27, PostgreSQL 16.
+- [x] **Modern Stacks:** Python 3.12 (FastAPI `0.162.5`), Node.js 22 (Next.js `16.5.0`), Flutter `3.47`, PostgreSQL 16.
 
 ### 55. Mobile-Specific Engineering (Tier: Conditional)
 - [x] **Offline Resilience:** Dynamic caching, local proposal review, and manual roll-call fallback.
@@ -252,5 +252,5 @@
 - [x] **Idempotency, Privacy, Security, Accessibility, and Reversibility:** Formally embedded across all layers.
 
 ### 62. Go-Live Readiness Gate (Tier: Core)
-- [x] **100% Release Gate Passed:** All core prerequisites verified and passing tests locally.
+- [~] **Software & CI Gates Verified; Live Rollout & Physical Device Sign-off Pending:** Automated CI and local verification pass on `main` (`89d1476`); institutional production deployment (`docker-compose.prod.yml` host secrets + TLS) and physical Android device / held-out classroom pilot sign-off remain pending (see [`docs/audit/16_PRODUCTION_ACCEPTANCE_CHECKLIST.md`](audit/16_PRODUCTION_ACCEPTANCE_CHECKLIST.md)).
 

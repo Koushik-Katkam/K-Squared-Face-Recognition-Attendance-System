@@ -32,7 +32,8 @@ Before initiating classroom photo sweeps, the pilot team establishes strict math
 | :--- | :--- | :--- | :--- |
 | **True Accept Rate (TAR)** | $\ge 95.0\%$ | $\frac{\text{Correctly Proposed Present Students}}{\text{Physically Present Students}}$ | Must exceed 95% under standard classroom lighting ($\ge 300\text{ lux}$) |
 | **Open-Set False Accept Rate (FAR)** | Strictly $0.0\%$ | $\frac{\text{Unregistered / Impostor Sightings Accepted}}{\text{Total Impostor Sightings}}$ | Zero tolerance ($0/N$ false matches). Unknowns must route to `UNKNOWN` or `REVIEW` |
-| **Ambiguity Safety Margin** | $T_{\text{margin}} \ge 0.10$ | $s_{\text{top1}} - s_{\text{top2}} \ge 0.10$ | Lookalikes with margin $< 0.10$ must force faculty adjudication |
+| **Match Threshold** (`sface_128d_v1` baseline) | $T_{\text{match}} = 0.363$ | `RecognizerAdapter` / `PolicyVersion` default (`0.482` calibrated / `0.380` MobileFaceNet) | Matches below threshold route to `UNKNOWN` (`BELOW_MATCH_THRESHOLD`) |
+| **Ambiguity Safety Margin** | $T_{\text{margin}} \ge 0.10$ | $s_{\text{top1}} - s_{\text{top2}} \ge 0.10$ | Lookalikes with margin $< 0.10$ must force faculty adjudication (`REVIEW`) |
 | **Faculty Review Overhead** | $\le 60\text{ seconds}$ | Median instructor review time per session | Must not disrupt lecture instructional delivery |
 | **DPDP Consent Compliance** | $100.0\%$ | $\frac{\text{Manual Roll-Calls for Withheld Consent}}{\text{Eligible Withheld Students}}$ | Zero academic disadvantage for students exercising non-biometric rights |
 | **Ledger ACID Invariant** | $100.0\%$ | Total records $= N_{\text{students}} \times N_{\text{conducted\_units}}$ | Zero missing Cartesian cells; zero duplicate student-unit records |
@@ -53,7 +54,7 @@ All inference during the pilot executes exclusively on approved on-premise artif
 | Approved Face Recognizer: face_recognition_sface_2021dec.onnx                        |
 | Task: RECOGNITION | Format: ONNX | License: Apache-2.0 | Provenance: CASIA-WebFace    |
 | SHA-256: 0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79           |
-| Embedding Space: 128-D L2-Normalized on S^127 | Match Threshold: T_match = 0.70       |
+| Embedding Space: 128-D L2-Normalized on S^127 | Policy Default: T_match = 0.363       |
 +---------------------------------------------------------------------------------------+
 ```
 
@@ -77,7 +78,7 @@ All inference during the pilot executes exclusively on approved on-premise artif
 
 ### Step 3: Candidate Proposal Review & Adjudication (T + 8 minutes)
 1. Faculty opens the **Review Proposals Screen**:
-   - **Green Cards (`CANDIDATE`)**: Sightings exceeding $T_{\text{match}} \ge 0.70$ with ambiguity margin $\ge 0.10$. Pre-populated as `PRESENT_CONFIRMED`.
+   - **Green Cards (`CANDIDATE`)**: Sightings clearing the active model match threshold ($T_{\text{match}} \ge 0.363$ on baseline SFace) with ambiguity margin $\ge 0.10$. Suggested as `PRESENT_CONFIRMED`.
    - **Amber Cards (`REVIEW`)**: Ambiguous lookalikes or low-quality sightings. Requires one-tap faculty confirmation (`PRESENT` or `ABSENT`).
    - **Purple Cards (`DPDP NON-BIOMETRIC ALTERNATIVE`)**: Students who withheld biometric consent. Faculty verbally checks student presence and marks status.
    - **Orange Cards (`NO CAMERA SIGHTING`)**: Unsighted students. Faculty confirms physical absence or manually overrides if seated outside camera angle.
@@ -94,14 +95,14 @@ All inference during the pilot executes exclusively on approved on-premise artif
 
 ### 5.1 Biometric Consent Register
 1. Under Sections 6 and 12 of the Digital Personal Data Protection Act, every student has the statutory right to withhold or withdraw biometric consent without prejudice to their academic standing.
-2. For students with withheld consent (`is_active = False` on `enrollment_profiles`), the vision pipeline strictly ignores their facial features. The mobile app prompts the instructor for a non-biometric manual roll call.
+2. For students with withheld or revoked consent (`BiometricConsentRevision` + `EnrollmentProfile.vector_data = []` + queued `BiometricDeletionRecord`), the vision pipeline strictly excludes them from matching and prompts the instructor for manual roll call.
 
 ### 5.2 Post-Commit Corrections & Student Appeals
 If a student disputes an absence:
-1. Student submits an academic attendance appeal to the CSE Department Head within 7 academic days.
+1. Student submits an academic attendance appeal to the Department Head within 7 academic days.
 2. Upon verification with classroom attendance logs or medical certification, the authorized instructor or administrator invokes:
    ```http
-   POST /api/v1/ledger/corrections
+   POST /api/v1/sessions/{session_id}/corrections
    Content-Type: application/json
    
    {
@@ -113,16 +114,16 @@ If a student disputes an absence:
      "reference_document": "KUCET/CSE/2026/MED-019"
    }
    ```
-3. The correction creates an immutable `audit_ledger_events` row linking previous status, new status, justification, and timestamp.
+3. The correction appends an immutable `audit_events` row and issues a chained successor `CommitReceipt` (`receipt_version`, `parent_receipt_id`).
 
 ---
 
 ## 6. Ephemeral Data Purging & Retention Schedule
 
 To respect student privacy and conserve institutional server storage:
-1. Raw classroom photograph sweeps are stored in temporary volume storage (`/data/frames`).
-2. Post-finalization, a background retention daemon executes `GovernanceService.purge_ephemeral_storage(retention_days=7)`.
-3. Physical frame files older than 7 days are wiped from disk (`os.unlink`).
+1. Raw classroom photograph sweeps are stored in temporary volume storage (`STORAGE_DIR` / `/data/frames`) or Cloudinary (`IMAGE_STORAGE_PROVIDER`).
+2. Post-finalization, the worker / governance sweep executes `GovernanceService.purge_raw_frames(retention_days=7)` alongside `process_pending_biometric_deletions`.
+3. Physical frame files older than 7 days are wiped from disk (`os.unlink` / `StorageService.delete_image`).
 4. An immutable audit event (`DATA_PURGE_EXECUTED`) records total purged frames and freed storage bytes.
 
 ---

@@ -1,16 +1,14 @@
 # K² FRS — Live Demonstration Runbook
 
-**Document ID:** `K2-DEMO-RUNBOOK-2026-11-10`  
-**Target Date:** 10 November 2026  
-**Demonstration Scope:** Controlled Technical Proof (Real Camera &rarr; Real YuNet &rarr; 5-Landmark SFace &rarr; Server Consensus &rarr; HMAC Ledger)
+**Scope:** Controlled Technical Proof (Real Camera -> YuNet / ML Kit -> 128-D SFace or 512-D ArcFace / Dual Fusion -> Server Consensus or Standalone SQLCipher -> HMAC Ledger)
 
 ---
 
 ## 🛑 Pre-Flight Go / No-Go Checklist
 
-Before presenting to an audience, verify all 6 exit gates pass:
-- [ ] **Gate 1 (Models Present & Verified):** Both `face_detection_yunet_2023mar.onnx` and `face_recognition_sface_2021dec.onnx` are in `backend/models/` and pass SHA-256 verification.
-- [ ] **Gate 2 (Readiness Probe 200 OK):** `curl -s http://localhost:8000/api/v1/health/readiness | jq .data.models_runtime` reports `runtime_ready: true`.
+Before presenting to an audience, verify all 6 exit gates pass (for connected server mode; standalone on-device mode operates offline via SQLCipher v10):
+- [ ] **Gate 1 (Models Present & Verified):** `face_detection_yunet_2023mar.onnx` and `face_recognition_sface_2021dec.onnx` (plus optional `kucet_frs_sface_finetuned.onnx` / `mobilefacenet_w600k.onnx` / `scrfd_500m_kps.onnx`) are in `backend/models/` and pass SHA-256 verification.
+- [ ] **Gate 2 (Readiness Probe 200 OK):** `curl -s http://localhost:8000/api/v1/health/readiness` reports `"status": "READY"` (and `"runtime_ready": true` inside `.data.models_runtime`; in production/staging this also requires a live worker heartbeat).
 - [ ] **Gate 3 (Demo Volunteer Enrolled):** At least one presenter/volunteer face enrolled into PostgreSQL via `python scripts/enroll_student_face.py`.
 - [ ] **Gate 4 (Network Reachable):** Mobile app taps "Test Connection" on Login Screen and displays green `Connected successfully (HTTP 200)`.
 - [ ] **Gate 5 (Real Upload Verified):** Camera photo bytes are uploaded via multipart POST; server responds HTTP 201 with matching hash.
@@ -51,7 +49,7 @@ python scripts/seed_demo_volunteers.py
 ```
 [SUCCESS] Controlled demo environment successfully primed.
           Faculty     : Dr. V. Ramana (ramana.vrb@gmail.com)
-          Offering    : CS401 Section DEMO
+          Offering    : CS401 Section DEMO (<offering_uuid>)
           Demo Roster : 3 students (including 1 consent-withheld manual check)
 ```
 
@@ -104,7 +102,7 @@ Copy the forwarding URL (e.g. `https://abc-123.ngrok-free.app`). In the Teacher 
 | Time | Phase | Spoken Narrative & Actions |
 | :--- | :--- | :--- |
 | **0:00 - 1:00** | **Faculty Authentication** | "We begin on the KUCET Teacher Mobile Client. Tap 'Load seeded faculty account' (Dr. V. Ramana, CSE). Observe our server endpoint is pointed directly to our live FastAPI control plane. Tap **Sign In**. The client authenticates and receives an institutional JWT bearer token." |
-| **1:00 - 2:00** | **Offering & Roster Freeze** | "The app queries `GET /academic/offerings` from PostgreSQL. We select **CS401 Distributed Systems (Section DEMO)**. The server permanently freezes an immutable roster snapshot with 3 enrolled students, ensuring live enrollments cannot tamper with an ongoing session." |
+| **1:00 - 2:00** | **Offering & Roster Freeze** | "The app queries `GET /academic/offerings` from PostgreSQL. We select **CS401 Distributed Systems & Cloud Computing (Section DEMO)**. The server freezes an immutable roster snapshot with 3 enrolled students, ensuring live enrollments cannot alter an ongoing session." |
 | **2:00 - 3:00** | **Session Setup & Invariants** | "We set 2 conducted instructional units. In accordance with Indian institutional guidelines, attendance denominators are calculated strictly per conducted unit hour rather than per day." |
 | **3:00 - 4:30** | **Real Camera Photo Capture** | "Now for the classroom capture. We hold the phone in landscape and take 2 live sweeps of the room (or select our high-res classroom sample). Note the exact SHA-256 hash calculated on-device for non-repudiation." |
 | **4:30 - 6:00** | **Multipart Upload & Vision Worker** | "We tap **Upload & Process Photos**. Observe the progress indicator: the app streams real JPEG bytes via multipart HTTP to `/sessions/.../frames`. The backend vision worker immediately claims the job, loads OpenCV Zoo YuNet for face detection, aligns crops using 5 facial landmarks, and computes 128-D SFace feature vectors on unit hypersphere $\mathbb{S}^{127}$." |
@@ -119,9 +117,6 @@ Copy the forwarding URL (e.g. `https://abc-123.ngrok-free.app`). In the Teacher 
 
 After the demonstration, purge disposable demo images and test vectors:
 ```bash
-# Clean up temporary captured frames
-rm -rf backend/data/frames/*
-
-# Reset demo session in database
+# Clean up temporary captured frames (local default STORAGE_DIR or Docker volume)
 docker compose down -v && docker compose up -d
 ```

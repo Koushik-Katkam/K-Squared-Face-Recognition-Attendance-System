@@ -1,6 +1,6 @@
 # V9 full-sprint evidence
 
-This record reconciles work on `feat/v9-roadmap-security-and-parity` with the project source **Untitled 3.md**. The sprint starts at `a79a68e`. The [engineering inventory](../../engineering/FRS-checklist-coverage.md) retains the earlier checklist IDs. This record lists branch changes, executed checks, and open acceptance gates.
+This record tracks V9 sprint execution on `main` (squashed in `89d1476` from PR #51) following the base V9 branch starting at `a79a68e`. The [engineering inventory](../../engineering/FRS-checklist-coverage.md) retains earlier checklist IDs. This record lists landed changes, executed verification, and open external acceptance gates.
 
 ## Part I immediate corrections
 
@@ -40,13 +40,14 @@ This record reconciles work on `feat/v9-roadmap-security-and-parity` with the pr
 
 | Area | Result |
 | --- | --- |
-| Backend and PostgreSQL 16 | 289 passed, 15 skipped with reasons below. The suite applied the full migration chain to a clean database and used restricted API and worker roles for capture, concurrent attendance, code redemption, queue, and outbox tests. |
-| Running API and worker | Separate application and worker processes reached strict staging readiness HTTP 200 with local storage and approved model hashes. A restricted faculty account created a session, uploaded a synthetic frame, received a processing result from the restricted worker, and committed a verifiable signed receipt. The run upgraded from the previous branch's `k2v9_stream_tickets` revision. |
-| PostgreSQL recovery | The encrypted backup recovered schema, a synthetic application record, and role grants into a disposable database. An operator-scoped query remained subject to RLS after restoration. |
-| Browser and web build | 16 Playwright tests passed. The real Next.js and FastAPI path verified invitations, authenticator enrollment, one-use recovery login, session cookies, and logout. Production build, TypeScript, and three web unit tests passed. |
-| Teacher mobile | 53 Flutter unit and widget tests passed against SDK 3.47.9. Dart analysis passed with zero issues. The signed release on a physical device is a separate gate. |
-| Release hygiene | Contract parity and the canonical FastAPI OpenAPI comparison passed. actionlint passed. The offline zizmor run reported zero unsuppressed findings under the repository configuration. The staged Git tree had zero biometric artifact candidates. The archive scanner passed clean, synthetic-candidate, and invalid archive tests. |
-| Research | Synthetic Stage A training ran two CPU epochs. The detector ONNX export matched all three PyTorch output heads within a maximum absolute difference below 1e-7. A separate synthetic Stage B teacher-distillation epoch ran. The exact roster search benchmark preserved candidate decisions and measured p95 from 57.68 to 2.41 ms on 300 synthetic identities × 40 queries across 30 jobs. This measures search only. |
+| Backend & PostgreSQL 16 (V9 base sprint) | 289 passed, 15 skipped with external DB/model reasons (`TEST_POSTGRES_URL` suite ran full migration chain through `k2v9_report_audit` using restricted `k2_app` & `k2_worker` roles). |
+| Backend targeted regression (`main` @ `89d1476`) | `pytest tests/ -m "not playwright" -q`: **276 passed, 41 skipped** locally (with `16` Playwright deselected, without external Postgres container); targeted security/parity/contract run (`18 passed`) verified legacy `SECRET_KEY` receipt fallback, `AuditEvent` `decisions_digest` ordering, and `local` mode remote Cloudinary asset cleanup. |
+| Running API and worker (V9 base sprint) | Separate application and worker processes reached strict staging readiness HTTP 200 with local storage and approved model hashes; restricted faculty committed a verified signed receipt. |
+| PostgreSQL recovery (V9 base sprint) | Encrypted backup recovered schema, application record, and role grants into a disposable DB; operator RLS remained enforced post-restore. |
+| Browser and web build (`main` @ `89d1476`) | `npm test` (`3/3` passed) and `npm run typecheck` (`0` errors) verified locally on Next.js `16.5.0`; `16` Playwright E2E tests passed on PR #51 CI (`Playwright E2E UI Automation`). |
+| Teacher mobile (`main` @ `89d1476`) | **69 Flutter tests passed** across 12 suites and `flutter analyze` passed with zero issues (`Dual Fusion AI`, SQLCipher v10, `deduplicateFaceIndices`, off-isolate scoring/assignment, negative exclusions, and `demo_visualizer_screen.dart` fixes). Signed release on physical device remains a separate gate. |
+| Release hygiene & security CI (`main` @ `89d1476`) | `python scripts/sync_contracts.py --check` passed (`SHA-256=f65d0e469484`); `pytest scripts/tests/ -q` (`97 passed, 4 subtests passed`); `research/kaggle_model_lab/` untracked/gitignored; `sonar-project.properties` added; PR #51 passed all 15 GitHub Actions CI workflows plus SonarCloud, Snyk, Socket Security, and Vercel checks before squash merge. |
+| Research (`research/k2_ufin`) | Synthetic Stage A training ran two CPU epochs (ONNX export matched within `< 1e-7`); synthetic Stage B distillation epoch ran; CPU roster search microbenchmark measured cache p95 reduction (`57.68 ms` to `2.41 ms` on 300×40 synthetic vectors). Search-only benchmark. |
 
 ## Remaining backend skips
 

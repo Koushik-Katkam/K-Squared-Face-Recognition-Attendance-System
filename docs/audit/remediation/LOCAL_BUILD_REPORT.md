@@ -1,6 +1,8 @@
 # K^2 FRS Local Build Report
 
-- **Branch**: `feat/v8-production-upgrade`
+> **V8 Local Build Snapshot (`feat/v8-production-upgrade`):** Hardware, APK signing, and Docker image digests below record the local V8 verification run. On current `main` (`89d1476`), `next@^16.5.0`, `69` Flutter tests (`flutter analyze`: 0 issues), `97` script tests, and `sync_contracts.py --check` (`SHA-256=f65d0e469484`) are verified alongside CI/CD.
+
+- **Snapshot Branch**: `feat/v8-production-upgrade` (evolved on `main` @ `89d1476`)
 - **Build Policy**: All builds, container verification, and Android package signing ran strictly locally without GitHub pushes, remote registries, or external deployment.
 
 ## 1. Web Console (`apps/admin_console`)

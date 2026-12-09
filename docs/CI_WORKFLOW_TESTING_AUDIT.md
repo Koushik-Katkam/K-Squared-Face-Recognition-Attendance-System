@@ -10,11 +10,11 @@ The K² FRS automation architecture organizes automated checks across three stru
 
 ```mermaid
 flowchart TD
-    subgraph TierA ["Tier A: Pull Request & Merge Queue CI (Fast, High-Signal)"]
-        A1["mobile-test<br>(Flutter 3.27 analyze + test)"]
-        A2["admin-test<br>(Next.js 15 typecheck + build)"]
-        A3["backend-test<br>(Pytest + 5-suite verify_backend.py)"]
-        A4["contracts-and-hygiene<br>(OpenAPI check + merge markers)"]
+    subgraph TierA ["Tier A: Pull Request & Merge Queue CI (15-Job ci.yml Matrix)"]
+        A1["mobile-test<br>(Flutter 3.47.9 analyze + test)"]
+        A2["admin-test<br>(Next.js 16.5 typecheck + npm test + build)"]
+        A3["backend-test + PG16 Stress + Playwright E2E<br>(Pytest + verify_backend.py + RLS/Concurrency)"]
+        A4["contracts-and-hygiene + research-ml-ci + Supply Chain<br>(sync_contracts.py --check + pip-audit/npm audit)"]
     end
 
     subgraph TierB ["Tier B: Security & Supply Chain Audit (Scheduled & Triggered)"]
@@ -54,20 +54,20 @@ flowchart TD
 ### 3. Repository Hygiene and Change Validation
 - [x] **Merge Conflict Marker Sweep:** Step in `contracts-and-hygiene` checks for unresolved `<<<<<<< ` markers.
 - [x] **JSON/YAML Validation:** Validates `packages/contracts/openapi.json` syntax in CI.
-- [x] **Exclusion Compliance:** `docs/FRS_K2_K2_Master_Project_Handbook_85_Prompt_Shot_Plan.md` and `.env` excluded via `.gitignore`.
+- [x] **Exclusion Compliance:** `docs/FRS_V7_1_K2_Master_Project_Handbook_85_Prompt_Shot_Plan.md`, local `.env` files, `pdf.pdf`, and `research/kaggle_model_lab/` are excluded via `.gitignore`.
 
 ### 4. Formatting, Linting, and Static Quality
 - [x] **Dart / Flutter Linter:** `flutter analyze` runs against `apps/teacher_mobile/analysis_options.yaml` (0 issues).
 - [x] **TypeScript Strict Check:** `tsc --noEmit` runs against both `apps/admin_console` and `packages/contracts`.
 
 ### 5. Type Checks and Compilation
-- [x] **Admin Web Console:** Next.js 15 production build statically compiles all 12 routes.
-- [x] **Mobile Release Build:** Flutter Android release APK compilation verified in CD pipeline.
-- [x] **FastAPI Backend:** Fully discovered and package-built via `setuptools.packages.find`.
+- [x] **Admin Web Console:** Next.js 16.5 production build compiles all 24 App Router `page.tsx` routes and runs `npm test` (3 tests).
+- [x] **Mobile Release Build:** Flutter Android release APK compilation, `CLASS_PACK_PUBLIC_KEY_B64` injection, and `apksigner` SHA-256 verification enforced in `.github/workflows/deploy.yml`.
+- [x] **FastAPI Backend:** Validated via `backend/pyproject.toml` and Linux `requirements*.lock`.
 
 ### 6. Unit Tests
-- [x] **Backend Unit Suite:** 15/15 Pytest tests covering math invariants, academic authorization, and health probes.
-- [x] **Mobile Unit & Widget Tests:** `flutter test` executing domain contract and session state machine tests.
+- [x] **Backend Pytest Suite:** 62 test modules (`333` collected cases: `317` non-Playwright + `16` Playwright E2E) plus PostgreSQL 16 concurrency/RLS, ACID, PAD, 4K sweep, and longitudinal stress jobs in `ci.yml`.
+- [x] **Mobile & Tooling Tests:** 69 Flutter tests (`flutter test`) across 12 files, plus 97 script tests (`scripts/tests/`).
 
 ### 7. Contracts and Compatibility
 - [x] **OpenAPI Contracts:** `contracts-and-hygiene` verifies TypeScript interfaces against OpenAPI specification.
@@ -88,7 +88,7 @@ flowchart TD
 ### 17. Build, Artifacts, Packages, and Containers
 - [x] **Multi-Stage Hardened Dockerfiles:** Non-root execution (`appuser:1000`, `nextjs:1001`).
 - [x] **GHCR Publishing:** Container images tagged with lowercase namespace and immutable Git commit SHA.
-- [x] **Android APK Release:** Archived as GitHub Action artifact (`frs-teacher-app-release`).
+- [x] **Android APK Release:** Signed with fail-closed keystore secrets and uploaded as `frs-teacher-app-official-release`.
 
 ### 18. Frontend, Browser, and Accessibility Checks
 - [x] **Error Boundaries:** `app/error.tsx` client error boundary and `app/not-found.tsx` 404 page.
@@ -96,8 +96,8 @@ flowchart TD
 - [x] **Intranet Exclusion:** `robots.txt` disallows crawler indexing to protect student privacy.
 
 ### 24. Native Mobile Engineering
-- [x] **Android AGP & Gradle Toolchain:** Gradle 8.7, AGP 8.5.0, Kotlin 2.0.21, Java 17.
-- [x] **Offline Resilience & Fallback:** Pull-to-refresh dynamic offerings with Shot IDE-20 Manual Roll-Call.
+- [x] **Android AGP & Gradle Toolchain:** Gradle 9.5.0, AGP 9.3.1, Kotlin 2.2.20, Java 17 (`compileSdk = 36`, `targetSdk = 36`).
+- [x] **Offline Resilience & Encrypted Edge AI:** SQLCipher v10 (`LocalDatabaseService`), `OfflineSyncJournal`, `OnDeviceVisionService` (Dual Fusion AI), and `manual_attendance_screen.dart`.
 
 ### 31. Observability and Operational Readiness
 - [x] **Prometheus Exposition Endpoint:** `GET /api/v1/health/metrics` exposing service uptime and readiness.
@@ -110,9 +110,9 @@ flowchart TD
 
 | Gate | Check | Status | Verification Detail |
 | :--- | :--- | :---: | :--- |
-| **G1: Unit & Invariant Integrity** | Backend Pytest + `verify_backend.py` | **PASS** | 15/15 tests pass; 5/5 invariant acceptance suites pass |
-| **G2: Web Console Static Build** | Next.js typecheck + production build | **PASS** | 0 type errors; 12/12 static pages prerendered |
-| **G3: Mobile Static Analysis** | Dart static analyzer | **PASS** | 0 warnings, 0 errors across teacher mobile app |
-| **G4: Contract Synchronization** | TypeScript OpenAPI validation | **PASS** | Zero schema drift between backend and frontend |
-| **G5: Git Signature & Attribution** | SSH ED25519 Verified Commit | **PASS** | `Good "git" signature for koushikkatkam@gmail.com` |
+| **G1: Unit & Invariant Integrity** | Backend Pytest + `verify_backend.py` + `scripts/tests/` | **PASS** | `276 passed, 41 skipped` local (`-m "not playwright"` without external Postgres); Playwright E2E & PG16 suites verified in `ci.yml` |
+| **G2: Web Console Static Build** | Next.js typecheck + `npm test` + build | **PASS** | 0 type errors; 3/3 Node tests; 24 App Router routes |
+| **G3: Mobile Static Analysis & Tests** | `flutter analyze && flutter test` | **PASS** | 0 warnings/errors; 69/69 tests passed |
+| **G4: Contract Synchronization** | `python scripts/sync_contracts.py --check` | **PASS** | Zero schema drift (`SHA-256=f65d0e469484`) |
+| **G5: Security & Supply Chain** | `.github/workflows/security.yml`, SonarCloud, Snyk, Socket | **PASS** | Weekly audits + 40-char SHA-pinned workflow actions; PR #51 checks green |
 

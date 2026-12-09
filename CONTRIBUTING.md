@@ -1,6 +1,6 @@
 # Contributing to K² FRS
 
-Thank you for your interest in contributing to the **Facial Recognition System (FRS) K² FRS K²** for Kakatiya University College of Engineering & Technology (KUCET).
+Thank you for your interest in contributing to **K² FRS** for Kakatiya University College of Engineering & Technology (KUCET).
 
 To maintain academic governance, mathematical accuracy, and data security, all contributions must adhere to the standards outlined in this guide.
 
@@ -19,7 +19,7 @@ When contributing code, you must preserve the core institutional invariants:
 1. **Human-in-the-Loop Principle:** Computer vision algorithms generate candidate evidence proposals. They must never directly write final attendance records without explicit faculty review and commit.
 2. **Denominator Invariant:** Attendance is evaluated per student per conducted instructional unit ($1 \le \text{units} \le 4$). If zero units are conducted, the attendance percentage must strictly evaluate to `N/A`. It must never be coerced to $0\%$ or $100\%$.
 3. **Immutable Snapshots:** Eligible student enrollments are frozen at session initialization (`ROSTER_FROZEN`). Mid-session mutations must never retroactively alter session eligibility.
-4. **Biometric Privacy:** Raw facial crops, coordinates, and 128-dimensional embedding vectors must remain strictly on-premise and must never be committed to repository logs, exported to third-party cloud APIs, or exposed in administrative telemetry views.
+4. **Biometric Privacy:** Raw facial crops, coordinates, and biometric embedding vectors (`128-D` SFace / `512-D` ArcFace) must never be committed to repository logs, exposed in audit or admin views, or transmitted outside configured institutional or authenticated storage boundaries (`IMAGE_STORAGE_PROVIDER`).
 
 ---
 
@@ -44,11 +44,18 @@ flutter test
 # 2. Next.js Admin Console
 cd ../admin_console
 npm run typecheck
+npm test
 npm run build
 
 # 3. Control Plane Backend
 cd ../../backend
-python -m pytest tests/ -v
+python -m pytest tests/ -m "not playwright" -v
+python verify_backend.py
+
+# 4. Shared Contracts & Utility Scripts
+cd ..
+python scripts/sync_contracts.py --check
+python -m pytest scripts/tests/ -v
 ```
 
 All commands must exit with code 0 without unhandled warnings or regressions.

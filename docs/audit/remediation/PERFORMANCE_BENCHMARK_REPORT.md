@@ -1,5 +1,7 @@
 # K2 FRS — Performance Benchmark & Size Optimization Report
 
+> **V8 Benchmark Snapshot:** Local-only `ICFD_Samples` (`kaggle/` untracked/gitignored outside GitHub) and APK/Docker measurements from V8 optimization phase (`89d1476` preserves R8, `.dockerignore`, and baked `/app/models`).
+
 ## 1. End-to-End Computer Vision Pipeline Stage Latency (`ICFD_Samples`)
 
 Evaluated locally on `kaggle/__pycache__/data/icfd_samples/ICFD_Samples` (`200` Gallery images across `10` identities; `200` Probe images -> `197` detected faces) using strict SHA-256 verified ONNX Runtime / OpenCV adapters (`DetectorAdapter`, `PadAdapter`, `RecognizerAdapter`):

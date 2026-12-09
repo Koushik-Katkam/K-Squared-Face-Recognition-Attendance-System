@@ -1,5 +1,7 @@
 # K² FRS — Live Demo Remediation & Action Plan
 
+> **STATUS: COMPLETED / HISTORICAL PLAN (`2026-11-09`):** Tasks outlined in this plan were completed in earlier merges and evolved into `main` (`89d1476`; `DEMO_ENABLED` gate, `Caddyfile` reverse proxy, `OnDeviceVisionService` + `DemoService`). Legacy file names referenced below (`test_landmark_alignment.py`, `test_volunteer_enrollment.py`, `LIVE_DEMO`) reflect that earlier sprint.
+
 > **For Claude:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task.
 > **Branch Constraint:** All changes are isolated on `feat/real-demo-readiness`. No commits to `main` without explicit user permission.
 

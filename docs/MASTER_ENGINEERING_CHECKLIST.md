@@ -91,7 +91,7 @@
   - **Priority:** P0
   - **Owner:** KatkamKoushik
   - **Status:** Complete
-  - **Acceptance criteria:** Python 3.12, Node.js 22, Flutter 3.27 / Dart 3.6, PostgreSQL 16.
+  - **Acceptance criteria:** Python 3.12, Node.js 22, Flutter 3.47 / Dart `>=3.3.0 <4.0.0`, PostgreSQL 16.
   - **Verification / evidence:** `backend/pyproject.toml`, `apps/admin_console/package.json`, `apps/teacher_mobile/pubspec.yaml`.
   - **Last reviewed:** 2026-11-01
 
@@ -151,7 +151,7 @@
   - **Priority:** P0
   - **Owner:** KatkamKoushik
   - **Status:** Complete
-  - **Acceptance criteria:** Distinct `ADMIN`, `FACULTY`, `STUDENT` roles enforced on server-side endpoints.
+  - **Acceptance criteria:** Canonical `UserRole` (`SUPER_ADMIN`, `ADMIN`, `SUB_ADMIN`, `FACULTY`, `STUDENT`, `OPERATOR`, `DEVELOPER`, `WORKER`) plus PostgreSQL 16 `FORCE ROW LEVEL SECURITY` enforced server-side.
   - **Verification / evidence:** `backend/app/api/dependencies.py` (`get_current_user`).
   - **Last reviewed:** 2026-11-01
 
@@ -283,9 +283,9 @@
   - **Priority:** P0
   - **Owner:** KatkamKoushik
   - **Status:** Complete
-  - **Acceptance criteria:** Repeatable Alembic migrations tracking table creation and indexes.
-  - **Verification / evidence:** `backend/alembic/versions/3a42e90c6daf_initial_k2_baseline.py`.
-  - **Last reviewed:** 2026-11-01
+  - **Acceptance criteria:** 30 repeatable Alembic migrations (`3a42e90c6daf`..`k2v9_report_audit`) managing all 41 relational tables.
+  - **Verification / evidence:** `backend/alembic/versions/3a42e90c6daf_initial_v7_1_baseline.py` through `k2v9_report_audit`.
+  - **Last reviewed:** 2026-12-09
 
 ---
 
@@ -307,9 +307,9 @@
   - **Priority:** P0
   - **Owner:** KatkamKoushik
   - **Status:** Complete
-  - **Acceptance criteria:** OpenCV YuNet (detection) + SFace 128-D (embeddings) with cosine separation margin $\Delta s \ge 0.15$.
+  - **Acceptance criteria:** OpenCV YuNet (`face_detection_yunet_2023mar.onnx`) + SFace 128-D (`face_recognition_sface_2021dec.onnx`, cosine threshold `0.363`, margin $\Delta s \ge 0.10$) on server, plus mobile Dual Fusion AI (`fusion_dual`: MobileFaceNet 512-D + SFace 128-D).
   - **Verification / evidence:** `docs/adr/0003-on-premise-onnx-vision-pipeline.md`, `wiki/Computer-Vision-Pipeline.md`.
-  - **Last reviewed:** 2026-11-01
+  - **Last reviewed:** 2026-12-09
 
 ---
 
@@ -319,9 +319,9 @@
   - **Priority:** P0
   - **Owner:** KatkamKoushik
   - **Status:** Complete
-  - **Acceptance criteria:** Pull-to-refresh dynamic offerings with fallback; Shot IDE-20 Manual Roll-Call screen.
-  - **Verification / evidence:** `apps/teacher_mobile/lib/presentation/screens/manual_attendance_screen.dart`.
-  - **Last reviewed:** 2026-11-01
+  - **Acceptance criteria:** Fail-closed server communication with signed SQLCipher v10 (`LocalDatabaseService`), `OfflineSyncJournal`, `OnDeviceVisionService`, and Manual Roll-Call (`manual_attendance_screen.dart`).
+  - **Verification / evidence:** `apps/teacher_mobile/lib/presentation/screens/manual_attendance_screen.dart`, `apps/teacher_mobile/lib/core/database/local_database_service.dart`.
+  - **Last reviewed:** 2026-12-09
 
 ---
 
@@ -331,9 +331,9 @@
   - **Priority:** P0
   - **Owner:** KatkamKoushik
   - **Status:** Complete
-  - **Acceptance criteria:** 15 backend tests pass; 5 acceptance suites pass; 12 Next.js pages build; Dart analyze 0 issues.
-  - **Verification / evidence:** `run.ps1 test`, `Makefile test`.
-  - **Last reviewed:** 2026-11-01
+  - **Acceptance criteria:** 62 backend pytest modules (`276 passed, 41 skipped` local `-m "not playwright"`, `16` Playwright E2E), `69/69` Flutter tests, `3/3` Admin Console tests (24 App Router pages), `97/97` script tests, and `sync_contracts.py --check` pass cleanly.
+  - **Verification / evidence:** `run.ps1 test`, `Makefile test`, `.github/workflows/ci.yml`.
+  - **Last reviewed:** 2026-12-09
 
 ---
 
@@ -403,9 +403,9 @@
   - **Priority:** P1
   - **Owner:** KatkamKoushik
   - **Status:** Complete
-  - **Acceptance criteria:** Standard MIT License, Contributing Guide, Code of Conduct, and Security Disclosure policy.
+  - **Acceptance criteria:** Apache License 2.0 (`LICENSE`), Contributing Guide, Code of Conduct, and Security Disclosure policy.
   - **Verification / evidence:** `LICENSE`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`.
-  - **Last reviewed:** 2026-11-01
+  - **Last reviewed:** 2026-12-09
 
 ---
 

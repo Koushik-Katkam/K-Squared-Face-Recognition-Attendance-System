@@ -1,5 +1,7 @@
 # Phase 0 Remaining Blockers, Credential Rotation & Operations Handshake
 
+> **Historical Phase-0 Snapshot (V8):** Items `PG-CONCURRENCY`, `NEXTJS-ADVISORY` (`next@^16.5.0`), and `requirements.lock` / Docker model baking / scheduled retention purge have since been **resolved on `main` (`89d1476`)**. See [`REMAINING_BLOCKERS.md`](REMAINING_BLOCKERS.md) and [`REMAINING_DEPLOYMENT_REQUIREMENTS.md`](REMAINING_DEPLOYMENT_REQUIREMENTS.md) for current open external actions.
+
 ## 1. Blockers Still Open After Phase 0 Code Remediation
 
 1. **Institutional Credential Rotation & Token Revocation (`CRED-ROTATION`, P0 Operational Action Required)**:

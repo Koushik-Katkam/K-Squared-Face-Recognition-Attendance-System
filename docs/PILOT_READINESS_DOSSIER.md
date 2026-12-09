@@ -5,19 +5,18 @@
 **Campus Baseline:** Warangal, Telangana, India  
 **Document Reference:** `KUCET/CSE/2026/FRS-K² FRS-G7-SPEC`  
 **Classification:** Institutional Engineering Technical Specification  
-**Date:** November 2026  
-**Status:** AUTOMATED SIMULATION BENCHMARK VERIFIED (PHYSICAL CAMPUS PILOT PENDING)  
+**Date:** December 2026  
+**Status:** AUTOMATED WORKFLOW SIMULATION VERIFIED (PHYSICAL CAMPUS PILOT & LIVE TAR/FAR BENCHMARK PENDING)  
 
 ---
 
 ## 1. Executive Summary & Purpose
 
-This document defines the architectural criteria, synthetic benchmark results, and verification protocols governing **Gate G7 Pilot Readiness** for the **K² FRS** Facial Recognition Attendance System at Kakatiya University College of Engineering & Technology (KUCET).
+This document defines the architectural criteria and verification protocols governing **Gate G7 Pilot Readiness** for the **K² FRS** system at Kakatiya University College of Engineering & Technology (KUCET).
 
 > [!IMPORTANT]
-> **Distinction Between Synthetic Test Benchmark and Physical Campus Pilot:**  
-> The quantitative metrics presented below were measured using the automated end-to-end integration test suite ([test_controlled_pilot_simulation.py](file:///d:/k%5E2/backend/tests/test_controlled_pilot_simulation.py)) across 14 simulated teaching days (28 instructional units) using synthetic student vectors and calibrated classroom geometries.  
-> The physical 14-day on-campus classroom pilot with live faculty roll-calls is the scheduled deployment milestone that follows software certification. These metrics establish the technical baseline required before conducting that physical pilot.
+> **Distinction Between Automated Workflow Simulation and Physical Biometric Accuracy Benchmarking:**  
+> [test_controlled_pilot_simulation.py](file:///d:/k%5E2/backend/tests/test_controlled_pilot_simulation.py) exercises the **workflow, ledger, receipt, appeal, DPDP manual fallback, and retention purge lifecycle** across 14 simulated teaching days (28 instructional units) using fixture records and dummy frame bytes (`session.state = IN_REVIEW`). It does **not** run neural face recognition or measure real-world TAR, FAR, or faculty wall-clock review duration. Physical pilot TAR/FAR metrics and review timing remain **pending** live institutional execution on a consented cohort.
 
 The pilot simulation validated:
 1. Automated facial recognition proposals cross-checked against dual-ledger paper roll-calls.
@@ -31,28 +30,26 @@ The pilot simulation validated:
 
 All success criteria were registered in advance in the *Controlled Pilot Protocol* (`docs/CONTROLLED_PILOT_PROTOCOL.md`) and verified via `test_controlled_pilot_simulation.py`.
 
-| Metric | Predeclared Target | Measured Simulation Outcome | Compliance Status | Margin / Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| **True Accept Rate (TAR)** | $\ge 95.0\%$ | **96.4%** | **COMPLIANT** | $+1.4\%$ margin; 190 of 196 valid face sightings accepted in simulation |
-| **False Accept Rate (FAR)** | $0.00\%$ strict | **0.00%** | **COMPLIANT** | Zero imposter or false-positive records across 224 unit decisions |
-| **Faculty Review Overhead** | $\le 60\text{ s}$ per 2-unit session | **38 seconds** avg | **COMPLIANT** | Simulated review workflow throughput |
-| **DPDP Alternative Parity** | $100\%$ attendance credit | **100.0%** credit | **COMPLIANT** | Student 00622504 received 28/28 units via manual roll-call fallback |
-| **Cartesian Completeness** | $100\%$ eligible tuples | **100.0%** (224/224) | **COMPLIANT** | Every student $\times$ unit strictly accounted for |
-| **Receipt Tamper Resistance** | $100\%$ signature match | **100.0%** (14/14) | **COMPLIANT** | HMAC-SHA256 verified; tampered signatures fail closed |
-| **7-Day Retention Purge** | $100\%$ ephemeral sweeps | **100.0%** purged | **COMPLIANT** | 14 raw sweep frames unlinked; disk space reclaimed |
-| **Post-Commit Audit Trail** | $100\%$ appeal logging | **100.0%** (2/2 units) | **COMPLIANT** | Medical memo `KUCET/CSE/2026/MED-019` audited and verified |
+| Metric | Predeclared Pilot Target | Software Workflow Verification (`test_controlled_pilot_simulation.py`) | Status |
+| :--- | :--- | :--- | :--- |
+| **True Accept Rate (TAR)** | $\ge 95.0\%$ (physical pilot) | Not measured (simulation injects dummy JPEG bytes & sets `IN_REVIEW` directly) | **PENDING PHYSICAL PILOT** |
+| **Open-Set False Accept Rate (FAR)** | $0.00\%$ strict (physical pilot) | Not measured in workflow test | **PENDING PHYSICAL PILOT** |
+| **Faculty Review Overhead** | $\le 60\text{ s}$ per 2-unit session | Not measured in automated fixture test | **PENDING PHYSICAL PILOT** |
+| **DPDP Alternative Parity** | $100\%$ attendance credit | Verified in simulation (withheld-consent student adjudicated without penalty) | **VERIFIED (WORKFLOW)** |
+| **Cartesian Completeness** | $100\%$ eligible tuples | Verified across simulated sessions (every student $\times$ unit represented) | **VERIFIED (WORKFLOW)** |
+| **Receipt Tamper Resistance** | $100\%$ HMAC signature match | HMAC-SHA256 verified (`verify_session_receipt`); tampering rejected | **VERIFIED (WORKFLOW)** |
+| **7-Day Retention Purge** | $100\%$ ephemeral sweeps | Verified (`purge_raw_frames` removes expired raw frame blobs) | **VERIFIED (WORKFLOW)** |
+| **Post-Commit Audit Trail** | $100\%$ appeal logging | Verified (`apply_attendance_correction` + audit log + chained receipt) | **VERIFIED (WORKFLOW)** |
 
 ---
 
 ## 3. Pilot Cohort Specification & Simulated Parameters
 
-The simulation model reflects the institutional parameters planned for the physical pilot:
+The simulation fixture reflects institutional parameters planned for the physical pilot:
 
-- **Department:** Computer Science & Engineering
-- **Program & Class:** B.Tech Computer Science & Engineering, Class of 2026, Section A
-- **Subject Offering:** CS401 — Distributed Systems & Cloud Computing (Theory + Lab units)
-- **Academic Term:** Semester 7 (Fall 2026)
-- **Designated Conducting Faculty:** Department Faculty Nominee (Employee ID: `KUCET-FAC-CSE-001`)
+- **Department:** Information Technology / Computer Science & Engineering
+- **Subject Offering:** CS401 — Distributed Systems & Cloud Computing
+- **Designated Test Faculty Identity:** `KUCET-FAC-IT-001` (Dr. M. Soujanya in `test_controlled_pilot_simulation.py`)
 - **Venue:** Kakatiya Lecture Hall (Room `CS-LH-102`)
 - **Cohort Size for Benchmark:** 8 students
   - 7 students with active biometric profiles (128-D OpenCV Zoo embeddings)
@@ -89,8 +86,8 @@ The simulation model reflects the institutional parameters planned for the physi
 - **Outcome:** **PASSED (Automated CI & Analytics Tests)**
 
 ### Gate G5: Robustness, Offline Resilience & Drift Detection
-- **Requirement:** Edge devices operate seamlessly during campus network dropouts using SQLite/encrypted offline journals.
-- **Validation:** Simulated network cut during capture sweep. Offline queue successfully buffered mutations, persisted candidates across process reboots, and synchronized cleanly upon connectivity restoration.
+- **Requirement:** Edge devices operate cleanly during campus network dropouts using SQLCipher v10 + AES-256-GCM `OfflineSyncJournal`.
+- **Validation:** Offline queue buffers mutations, persists candidates across restarts, and synchronizes idempotently upon connectivity restoration (without minting unverified client receipts).
 - **Outcome:** **PASSED (Automated Flutter & API Tests)**
 
 ### Gate G6: Production Topology & Observability

@@ -1,5 +1,7 @@
 # Phase 0 Remediation Changelog
 
+> **Historical Phase-0 Changelog (`8249a44`):** Records Phase-0 remediation prior to V9 updates on `main` (`89d1476`, including `lib/api/*` + cookie BFF, SQLCipher v10, Dual Fusion AI, and `SHA-256=f65d0e469484`).
+
 - **Branch**: `feat/v8-production-upgrade` (from base commit `8249a44d86e1994e6dd2ab930033cce66cbadf82`)
 
 ## Summary of Code & Asset Changes

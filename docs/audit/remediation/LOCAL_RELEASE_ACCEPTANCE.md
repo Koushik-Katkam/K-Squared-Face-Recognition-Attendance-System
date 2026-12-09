@@ -1,6 +1,8 @@
 # K2 FRS — Local Release Acceptance Report
 
-- **Branch**: `feat/v8-production-upgrade`
+> **V8 Acceptance Snapshot (`feat/v8-production-upgrade`):** Superseded for software/CI gates by `main` (`89d1476`: `69` Flutter tests, `276 passed / 41 skipped` local non-Playwright backend tests, `97` script tests, `SHA-256=f65d0e469484`, all PR #51 CI/SonarCloud/Snyk/Socket checks green; see [`V9_FULL_SPRINT_EVIDENCE.md`](V9_FULL_SPRINT_EVIDENCE.md)). External `RMX5003` hardware & institutional keystore verification remains open.
+
+- **Snapshot Branch**: `feat/v8-production-upgrade` (evolved on `main` @ `89d1476`)
 - **Test Environment**: Local Windows 11 host + isolated WSL2 Ubuntu PostgreSQL `16.16` (`127.0.0.1:5434`, `frs_k2_test`).
 
 ## 1. Executed Local Verification Summary

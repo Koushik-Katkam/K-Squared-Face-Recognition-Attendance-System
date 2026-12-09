@@ -1,7 +1,7 @@
 # ADR 0004: Mandatory Human-in-the-Loop Faculty Review
 
 ## Status
-Accepted
+Accepted *(Threshold Note: Calibrated production `PolicyVersion` defaults use similarity threshold `0.363` and separation margin `0.10` for SFace 128-D worker inference — and `0.380–0.425` / `0.080–0.10` on mobile — superseding the initial illustrative `0.45` / `0.15` draft bounds below.)*
 
 ## Context
 Computer vision algorithms are probabilistic and subject to physical constraints (extreme head poses, partial occlusions, motion blur, suboptimal ambient lighting). Autonomous biometric systems that automatically mark students absent when unrecogized create unacceptable false-negative penalties and violate university academic regulations, which require faculty authorization for official attendance records.

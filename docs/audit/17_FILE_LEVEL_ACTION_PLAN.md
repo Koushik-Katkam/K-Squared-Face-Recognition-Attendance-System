@@ -1,5 +1,7 @@
 # 17 — File-Level Action Plan
 
+> **Historical Action Plan (V8 Audit Baseline):** Nearly all planned file creations, deletions (`route.ts`, `supabaseFallback.ts`, `kucet_faculty_directory.dart`, `supabase.ts`), and refactors listed below have been completed on `main` (`89d1476`). Kept as historical traceability alongside [`LOCAL_REMEDIATION_TRACKER.md`](remediation/LOCAL_REMEDIATION_TRACKER.md).
+
 Exact file-level plan aligned to Section 4 & Section 20. (No source modifications performed during this read-only audit.)
 
 | File / Path | Current State | Recommended Action | Target Phase | Notes |

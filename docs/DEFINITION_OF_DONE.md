@@ -24,17 +24,17 @@ Every pull request, architectural change, or feature increment must satisfy the 
 - [ ] **Zero Secrets in Bundles:** No database credentials, JWT secrets, or administrative keys bundled in client code.
 - [ ] **Error Boundaries & Recovery:** Client error boundaries (`app/error.tsx`) and 404 handlers (`app/not-found.tsx`) catch runtime exceptions gracefully with retry options.
 - [ ] **WCAG 2.2 AA Accessibility:** Semantic HTML, skip-to-content anchors, visible keyboard focus rings, and high contrast text ($> 4.5:1$).
-- [ ] **Mobile Offline Resilience:** Riverpod providers support pull-to-refresh with deterministic local mock fallbacks during network interruptions.
+- [ ] **Mobile Offline Resilience:** Offline state persists safely in SQLCipher v10 (`LocalDatabaseService`, signed `ClassDataPackManager`, and `OfflineSyncJournal`) with manual roll-call fallback and **fail-closed** server requests (zero fabricated mock receipts).
 
 ### Quality Assurance & Automated Testing (Priority: P0)
-- [ ] **Backend Test Suite:** All Pytest tests pass (`python -m pytest tests/ -v`).
-- [ ] **Invariant Verification Suite:** `python backend/verify_backend.py` passes 5/5 core invariant suites with 100% fidelity.
-- [ ] **Admin Console Typecheck & Build:** `npm --prefix apps/admin_console run typecheck` and `npm --prefix apps/admin_console run build` complete with 0 errors.
-- [ ] **Mobile Static Analysis:** `dart analyze apps/teacher_mobile` completes with 0 errors/warnings.
-- [ ] **Contract Synchronization:** `node apps/admin_console/node_modules/typescript/bin/tsc --noEmit packages/contracts/src/index.ts` completes with 0 errors.
+- [ ] **Backend Test Suite:** Non-Playwright pytest suite passes (`python -m pytest tests/ -m "not playwright" -v`) and Playwright E2E passes in CI.
+- [ ] **Invariant Verification Suite:** `python backend/verify_backend.py` and `python -m pytest scripts/tests/ -q` pass.
+- [ ] **Admin Console Tests, Typecheck & Build:** `npm --prefix apps/admin_console test && npm --prefix apps/admin_console run typecheck && npm --prefix apps/admin_console run build` complete with 0 errors.
+- [ ] **Mobile Static Analysis & Tests:** `cd apps/teacher_mobile && flutter analyze && flutter test` complete with 0 errors/warnings.
+- [ ] **Contract Synchronization:** `python scripts/sync_contracts.py --check` completes with 0 drift.
 
 ### Security, Privacy & Git Hygiene (Priority: P0)
 - [ ] **PII Redaction:** Facial bounding boxes, crops, and embedding arrays are never written to operational logs or audit tables.
-- [ ] **Cryptographic Signing:** Commit is cryptographically signed using the authorized SSH ED25519 key.
-- [ ] **Exclusion Policy:** `docs/FRS_K2_K2_Master_Project_Handbook_85_Prompt_Shot_Plan.md` and local `.env` files are strictly excluded from git tracking.
+- [ ] **Cryptographic Signing & CI Gates:** Commits and releases satisfy required CI/security checks (`.github/workflows/ci.yml`, `security.yml`, SonarCloud, Snyk, Socket).
+- [ ] **Exclusion Policy:** `docs/FRS_V7_1_K2_Master_Project_Handbook_85_Prompt_Shot_Plan.md`, `pdf.pdf`, `research/kaggle_model_lab/`, and local `.env` files remain excluded from git tracking.
 

@@ -10,8 +10,8 @@
 Kakatiya University College of Engineering & Technology (KUCET) is committed to ensuring digital accessibility for all students, faculty members, and administrative staff, including individuals with disabilities. We continually improve the user experience for everyone and apply the relevant accessibility standards to our institutional applications.
 
 This accessibility statement applies to the complete **K² FRS** platform:
-- **Teacher Mobile Application** (Flutter 3.27 / Dart 3.6+ for Android)
-- **Admin Web Console** (Next.js 15.5 / React 19)
+- **Teacher Mobile Application** (Flutter 3.47 / Dart >=3.3.0 <4.0.0 for Android)
+- **Admin Web Console** (Next.js 16.5 / React 19.3)
 - **Technical Documentation & Public Interfaces**
 
 ---
@@ -79,10 +79,10 @@ We welcome feedback on the accessibility of the K² FRS platform. If you encount
 - **Technical Maintainer:** Katkam Koushik
 - **Email:** `koushikkatkam@gmail.com`
 - **Postal Address:** Kakatiya University College of Engineering & Technology, KU Campus, Warangal, Telangana 506009, India
-- **Repository Issues:** [Submit an Accessibility Issue](https://github.com/KatkamKoushik/K-Squared-Face-Recognition-Attendance-System/issues)
+- **Repository Issues:** [Submit an Accessibility Issue](https://github.com/Koushik-Katkam/K-Squared-Face-Recognition-Attendance-System/issues)
 
 We aim to acknowledge feedback within **48 hours** and provide a resolution or workaround within **5 business days**.
 
 ---
 
-*This statement was created on November 4, 2026, and is reviewed periodically alongside each institutional release.*
+*This statement was created on November 4, 2026, and updated on December 9, 2026 alongside the V9 release on `main`.*

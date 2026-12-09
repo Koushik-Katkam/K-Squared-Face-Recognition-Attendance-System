@@ -1,5 +1,7 @@
 # Phase 0 Remediation Tracker (Final Status)
 
+> **Historical Phase-0 Snapshot (2026-11-28):** Items marked `OPEN` / `BLOCKED` / `DEVICE VERIFY PENDING` below (`SEC-05`, `SEC-07`, `PG-CONCURRENCY`, `NEXTJS-ADVISORY`) were later closed and landed on `main` (`89d1476`). See [`LOCAL_REMEDIATION_TRACKER.md`](LOCAL_REMEDIATION_TRACKER.md) and [`V9_FULL_SPRINT_EVIDENCE.md`](V9_FULL_SPRINT_EVIDENCE.md).
+
 - **Branch**: `feat/v8-production-upgrade`
 - **Audited Base SHA**: `8249a44d86e1994e6dd2ab930033cce66cbadf82`
 - **Completion Timestamp**: 2026-11-28T15:45:00+05:30

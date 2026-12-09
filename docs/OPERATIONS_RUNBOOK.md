@@ -7,44 +7,47 @@
 
 | Subsystem | Technology Stack | Runtime Mode | Default Port / Target | Health Check Probe |
 | :--- | :--- | :--- | :--- | :--- |
-| **Control Plane API** | FastAPI, SQLAlchemy 2.0 async, Pydantic V2 | Multi-worker Uvicorn (ASGI) | `TCP/8000` (`http://localhost:8000`) | `GET /api/v1/health/readiness` |
-| **Vision Worker** | Python 3.12, ONNX Runtime, OpenCV | Background Polling Daemon | Internal Process Queue | Ingress Lease Heartbeat (`job.status == LEASED`) |
-| **Admin Web Console** | Next.js 15.5, React 19, Tailwind CSS | Standalone Node.js server | `TCP/3000` (`http://localhost:3000`) | `GET /system/readiness` |
-| **Relational Store** | PostgreSQL 16 (Alpine) | ACID Database Container | `TCP/5432` (`postgres_data` volume) | `pg_isready -U postgres -d frs_k2` |
-| **Teacher Mobile App** | Flutter 3.27, Dart 3.6+, Riverpod | Client Android APK / iOS binary | Dynamic backend target (`--dart-define`) | Client-side connectivity status listener |
+| **Control Plane API** | FastAPI, SQLAlchemy 2.0 (sync), Pydantic V2 | Multi-worker Uvicorn | `TCP/8000` (`http://localhost:8000`) | `GET /api/v1/health/readiness` |
+| **Vision Worker** | Python 3.12, ONNX Runtime, OpenCV | `SKIP LOCKED` Polling Daemon | Internal Process Queue | Worker heartbeat + `GET /api/v1/health/readiness` |
+| **Admin Web Console** | Next.js 16.5, React 19.3, Tailwind CSS 4 | Standalone Node.js server | `TCP/3000` (`http://localhost:3000`) | `GET /api/v1/health/liveness` (`/` & `/system/readiness` UI) |
+| **Relational Store** | PostgreSQL 16 (Alpine) | ACID Database Container (`FORCE ROW LEVEL SECURITY`) | `TCP/5432` (`postgres_data` / `postgres_data_prod`) | `pg_isready -U postgres -d frs_k2_prod` |
+| **Teacher Mobile App** | Flutter 3.47, Dart `>=3.3.0 <4.0.0`, Riverpod 2.6 | Android APK (SQLCipher v10, ML Kit + ONNXRuntime) | Dynamic backend target (`--dart-define` in dev) | Client connectivity probe & offline journal monitor |
 
 ---
 
 ## 2. Standard Service Lifecycle Operations
 
-### Starting the Production Stack
+### Starting the Stack
 ```bash
-# Launch persistent services with health dependencies
+# Production stack (PostgreSQL, Alembic migration gate, API, Vision Worker, Admin Web, Caddy TLS)
+docker compose -f docker-compose.prod.yml up -d
+
+# Local development stack
 docker compose up -d
 
-# Verify container liveness and container health status
-docker compose ps
+# Verify container liveness and health status
+docker compose -f docker-compose.prod.yml ps
 ```
 
 ### Checking Real-Time Logs
 ```bash
 # Stream API logs with correlation identifiers
-docker compose logs -f backend-api
+docker compose -f docker-compose.prod.yml logs -f backend-api
 
-# Stream vision worker ONNX inference telemetry
-docker compose logs -f vision-worker
+# Stream vision worker ONNX inference & retention purge telemetry
+docker compose -f docker-compose.prod.yml logs -f vision-worker
 ```
 
 ### Applying Database Schema Migrations
 ```bash
-# Execute backward-compatible Alembic upgrade
-docker compose exec backend-api alembic upgrade head
+# Execute backward-compatible Alembic upgrade (runs automatically in alembic-migration service)
+docker compose -f docker-compose.prod.yml exec backend-api alembic upgrade head
 ```
 
 ### Graceful Teardown
 ```bash
 # Gracefully signal SIGTERM and stop containers
-docker compose down
+docker compose -f docker-compose.prod.yml down
 ```
 
 ---
@@ -63,7 +66,7 @@ Use the PostgreSQL client tools on the recovery host. Set `BACKUP_ENCRYPTION_KEY
 archive="backups/frs_$(date -u +%Y%m%d_%H%M%SZ).k2bak"
 python scripts/database_backup_restore.py pg-backup --out "$archive"
 python scripts/database_backup_restore.py pg-verify --in "$archive"
-python scripts/database_backup_restore.py pg-restore --in "$archive"
+python scripts/database_backup_restore.py pg-restore --in "$archive" --target-db-url "$RESTORE_DATABASE_URL" --restore-privileges
 ```
 
 The restore command checks that the destination is empty and runs the archive in one PostgreSQL transaction. Compare its Alembic revision, attendance ledger totals and signed receipts with the backup manifest. Provision the restricted application roles and verify permissions before connecting an isolated API and worker. Record elapsed recovery time and the timestamp of the latest recovered transaction. A drill can run alongside the live application.
@@ -75,19 +78,16 @@ The restore command checks that the destination is empty and runs the archive in
 In the event of network disruption, sensor failure, or lighting anomalies:
 1. **Mobile Fallback:** Faculty opens the **Manual Roll-Call** screen (`manual_attendance_screen.dart`) directly from the mobile app.
 2. **Adjudication Sheet:** For ambiguous lookalikes or unrecognized sightings (`UNKNOWN`), faculty manually selects `PRESENT_CONFIRMED` or `ABSENT_CONFIRMED`.
-3. **Audit Anchorage:** All post-proposal modifications append an unalterable `ATTENDANCE_COMMITTED` event with `reason_code = FACULTY_FINAL_COMMIT` and a verified cryptographic SHA-256 receipt hash.
+3. **Audit Anchorage:** Initial commit appends an unalterable `ATTENDANCE_COMMITTED` event (`CommitReceipt` signed with `RECEIPT_SIGNING_KEY`). Post-commit modifications via `POST /api/v1/sessions/{session_id}/corrections` append `POST_COMMIT_OVERRIDE` / `APPEAL_PROCESSED` events and issue a chained successor `CommitReceipt` (`receipt_version`, `parent_receipt_id`).
 4. **Administrative Audit Review:** Administrative officers review overrides on the Next.js Admin Console via `/audit/logs`.
 
 ---
 
 ## 5. Model Weight Certification & Rotation Gates (Checklist Section 49)
 
-* **Face Detection Artifact:** `face_detection_yunet_2023mar.onnx` (G1 Certification Gate Approved).
-* **Face Embedding Artifact:** `face_recognition_sface_2021dec.onnx` (128-dimensional output, normalized $\|\mathbf{v}\|_2 = 1.0$).
-* **Gate Requirement:** Before deploying updated model weights, candidate ONNX binaries must pass the offline validation benchmark on the golden evaluation gallery with:
-  * False Match Rate (FMR) $\le 0.01\%$.
-  * False Non-Match Rate (FNMR) $\le 1.5\%$.
-  * Deterministic cosine similarity margin $\Delta s \ge 0.15$.
+* **Face Detection Artifact (Worker):** `face_detection_yunet_2023mar.onnx` (plus `scrfd_500m_kps.onnx` in enrollment/demo 512-D pipeline; mobile uses Google ML Kit).
+* **Face Embedding Artifacts:** `face_recognition_sface_2021dec.onnx` (`sface_128d_v1` default in worker), optional `kucet_frs_sface_finetuned.onnx` (when `USE_FINETUNED_MODEL=true` and `ModelArtifact` approved), and `mobilefacenet_w600k.onnx` (512-D ArcFace on mobile & demo). All outputs are L2-normalized.
+* **Gate Requirement:** Before deploying updated model weights (`ModelArtifact` + `PolicyVersion`), candidate ONNX binaries must match pinned SHA-256 digests and pass benchmark evaluation cleanly without unverified accuracy claims.
 
 ---
 

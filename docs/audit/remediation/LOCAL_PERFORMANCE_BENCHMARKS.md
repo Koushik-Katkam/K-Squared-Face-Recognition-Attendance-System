@@ -1,6 +1,8 @@
 # K^2 FRS Local Performance Benchmarks
 
-- **Branch**: `feat/v8-production-upgrade`
+> **V8 Local Benchmark Snapshot (`feat/v8-production-upgrade`):** CPU ONNX / NumPy / Rust benchmark measurements evaluated against local-only untracked `ICFD_Samples` fixtures (`main` @ `89d1476` preserves vectorized NumPy `search_exact_roster`).
+
+- **Snapshot Branch**: `feat/v8-production-upgrade`
 - **Environment**: Windows x86_64 host, Python 3.12, NumPy, ONNX Runtime CPU (`CPUExecutionProvider`), Rust `rustc` / `cargo 1.100.0` (isolated benchmark crate only)
 - **Constraint Compliance**: Zero synthetic/random accuracy claims; ONNX accuracy numbers measured exclusively against real images in `ICFD_Samples` (no fabricated recognition) and negative control blank frames.
 

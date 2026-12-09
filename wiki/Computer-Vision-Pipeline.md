@@ -1,27 +1,27 @@
 # Computer Vision Pipeline & Model Specifications
 
-The K² FRS vision pipeline extracts probabilistic candidate proposals from high-resolution classroom photographs while rejecting out-of-distribution faces, presentation attacks, and ambiguous sightings using real deep learning neural network inference.
+K² FRS uses real ONNX / OpenCV neural inference across both the server worker and the Flutter offline engine, enforcing strict SHA-256 weight verification (`STRICT_INFERENCE=1` fail-closed in backend adapters).
 
 ---
 
-## Inference Execution Pipeline
+## Backend Worker Pipeline (YuNet + SFace 128-D)
 
 ```mermaid
 flowchart TD
-    A["Classroom Image Frame<br/>(JPEG / PNG Sweep)"] --> B["EXIF Stripping & Dimension Validation<br/>(Pillow / NumPy)"]
+    A["Classroom Image Frame<br/>(JPEG / PNG Sweep)"] --> B["EXIF Stripping & Dimension Validation<br/>(IngressService / Pillow)"]
     B --> C["Face Detection & Bounding Box<br/>(OpenCV Zoo YuNet ONNX)"]
-    C --> D["5-Point Facial Landmark Localization<br/>(Left Eye, Right Eye, Nose Tip, Mouth Corners)"]
+    C --> D["5-Point Facial Landmark Localization"]
     D --> E["Affine Warp & 112x112 Crop Alignment"]
-    E --> F["Passive Anti-Spoofing (PAD) Check<br/>(Texture & Boundary Consistency)"]
+    E --> F["Passive Anti-Spoofing (PAD) Check"]
     F -->|Fail| F1["State: SECURITY_FAIL"]
-    F -->|Pass| G["Feature Embedder<br/>(OpenCV Zoo SFace ONNX)"]
-    G --> H["128-D Float32 Embedding<br/>(L2-Normalized: ||v|| = 1.0)"]
-    H --> I["Cosine Similarity Computation<br/>Against Frozen Roster pgvector"]
+    F -->|Pass| G["Feature Embedder<br/>(OpenCV Zoo SFace or Fine-Tuned SFace)"]
+    G --> H["128-D Float32 Embedding<br/>(L2-Normalized on S^127)"]
+    H --> I["Cosine Similarity Against<br/>Frozen Roster EnrollmentProfiles"]
 
-    I --> J{Confidence & Separation Analysis}
-    J -->|"s >= 0.363 & Margin >= 0.10"| K["State: CANDIDATE<br/>(Proposed Present)"]
-    J -->|"0.30 <= s < 0.363 OR Margin < 0.10"| L["State: REVIEW<br/>(Lookalike Ambiguity)"]
-    J -->|"s < 0.30"| M["State: UNKNOWN<br/>(Unregistered Sighting)"]
+    I --> J{"Threshold & Margin Evaluation<br/>(PolicyVersion: tau=0.363, margin=0.10)"}
+    J -->|"s >= 0.363 & margin >= 0.10"| K["State: CANDIDATE<br/>(Proposed Present)"]
+    J -->|"s >= 0.363 & margin < 0.10<br/>(or small-face review gate)"| L["State: REVIEW<br/>(Lookalike Ambiguity)"]
+    J -->|"s < 0.363"| M["State: UNKNOWN<br/>(BELOW_MATCH_THRESHOLD)"]
 
     style A fill:#f8fafc,stroke:#94a3b8
     style C fill:#eff6ff,stroke:#3b82f6
@@ -36,81 +36,28 @@ flowchart TD
 
 ## Model Specifications
 
-| Component | Architecture | Input Resolution | Parameter Count | ONNX Artifact Name | Approval Gate |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Face Detector** | YuNet (Fast & Accurate Micro Face Detector) | Dynamic ($320 \times 320$ to $640 \times 640$) | ~85,000 | `face_detection_yunet_2023mar.onnx` | G1 Gate (Approved) |
-| **Feature Embedder** | SFace (SphereFace 2 Lightweight ResNet) | $112 \times 112 \times 3$ | 4.1 Million | `face_recognition_sface_2021dec.onnx` | G1 Gate (Approved) |
+| Component | Architecture | Input Size | ONNX Artifact | Usage |
+| :--- | :--- | :--- | :--- | :--- |
+| **Worker Detector** | OpenCV Zoo YuNet (`cv2.FaceDetectorYN`) | Dynamic | `face_detection_yunet_2023mar.onnx` | Backend worker & enrollment queue (`DetectorAdapter`) |
+| **Worker Embedder** | OpenCV Zoo SFace (128-D) | $112 \times 112$ BGR | `face_recognition_sface_2021dec.onnx` | Default `sface_128d_v1` backend embeddings (`RecognizerAdapter`) |
+| **Fine-Tuned SFace (Optional)** | Domain-Calibrated SFace (128-D) | $112 \times 112$ | `kucet_frs_sface_finetuned.onnx` | Enabled when `USE_FINETUNED_MODEL=true` & `ModelArtifact` approved (`v1`–`v3`) |
+| **512-D Detector / Embedder** | SCRFD-500M + MobileFaceNet (512-D) | $112 \times 112$ RGB `[-1, 1]` | `scrfd_500m_kps.onnx`, `mobilefacenet_w600k.onnx` | Backend direct-enrollment / demo (`ArcFaceMobileNetRecognizer`) & mobile edge engine |
+| **Mobile Edge Detector** | Google ML Kit Face Detector | Preprocessed JPEG (max 1600px) | On-device ML Kit (`landmarks` + Euler Y) | `OnDeviceVisionService` + priority-ordered `deduplicateFaceIndices` |
 
 ---
 
-## Computer Vision Inference vs. Cryptographic SHA Checksums
+## Mobile Dual Fusion AI (`OnDeviceVisionService`)
 
-The computer vision subsystem strictly executes genuine neural network inference on raw pixel tensors:
-
-1. **Pixel-Level Neural Network Detection:** `cv2.FaceDetectorYN` accepts raw RGB pixel arrays and produces face coordinates, bounding boxes, and five landmark keypoints. If an uploaded image contains a wall, furniture, books, or any random non-human object, YuNet produces exactly 0 detections (`len(detections) == 0`). The pipeline never hallucinates students from non-face imagery.
-2. **Feature Embedding & Cosine Similarity:** `cv2.FaceRecognizerSF` maps aligned face crops into 128-dimensional continuous vectors on the unit hypersphere $\mathbb{S}^{127}$. It computes true angular cosine similarity against student profiles stored in Supabase PostgreSQL via the `pgvector` extension.
-3. **Role of Cryptographic SHA-256:** The pipeline computes SHA-256 hashes **exclusively for file and artifact integrity verification**:
-   * **Model Weights Gate:** The ONNX weight files (`face_detection_yunet_2023mar.onnx` and `face_recognition_sface_2021dec.onnx`) are validated against authoritative cryptographic hashes before loading into memory to guarantee weight tamper-resistance.
-   * **Frame Deduplication & Audit:** Uploaded classroom frames are tagged with their SHA-256 digest for immutable logging and audit trails.
-   * **Zero Image Hashing in Recognition:** SHA-256 is never used to match or identify student faces.
+The Flutter offline visualizer and standalone attendance engine support **5 selectable pipelines** (`fusion_dual`, `option_1`, `ml_kit_v1`, `option_3`, `finetuned_v2`):
+1. **Image Preprocessing & Detection Offload:** Isolate JPEG/EXIF baking (`maxDimension=1600`), ML Kit 5-point detection, and `deduplicateFaceIndices` priority deduplication.
+2. **Quality & Lighting Routing:** Computes Laplacian sharpness (`blurThreshold`), conditional low-light BT.601 luminance gamma lift ($\gamma = 0.65$), and extreme profile/size filtering.
+3. **Dual Fusion (`fusion_dual`, On-Device Only):** Runs **ArcFace 512-D** primary pass (`mobilefacenet_w600k.onnx`), offloads multi-template gallery scoring to worker isolates, escalates uncertain/low-sharpness candidates to **SFace 128-D** (`face_recognition_sface_2021dec.onnx`), and runs off-isolate 1-to-1 optimal assignment (`_assignFacesOffIsolate`) with Dual Consensus boost.
+4. **Teacher Recorrection & Negative Exclusions:** Persists adaptive pose templates (`standalone_template_bank`) and hard-negative stranger/false-match suppression vectors (`standalone_negative_exclusions`) in SQLCipher v10.
 
 ---
 
-## Mathematical Formulation & Decision Invariants
+## Execution Providers & Strict Integrity
 
-### 1. Vector Normalization
-Embeddings extracted by the SFace encoder are mapped to the 128-dimensional hypersphere $\mathbb{S}^{127}$:
-
-```math
-\mathbf{v} = \frac{f(\mathbf{x})}{\|f(\mathbf{x})\|_2}, \quad \text{such that } \|\mathbf{v}\|_2 = 1.0
-```
-
-### 2. Metric Comparison (Cosine Similarity)
-Because all vectors are normalized to unit length, cosine similarity evaluates as the dot product between query sighting $\mathbf{v}_q$ and reference student enrolled profile $\mathbf{v}_r$:
-
-```math
-s(\mathbf{v}_q, \mathbf{v}_r) = \mathbf{v}_q \cdot \mathbf{v}_r = \sum_{i=1}^{128} v_{q,i} \cdot v_{r,i}
-```
-
-### 3. Open-Set Rejection Threshold ($\tau = 0.363$)
-In university classrooms containing auditors, guests, or students from other departments, the system enforces open-set rejection:
-
-```math
-\text{Class}(\mathbf{v}_q) = \begin{cases}
-\text{Student } r^* & \text{if } s(\mathbf{v}_q, \mathbf{v}_{r^*}) \ge 0.363 \quad \text{and} \quad \Delta s \ge 0.10 \\
-\text{REVIEW} & \text{if } 0.30 \le s(\mathbf{v}_q, \mathbf{v}_{r^*}) < 0.363 \quad \text{or} \quad \Delta s < 0.10 \\
-\text{UNKNOWN} & \text{if } \max_{r} s(\mathbf{v}_q, \mathbf{v}_r) < 0.30
-\end{cases}
-```
-
-where $r^* = \arg\max_r s(\mathbf{v}_q, \mathbf{v}_r)$ and $\Delta s = s(\mathbf{v}_q, \mathbf{v}_{r^*}) - s(\mathbf{v}_q, \mathbf{v}_{r^{(2)}})$ represents the separation margin between top match and runner-up match.
-
-### 4. Lookalike Conflict Routing
-If two enrolled students have similarity scores within a small margin ($\Delta s < 0.10$), the system **never guesses**. The detection is routed to the `REVIEW` queue, prompting the instructor to visually confirm the student before finalizing attendance.
-
----
-
-## Hardware Execution & Fallback Hierarchy
-
-The vision worker process (`backend/app/worker/worker.py`) detects hardware acceleration capabilities upon container boot:
-
-```mermaid
-flowchart TD
-    A["Worker Initializing"] --> B{"NVIDIA GPU & CUDA Available?"}
-    B -->|Yes| C["Load CUDA Execution Provider<br/>TensorRT Acceleration"]
-    B -->|No| D["Check OpenVINO / ROCm"]
-    D -->|No| E["Fallback to CPU Execution Provider<br/>Optimized Multi-Threaded AVX2 / AVX-512"]
-    C --> F["Worker Ready (Job Polling Active)"]
-    E --> F
-
-    style C fill:#ecfdf5,stroke:#10b981
-    style E fill:#fffbeb,stroke:#f59e0b
-    style F fill:#eff6ff,stroke:#3b82f6
-```
-
-### Deterministic Test Mode
-In environments where pre-trained ONNX model files are not yet mounted (e.g. initial repository checkout or GitHub Actions CI runners), the pipeline switches to deterministic adapter mode:
-* Generates verifiable test proposal responses without crashing.
-* Preserves end-to-end integration across the API, Riverpod state machine, and Next.js console.
-* Allows all 14 backend automated test cases to run in under 4 seconds without GPU hardware.
-
+- Backend `RecognizerAdapter` and `ArcFaceMobileNetRecognizer` currently execute ONNXRuntime on **`CPUExecutionProvider`** (plus OpenCV CPU inference). CUDA GPUs are not required.
+- Both `DetectorAdapter` and `RecognizerAdapter` default to `STRICT_INFERENCE=1`, failing closed (`FileNotFoundError` / `ValueError`) rather than fabricating synthetic embeddings when ONNX weights are missing or unverified.
+- Backend test execution downloads verified weights via `python scripts/download_vision_models.py` (`333` backend test cases collected across 62 files).

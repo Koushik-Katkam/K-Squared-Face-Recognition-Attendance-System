@@ -1,5 +1,7 @@
 # 14 — Master Prioritized Remediation Plan
 
+> **Historical Point-in-Time Plan (V8 Audit Baseline):** Phase 0 (`P0-1`..`P0-6`), `P1-1`, `P1-4`, `P1-5`, `P2-1`..`P2-3` code and CI items are now **resolved on `main` (`89d1476`)**; only live VPS/TLS provisioning (`P1-3`), held-out classroom dataset evaluation (`P2-4`), and experimental R&D remain external. See [`MASTER_ENGINEERING_TRACKER.md`](remediation/MASTER_ENGINEERING_TRACKER.md) and [`V9_FULL_SPRINT_EVIDENCE.md`](remediation/V9_FULL_SPRINT_EVIDENCE.md).
+
 All effort estimates are **engineering estimates**, not schedule guarantees. Work is ordered strictly by dependency and production risk reduction.
 
 ---

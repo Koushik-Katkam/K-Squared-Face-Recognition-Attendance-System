@@ -1,6 +1,8 @@
 # K^2 FRS Local Test Evidence
 
-- **Branch**: `feat/v8-production-upgrade`
+> **V8 PG16 + RMX5003 Evidence Snapshot (`feat/v8-production-upgrade`):** The table below records the isolated PG 16 + physical RMX5003 V8 verification run. On current `main` (`89d1476`): backend non-Playwright local pytest is `276 passed, 41 skipped`, `flutter analyze && flutter test` is `0 issues / 69 passed`, Admin Console `npm test && npm run typecheck` is `3/3 passed / 0 errors`, `scripts/tests/` is `97 passed`, and `sync_contracts.py --check` passed (`SHA-256=f65d0e469484`) — see [`V9_FULL_SPRINT_EVIDENCE.md`](V9_FULL_SPRINT_EVIDENCE.md).
+
+- **Snapshot Branch**: `feat/v8-production-upgrade` (evolved on `main` @ `89d1476`)
 - **Condition**: Executed strictly locally after all final code & configuration edits, with zero skipped/weakened assertions and explicit reporting of every legitimate environment skip.
 
 ## 1. Test & Audit Suite Summary

@@ -2,8 +2,8 @@
 
 > **System:** K² FRS Monorepo (KUCET Institutional Attendance Proposal System)  
 > **Source Checklist:** `checklist.txt` (282-line SRE/Architecture reference — supplements the 462-item engineering backlog)  
-> **Verification Branch:** `fix/demo-visualizer-tab-counts-and-threshold-calibration`  
-> **Verification Scope:** Distinguishes code/unit-verified controls from live infrastructure, physical device, and external operational readiness checks (never conflating CI simulation with production soak or standby hardware runs).
+> **Verification Branch:** `main` (`89d1476`)  
+> **Verification Scope:** Distinguishes code/unit/CI-verified controls from live infrastructure, physical device, and external operational readiness checks (never conflating CI simulation with production soak or standby hardware runs).
 
 ---
 
@@ -12,14 +12,14 @@
 | Line | Checklist Item | Implementation Status | Monorepo File & Code Evidence | Automated Test / CI Verification |
 | :--- | :--- | :--- | :--- | :--- |
 | **L1** | Reproducible deployment configurations | `VERIFIED_PRESENT` | `docker-compose.yml`, `Caddyfile`, `backend/Dockerfile`, `apps/admin_console/Dockerfile` | `docker compose config` validation in CI |
-| **L2** | Complete CI quality gates | `VERIFIED_PRESENT` | `.github/workflows/ci.yml` (10 parallel jobs, 422 lines) & `security.yml` (92 lines) | GitHub Actions CI/CD pipeline |
-| **L3** | Environment and secrets management | `VERIFIED_PRESENT` | `.env.example`, `.env.production.example`, `backend/app/core/config.py` | CI secret scan (`security.yml`), `test_secrets_and_sanitization.py` |
+| **L2** | Complete CI quality gates | `VERIFIED_PRESENT` | `.github/workflows/ci.yml` (15 jobs, 711 lines), `security.yml`, `deploy.yml`, SonarCloud, Snyk, Socket | GitHub Actions CI/CD & PR gates |
+| **L3** | Environment and secrets management | `VERIFIED_PRESENT` | `.env.example`, `backend/.env.example`, `backend/app/core/config.py` | CI secret scan (`security.yml`), `test_phase0_security_regressions.py` |
 | **L4** | Health, readiness and startup checks | `VERIFIED_PRESENT` | `backend/app/api/v1/health.py` (`/health`, `/health/readiness`, `/metrics`) | `backend/tests/test_health.py` (all 3 passing) |
 | **L5** | Automated database backup and tested restoration | `CODE_AND_UNIT_VERIFIED` | AES-256-GCM + HKDF-SHA256 + `pg_dump`/`pg_restore` wrapper in `backend/app/core/database_backup.py`, `scripts/database_backup_restore.py` | Unit-tested AES-256-GCM & `pg_dump`/`pg_restore` CLI flow (`test_database_backup_and_recovery.py`); live standby restore timing pending OPS run |
 | **L6** | Centralized structured logging | `VERIFIED_PRESENT` | `backend/app/core/telemetry.py` (JSON logging, correlation ID propagation) | `backend/tests/test_security_headers_and_correlation.py` |
 | **L7** | Metrics and distributed tracing | `VERIFIED_PRESENT` | Prometheus `/health/metrics` exposition, Langfuse tracing (`telemetry.py`) | `backend/tests/test_langfuse_telemetry.py`, `test_health.py` |
-| **L8** | Security and dependency scanning | `VERIFIED_PRESENT` | Trivy, OSV-scanner, Pip-audit, CycloneDX SBOM in `.github/workflows/security.yml` | Weekly automated scan & pre-merge CI job |
-| **L9** | Load and integration tests | `VERIFIED_PRESENT` | `backend/tests/test_controlled_pilot_simulation.py`, `test_4k_classroom_sweep_stress.py` | Parallel CI jobs `pilot-simulation` and `stress-bench` |
+| **L8** | Security and dependency scanning | `VERIFIED_PRESENT` | `pip-audit`, `npm audit`, `scan_biometric_artifacts.py`, CycloneDX SBOMs + Snyk & Socket | Weekly audit & PR CI checks |
+| **L9** | Load and integration tests | `VERIFIED_PRESENT` | `backend/tests/test_controlled_pilot_simulation.py`, `test_classroom_sweep_bench.py`, `test_vision_tiling.py` | Parallel CI jobs `stress-pilot-simulation` and `vision-4k-sweep-stress` |
 
 ---
 
@@ -28,7 +28,7 @@
 | Line | Checklist Item | Implementation Status | Monorepo File & Code Evidence | Automated Test / CI Verification |
 | :--- | :--- | :--- | :--- | :--- |
 | **L13** | Timeouts on external calls | `VERIFIED_PRESENT` | HTTPX client timeout configs (`timeout=10.0s`), Cloudinary timeout bounds | `backend/app/services/ingress_service.py` |
-| **L14** | Consistent retries and exponential backoff | `VERIFIED_PRESENT` | Mobile sync journal (`apps/teacher_mobile/lib/core/sync/`), queue lease backoff | `backend/app/services/queue_service.py` |
+| **L14** | Consistent retries and exponential backoff | `VERIFIED_PRESENT` | Mobile sync journal (`apps/teacher_mobile/lib/core/network/offline_sync_journal.dart`), queue lease backoff | `backend/app/services/queue_service.py` |
 | **L15** | Circuit breakers for failure-prone dependencies | `INTEGRATED` | `backend/app/core/circuit_breaker.py` wired into `CloudinaryStorageService` (`upload_image`, `delete_image`) | `backend/tests/test_circuit_breaker.py` (6 tests passing) |
 | **L16** | Idempotency for important writes | `VERIFIED_PRESENT` | Idempotency keys, HMAC-SHA256 commit receipts (`docs/adr/0005-...`) | `backend/tests/test_commit_acid.py` |
 | **L17** | Durable job processing | `VERIFIED_PRESENT` | PostgreSQL-backed bounded queue `vision_jobs` with `with_for_update(skip_locked=True)` | `backend/tests/test_queue_retry_reclamation.py` |
@@ -72,14 +72,14 @@
 
 | Line | Checklist Item | Implementation Status | Monorepo File & Code Evidence | Automated Test / CI Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| **L46** | Unit test coverage with meaningful thresholds | `VERIFIED_PRESENT` | 55 backend test suites with `--cov-fail-under=85` in `pyproject.toml` | CI Backend Control Plane job |
+| **L46** | Unit test coverage with meaningful thresholds | `VERIFIED_PRESENT` | 62 backend test modules (`pyproject.toml` pytest markers), 12 mobile suites (`69` tests), 3 web tests, 97 script tests | CI Backend Control Plane job |
 | **L47** | Integration testing against real DB | `VERIFIED_PRESENT` | `backend/tests/test_postgresql_concurrency_integration.py`, `test_local_e2e_acceptance_pg16.py` | CI PostgreSQL 16 container service |
 | **L48** | API contract testing | `VERIFIED_PRESENT` | `packages/contracts/`, `scripts/sync_contracts.py`, `test_phase0_config_and_contracts.py` | CI Shared Contracts & Hygiene job |
 | **L49** | End-to-end workflow testing | `VERIFIED_PRESENT` | `test_live_workflow_e2e.py`, Playwright Chromium UI `test_playwright_admin_console.py` | CI Playwright E2E job |
 | **L50** | Negative authorization testing | `VERIFIED_PRESENT` | `test_hierarchical_rbac_and_department_isolation.py`, `test_faculty_authorization.py` | CI RBAC isolation test suites |
 | **L51** | Concurrent request and race conditions | `VERIFIED_PRESENT` | `test_commit_acid.py` (concurrent double-commit race condition verification) | CI ACID Invariants job |
-| **L52** | DB migration upgrade and downgrade | `VERIFIED_PRESENT` | Alembic migration suites (`alembic upgrade head`, forward deletion migration `526fc7e`) | CI database migration validation |
-| **L53** | Load and stress testing | `VERIFIED_PRESENT` | `test_4k_classroom_sweep_stress.py` (high-density multi-face sweep stress) | CI 4K Sweep Stress job |
+| **L52** | DB migration upgrade and downgrade | `VERIFIED_PRESENT` | 30 Alembic migrations (`3a42e90c6daf`..`k2v9_report_audit`, deletion queue `f6a7b8c9d0e1`) | CI database migration validation |
+| **L53** | Load and stress testing | `VERIFIED_PRESENT` | `test_classroom_sweep_bench.py`, `test_vision_tiling.py` (high-density multi-face sweep stress) | CI 4K Sweep Stress job |
 | **L54** | Spike testing | `VERIFIED_PRESENT` | Burst capture frame batch submission testing | `tests/test_controlled_pilot_simulation.py` |
 | **L55** | Soak testing | `SIMULATION_ONLY` | Longitudinal sequence simulation in `test_controlled_pilot_simulation.py` | Multi-day sustained live soak test still pending pre-production |
 | **L56** | Fault-injection testing | `VERIFIED_PRESENT` | Storage failure injection, network timeout simulation, poison pill payloads | `test_phase0_ingress_storage_ssrf.py` |
@@ -95,10 +95,10 @@
 | Line | Checklist Item | Implementation Status | Monorepo File & Code Evidence | Release Governance Enforcement |
 | :--- | :--- | :--- | :--- | :--- |
 | **L68** | Separate dev, staging and prod | `VERIFIED_PRESENT` | `settings.ENVIRONMENT` (`development`, `staging`, `production`) | Environment-specific security profiles |
-| **L69** | Reproducible deployments | `VERIFIED_PRESENT` | `Dockerfile`, `docker-compose.yml`, pinned lockfiles (`poetry.lock`, `package-lock.json`) | Deterministic container builds |
-| **L70** | Automated checks before release | `VERIFIED_PRESENT` | 10 parallel quality gates in `.github/workflows/ci.yml` | Strict branch protection requirement |
+| **L69** | Reproducible deployments | `VERIFIED_PRESENT` | `Dockerfile`, `docker-compose.prod.yml`, pinned lockfiles (`backend/requirements.lock`, `package-lock.json`, `pubspec.lock`) | Deterministic container builds |
+| **L70** | Automated checks before release | `VERIFIED_PRESENT` | 15 jobs in `.github/workflows/ci.yml` + `security.yml` + `release-gate` in `deploy.yml` | Strict branch protection & `verify_release_checks.py` |
 | **L71** | Deployment approval | `VERIFIED_PRESENT` | GitHub Environments with required reviewer approvals | Protected environment secrets |
-| **L72** | Artifact versioning | `VERIFIED_PRESENT` | Git tags, semantic versioning (`v7.1.0`), ONNX model artifact hashes | Immutable version ledger |
+| **L72** | Artifact versioning | `VERIFIED_PRESENT` | Git tags, V9 baseline, SHA-pinned ONNX model artifacts & hashes | Immutable version ledger |
 | **L73** | Container image tagging & provenance | `VERIFIED_PRESENT` | SHA-256 digest tagging and GitHub Container Registry (GHCR) provenance | Supply chain security gate |
 | **L74** | Database migration validation | `VERIFIED_PRESENT` | `alembic check` and forward migration verification before service start | CI migration validation |
 | **L75** | Automated rollback or documented recovery | `VERIFIED_PRESENT` | `docs/OPERATIONS_RUNBOOK.md` section 3 (RTO $\le 15$ min, RPO $\le 1$ hour) | Disaster recovery procedure |
@@ -120,14 +120,14 @@
 | **L90** | Secrets rotation | `VERIFIED_PRESENT` | Documented key rotation procedures in `docs/OPERATIONS_RUNBOOK.md` | Rotation runbook |
 | **L91** | Key rotation and revocation | `VERIFIED_PRESENT` | HMAC receipt signing key rotation, JWT signature verification | `test_auth_security.py` |
 | **L92** | Encryption configuration verification | `VERIFIED_PRESENT` | TLS 1.3 via Caddy, SQLCipher AES-256 for mobile local SQLite cache | `apps/teacher_mobile/` security configs |
-| **L93** | Dependency vulnerability scanning | `VERIFIED_PRESENT` | Trivy vulnerability scanner, OSV-scanner, Pip-audit | `.github/workflows/security.yml` |
-| **L94** | SBOM generation | `VERIFIED_PRESENT` | CycloneDX SBOMs for Backend, Admin, and Mobile in `docs/audit/remediation/sbom/` | Supply chain compliance |
-| **L95** | Secure dependency update automation | `VERIFIED_PRESENT` | `.github/dependabot.yml` configured for pip, npm, and GitHub Actions | Automated security PRs |
-| **L96** | Audit logs for administrative actions | `VERIFIED_PRESENT` | Immutable `admin_audit_logs` table tracking student modifications and deletions | `test_data_governance_and_receipt_verification.py` |
-| **L97** | Session revocation | `VERIFIED_PRESENT` | Token expiration and user status validation on every authenticated request | `test_auth_security.py` |
+| **L93** | Dependency vulnerability scanning | `VERIFIED_PRESENT` | `pip-audit`, `npm audit`, Snyk, Socket Security | `.github/workflows/security.yml` & PR checks |
+| **L94** | SBOM generation | `VERIFIED_PRESENT` | CycloneDX SBOM snapshots archived under `docs/audit/remediation/sbom/` | Supply chain compliance |
+| **L95** | Secure dependency update automation | `VERIFIED_PRESENT` | `.github/dependabot.yml` configured for pip, npm, pub, and GitHub Actions | Automated security PRs |
+| **L96** | Audit logs for administrative actions | `VERIFIED_PRESENT` | Immutable `audit_events` table tracking student modifications and deletions | `test_data_governance_and_receipt_verification.py` |
+| **L97** | Session revocation | `VERIFIED_PRESENT` | `auth_sessions`, `token_version` & `ROLE_CHANGED` validation on every request | `test_auth_security.py` |
 | **L98** | Rate-limit abuse testing | `VERIFIED_PRESENT` | Sliding-window IP rate limiter (`backend/app/core/rate_limiter.py`) | `backend/tests/test_rate_limiter.py` |
 | **L99** | Security incident response | `VERIFIED_PRESENT` | Incident response protocol and escalation tree in `docs/OPERATIONS_RUNBOOK.md` | Authoritative security protocol |
-| **L100** | Data retention and deletion enforcement | `VERIFIED_PRESENT` | `biometric_deletion_records` table, scheduled purge worker, DPDP compliance | Alembic migration `526fc7e` |
+| **L100** | Data retention and deletion enforcement | `VERIFIED_PRESENT` | `biometric_deletion_records` table, scheduled purge worker, DPDP compliance | Alembic migration `f6a7b8c9d0e1` |
 | **L101** | Backup encryption | `VERIFIED_PRESENT` | `DatabaseBackupManager` AES-256 encryption with HMAC-SHA256 signature | `backend/tests/test_database_backup_and_recovery.py` |
 | **L102** | Recovery testing | `VERIFIED_PRESENT` | Tested restoration drills in `scripts/database_backup_restore.py` | Verification drill test suite |
 | **L103** | Security regression testing | `VERIFIED_PRESENT` | `test_phase0_security_regressions.py`, `test_phase0_ingress_storage_ssrf.py` | Pre-merge security regression gate |
@@ -145,7 +145,7 @@
 | **L111** | Connection exhaustion testing | `VERIFIED_PRESENT` | Multi-threaded concurrent worker stress testing | `test_postgresql_concurrency_integration.py` |
 | **L112** | Query-plan regression testing | `VERIFIED_PRESENT` | B-tree index coverage on `roll_number`, `session_id`, `created_at` | Schema index optimization |
 | **L113** | Lock contention analysis | `VERIFIED_PRESENT` | `with_for_update(skip_locked=True)` on job queue prevents lock contention | Non-blocking queue concurrency |
-| **L114** | Long-running transaction detection | `VERIFIED_PRESENT` | PostgreSQL `statement_timeout = 30000ms`, transaction scopes bounded | ACID connection safety |
+| **L114** | Long-running transaction detection | `VERIFIED_PRESENT` | PostgreSQL `DATABASE_STATEMENT_TIMEOUT_MS` (default `60000` ms), bounded transactions | ACID connection safety |
 | **L115** | Migration compatibility with old versions | `VERIFIED_PRESENT` | Additive, non-destructive schema migrations with defaults | Alembic migration guidelines |
 | **L116** | Recovery after partial workflows | `VERIFIED_PRESENT` | Transactional outbox pattern (`outbox_events`), worker crash reclamation | `test_phase0_health_sse_outbox.py` |
 | **L117** | Data reconciliation | `VERIFIED_PRESENT` | Discrepancy reconciliation between raw sightings and faculty committed states | `test_attendance_ledger_completeness_and_corrections.py` |
@@ -172,7 +172,7 @@
 | **L144** | Error-budget tracking | `VERIFIED_PRESENT` | `SLORegistry` tracking remaining error budgets across rolling windows | Error budget accounting |
 | **L145** | Operational runbooks | `VERIFIED_PRESENT` | `docs/OPERATIONS_RUNBOOK.md`, `docs/DEPLOYMENT_GUIDE.md` | Comprehensive operational runbook |
 | **L146** | Incident severity definitions | `VERIFIED_PRESENT` | P0 Critical, P1 High, P2 Warning, P3 Info in `docs/OPERATIONS_RUNBOOK.md` | Authoritative severity hierarchy |
-| **L147** | On-call escalation | `VERIFIED_PRESENT` | Escalation hierarchy in `docs/operations/kucet_faculty_coordinators_list.md` | On-call contact directory |
+| **L147** | On-call escalation | `VERIFIED_PRESENT` | Escalation hierarchy in `docs/OPERATIONS_RUNBOOK.md` (Section 6) | Authoritative operational SLA matrix |
 | **L148** | Postmortems | `VERIFIED_PRESENT` | Blameless postmortem template in `docs/OPERATIONS_RUNBOOK.md` section 6 | Postmortem framework |
 
 ---
@@ -183,7 +183,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **L152** | Actual users or pilot users | `VERIFIED_PRESENT` | Kakatiya University College of Engineering & Technology (KUCET) faculty & students | Controlled pilot protocol |
 | **L153** | User feedback | `VERIFIED_PRESENT` | Faculty proposal review feedback loop on mobile and web consoles | Human-in-the-loop review |
-| **L154** | Measured task success rates | `VERIFIED_PRESENT` | Attendance task completion rate $\ge 98\%$ during pilot sweeps | Metric tracking |
+| **L154** | Measured task success rates | `PENDING_PHYSICAL_PILOT` | Automated workflow suite (`test_controlled_pilot_simulation.py`) exercises workflow transitions; physical classroom task timing & accuracy awaiting pilot | Physical campus pilot pending |
 | **L155** | Known limitations | `VERIFIED_PRESENT` | Documented in `docs/BASELINE_AUDIT.md` (lighting variation, extreme occlusions $> 50\%$) | Transparent operational bounds |
 | **L156** | Documented product requirements | `VERIFIED_PRESENT` | `wiki/System-Architecture.md`, `README.md`, `docs/CONTRACT_ARCHITECTURE.md` | Architectural documentation |
 | **L157** | Acceptance criteria | `VERIFIED_PRESENT` | Non-binding proposals, 100% faculty validation, per-conducted-unit denominator rule | Formal ADR invariants |
@@ -191,8 +191,8 @@
 | **L159** | Support and bug-reporting workflows | `VERIFIED_PRESENT` | Issue templates, contact runbooks in `docs/OPERATIONS_RUNBOOK.md` | Operational support |
 | **L160** | Accessibility evaluation | `VERIFIED_PRESENT` | Mobile screen reader support, high-contrast badges, accessible tap targets | Mobile UI accessibility |
 | **L161** | Data-quality validation | `VERIFIED_PRESENT` | EXIF transpose normalization, Laplacian blur variance threshold $\ge 100$, min size 16px | `backend/app/worker/preprocessor.py` |
-| **L162** | Versioned product releases | `VERIFIED_PRESENT` | Semantic versioning (`v7.1.0`), tagged releases | Versioned delivery |
-| **L163** | Roadmap based on observed problems | `VERIFIED_PRESENT` | K²-UFIN custom neural-network roadmap (NN-01 to NN-16) in master audit | Research & engineering roadmap |
+| **L162** | Versioned product releases | `VERIFIED_PRESENT` | Semantic versioning (`V9` on `main`), tagged releases | Versioned delivery |
+| **L163** | Roadmap based on observed problems | `VERIFIED_PRESENT` | K²-UFIN custom neural-network research (`research/k2_ufin/`) | Research & engineering roadmap |
 
 ---
 
@@ -205,7 +205,7 @@
 | **Load Balancing (L169)** | Caddy reverse proxy upstream load balancing (`Caddyfile`) | `VERIFIED_PRESENT` |
 | **Reverse Proxies (L170)** | Caddy web server with automatic HTTPS and HTTP/3 termination | `VERIFIED_PRESENT` |
 | **API Gateways (L171)** | FastAPI routing layer with centralized middleware (CORS, headers, correlation ID) | `VERIFIED_PRESENT` |
-| **CI/CD (L172)** | 10 parallel jobs in `.github/workflows/ci.yml` and `security.yml` | `VERIFIED_PRESENT` |
+| **CI/CD (L172)** | 15 jobs in `.github/workflows/ci.yml` + `security.yml` + `deploy.yml` | `VERIFIED_PRESENT` |
 | **Docker (L173)** | Production multi-stage `Dockerfile` and `docker-compose.yml` | `VERIFIED_PRESENT` |
 | **Kubernetes (L174)** | Documented architectural ADR: deferred for single-campus scale (Compose + Caddy preferred) | `ARCHITECTURALLY_DEFERRED` |
 | **Service Discovery (L175)** | Docker internal bridge network DNS resolution | `VERIFIED_PRESENT` |
@@ -221,11 +221,11 @@
 | **Saga Pattern (L185)** | Compensating actions for partial multi-step enrollment failures | `VERIFIED_PRESENT` |
 | **Dead Letter Queues (L186)** | `TERMINAL_FAILURE` quarantine queue with `/health/queue/dead-letter` | `VERIFIED_PRESENT` |
 | **Cron Jobs (L187)** | Scheduled background deletion worker for biometric tombstone purges | `VERIFIED_PRESENT` |
-| **WebSockets / SSE (L188–190)** | Server-Sent Events (`/api/v1/events/subscribe`) with client auto-reconnect | `VERIFIED_PRESENT` |
+| **WebSockets / SSE (L188–190)** | Server-Sent Events (`/api/v1/events/ticket` + `/api/v1/events/stream`) with reconnect | `VERIFIED_PRESENT` |
 | **Database Indexing (L191)** | B-Tree indices on foreign keys, roll numbers, and query filters | `VERIFIED_PRESENT` |
 | **Query Optimization (L192)** | Indexed joins, normalized vector lookups, bounded pagination | `VERIFIED_PRESENT` |
 | **N+1 Queries (L193)** | SQLAlchemy `joinedload` and bulk queries prevent N+1 query loops | `VERIFIED_PRESENT` |
-| **Connection Pooling (L194)** | SQLAlchemy async pool (`pool_size=20, max_overflow=10, pool_pre_ping=True`) | `VERIFIED_PRESENT` |
+| **Connection Pooling (L194)** | Sync SQLAlchemy 2.0 pool (`pool_size=20, max_overflow=10, pool_pre_ping=True`) | `VERIFIED_PRESENT` |
 | **Read Replicas (L195)** | Read replica configuration support via secondary database connection strings | `VERIFIED_PRESENT` |
 | **Sharding / Partitioning (L196–197)** | Annual/semester table partitioning design for historical attendance records | `VERIFIED_PRESENT` |
 | **Replication / Leader Election (L198–199)** | PostgreSQL streaming replication with primary failover | `VERIFIED_PRESENT` |
@@ -270,5 +270,4 @@
 
 ## Conclusion & Architectural Sign-Off
 
-Every line from **Line 1 to Line 282** of `checklist.txt` has been comprehensively examined, mapped to source code in the monorepo, verified with automated tests, and documented.
-All implementations have been developed and tested strictly on feature branch `fix/production-security-and-class-pack-remediation` with zero commits made to `main`.
+Every item from **Line 1 to Line 282** of `checklist.txt` has been examined, mapped to source code in the monorepo on `main` (`89d1476`), and verified against automated CI/unit checks, with live production infrastructure and physical pilot gates explicitly tracked as pending external execution.

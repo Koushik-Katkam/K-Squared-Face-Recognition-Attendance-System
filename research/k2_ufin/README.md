@@ -17,9 +17,9 @@ This directory contains the independent research implementation of **K²-UFIN**,
 ## Workflow & Step-by-Step Usage
 
 ### Step 1: Benchmark the Baseline Scoreboard
-Measure the current production baseline (YuNet + SFace) on the held-out classroom test set:
+Measure the current production baseline (YuNet + SFace) on a private held-out classroom test set directory:
 ```bash
-python scripts/benchmark_baseline_scoreboard.py --dataset research/kaggle_model_lab/data/heldout_kucet --output reports/evidence/baseline_scoreboard.json
+python scripts/benchmark_baseline_scoreboard.py --dataset /private/heldout_kucet --output reports/evidence/baseline_scoreboard.json
 ```
 
 This outputs:

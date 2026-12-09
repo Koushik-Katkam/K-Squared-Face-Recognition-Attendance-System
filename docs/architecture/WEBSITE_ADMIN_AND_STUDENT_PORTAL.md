@@ -6,93 +6,53 @@
 
 ## 1. Overview & Routing Architecture
 
-The Next.js web application (`apps/admin_console`) serves dual roles within the institutional infrastructure:
-1. **Public Student Enrollment Portal (`/`):** A responsive, mobile-first onboarding interface allowing enrolled students to register their details, capture or upload high-resolution biometric portraits, review data privacy disclosures, provide informed consent, and submit applications for verification.
-2. **Protected Institutional Admin Console (`/admin/*`):** An authenticated workspace for authorized faculty, department heads, and system administrators to monitor attendance operations, inspect pending biometric enrollment submissions, review photo quality, and approve or reject submissions.
+The Next.js 16.5 web application (`apps/admin_console`) provides institutional administration dashboards, student self-service & consent portals, enrollment review workflows, attendance reports, and pilot/demo tooling backed by an `HttpOnly` cookie BFF proxy (`/control-plane/[...segments]/route.ts`).
 
-### Routing Table
+### Primary Route Catalog (24 App Router `page.tsx` Routes)
 
 | Route | Access Level | Description |
-|---|---|---|
-| `/` | Public | Student enrollment application form with live camera capture & consent agreement |
-| `/login` | Public | Authentication portal with institutional role redirection |
-| `/admin` | Protected (`ADMIN`, `FACULTY`) | Institutional KPI dashboard, live system health, and quick actions |
-| `/admin/enrollment` | Protected (`ADMIN`, `FACULTY`) | Biometric verification queue, portrait inspection, and approval actions |
-| `/admin/login` | Public | Direct administrative login portal |
-| `/students` | Protected (`ADMIN`, `FACULTY`) | Live database-backed institutional student directory |
-| `/sessions` | Protected (`ADMIN`, `FACULTY`) | Attendance session monitoring and audits |
-| `/reports` | Protected (`ADMIN`, `FACULTY`) | Institutional attendance analytics and export |
-| `/settings` | Protected (`ADMIN`) | System configuration and security settings |
+| :--- | :--- | :--- |
+| `/` | Authenticated (`ADMIN` / `SUPER_ADMIN` / `SUB_ADMIN` / `FACULTY`) | Executive KPI dashboard (unauthenticated visitors redirect cleanly to `/enroll`) |
+| `/enroll`, `/enrollment` | Protected (`STUDENT` auth / Portal entry) | Mobile-first student biometric portal (`GET /student/me`, camera/file upload, `DPDP_ACT_2023_V1` consent) |
+| `/student`, `/student/login` | Public / `STUDENT` | Student portal home, attendance view, appeals, and student sign-in |
+| `/login`, `/login/account-code`, `/admin/login` | Public | Role-aware authentication, one-time account setup/recovery codes, MFA challenge support |
+| `/admin` | Protected (`SUPER_ADMIN`, `ADMIN`, `SUB_ADMIN`) | Institutional administration landing view |
+| `/admin/enrollment` | Protected (`SUPER_ADMIN`, `ADMIN`) | Biometric enrollment verification queue (`PENDING_REVIEW`, `APPROVED`, `RECAPTURE_REQUIRED`, `REJECTED`) |
+| `/admin/appeals` | Protected (`SUPER_ADMIN`, `ADMIN`, `FACULTY`) | Student attendance appeals adjudication workflow |
+| `/students` | Protected (`SUPER_ADMIN`, `ADMIN`) | Database-backed institutional student registry, lifecycle controls & CSV import |
+| `/academic/structure` | Protected (`SUPER_ADMIN`, `ADMIN`, `SUB_ADMIN`) | Departments, cohorts, academic years, terms, and subjects |
+| `/academic/offerings` | Protected (`SUPER_ADMIN`, `ADMIN`, `SUB_ADMIN`) | Course offerings, enrollments & faculty assignments |
+| `/academic/timetable` | Protected (`SUPER_ADMIN`, `ADMIN`, `SUB_ADMIN`, `FACULTY`) | Timetable slots, faculty substitutions & exceptions |
+| `/academic/joint-groups` | Protected (`SUPER_ADMIN`, `ADMIN`) | Authorized mixed/joint-class cohorts |
+| `/roster-preview` | Protected (`ADMIN`, `FACULTY`) | Live roster freeze & DPDP consent inspector |
+| `/reports/attendance` | Protected (`SUPER_ADMIN`, `ADMIN`, `FACULTY`) | Official per-conducted-unit attendance analytics & CSV/XLSX exports |
+| `/governance` | Protected (`SUPER_ADMIN`, `ADMIN`) | DPDP consent telemetry, ephemeral storage purge & `BiometricDeletionRecord` queue |
+| `/audit/logs` | Protected (`SUPER_ADMIN`, `ADMIN`) | Institutional audit trail browser (biometrics strictly redacted) |
+| `/system/readiness` | Protected (`SUPER_ADMIN`, `ADMIN`) | Runtime health, DB pool saturation, model registry approvals & DLQ inspection |
+| `/pilot`, `/demo` | Protected / Dev-gated | Pilot monitoring view and gated multi-model visualizer |
+| `/account` | Authenticated | Password update, TOTP MFA enrollment/recovery codes & active session revocation |
 
 ---
 
-## 2. Public Student Enrollment Portal (`/`)
+## 2. Student Biometric Onboarding (`/enroll` & `/student`)
 
-### 2.1 Interface & User Experience
-The public portal is engineered mobile-first to accommodate student submissions on smartphones as well as desktop browsers:
-- **Identity Fields:** Student Roll Number (institutional unique index), Legal First Name, Last Name, Official Email Address, and Academic Department.
-- **Biometric Photo Ingestion:**
-  - Integrated HTML5 camera capture via `MediaDevices.getUserMedia()` with front-facing camera selection (`facingMode: "user"`).
-  - Drag-and-drop or file picker for existing high-resolution portrait files (`image/jpeg`, `image/png`).
-  - Real-time client-side preview with retake and remove controls.
-- **Biometric Notice & Informed Consent:**
-  - Clear disclosure regarding face recognition usage for attendance, feature vector extraction, 128-D embedding storage, and data retention policies.
-  - Required checkbox acceptance linked to consent policy version `2026.1-v1`.
-- **Submission Feedback:**
-  - Async state machine (`idle` -> `submitting` -> `success` / `error`).
-  - Upon submission, displays tracking UUID, roll number, and status (`PENDING`).
-  - Explicit error handling displaying server-side validation issues (e.g. roll number already registered, no face detected in image, image corrupted).
-
-### 2.2 Security & Data Hygiene
-- **Client-Side Validation:** Enforces non-empty fields, email regex format, and file size limits before transmission.
-- **Transport Security:** Submissions are transmitted via multipart `FormData` over TLS to `POST /api/v1/enrollment/submit`.
-- **No Client-Side Secrets:** The public portal utilizes no privileged API keys; all public actions communicate strictly with the open submit endpoint.
+- Pre-populates authenticated student identity (`roll_number`, `full_name`, `institutional_email`, `department_code`, `academic_year`) from `GET /student/me`.
+- Captures portrait via HTML5 `MediaDevices.getUserMedia()` (`facingMode: "user"`) or JPEG/PNG upload, displays preview, requires explicit checkbox acceptance of **`DPDP_ACT_2023_V1`** consent policy, and submits `FormData` to `POST /api/v1/enrollment/submit`.
+- Tracks statuses: `PENDING_REVIEW`, `APPROVED`, `RECAPTURE_REQUIRED`, `REJECTED`, and `WITHDRAWN`.
 
 ---
 
-## 3. Protected Institutional Admin Console (`/admin`)
+## 3. Authentication & Cookie-Backed BFF (`/control-plane/[...segments]`)
 
-### 3.1 Authentication & Session Management
-- **Token Mechanism:** Administrative endpoints require JSON Web Tokens (JWT) signed by the backend using HMAC-SHA256.
-- **Client Storage:** Tokens and active user role profiles are persisted securely in `localStorage` under keys `auth_token` and `user_role`.
-- **Route Protection:** `AppShell` and page components evaluate token existence and expiration; unauthorized requests redirect to `/admin/login`.
-- **Session Expiration:** Expired tokens trigger automatic redirection to the login screen with a session timeout notification.
-
-### 3.2 Live Institutional Dashboard (`/admin`)
-Unlike legacy demo prototypes, the dashboard communicates directly with backend database queries via `GET /api/v1/enrollment/dashboard-stats` and `/api/v1/health/readiness`:
-- **Total Registered Students:** Count of active students in `students` table.
-- **Pending Review Queue:** Live count of submissions in `enrollment_submissions` with `status = 'PENDING'`.
-- **Approved Profiles:** Count of approved student enrollment submissions.
-- **Active Offerings:** Count of academic subject offerings currently conducting sessions.
-- **System Health Status:** Live readiness status querying physical ONNX model availability on disk and database connection status.
+- Browser requests never store raw bearer JWT tokens in `localStorage`.
+- Sign-in posts credentials through the Next.js server handler (`app/control-plane/[...segments]/route.ts`), which stores the JWT inside an **`HttpOnly`, `SameSite=Lax` cookie (`frs_web_session`)** and attaches `Authorization: Bearer ...` server-side when forwarding to the FastAPI backend.
+- `apps/admin_console/lib/session.ts` persists only non-secret user display metadata (`kucet_frs_auth_user`), purges any legacy token keys, and broadcasts cross-component sign-out via `window.dispatchEvent(new Event("frs:admin:logout"))`.
 
 ---
 
-## 4. Biometric Verification Queue (`/admin/enrollment`)
+## 4. Biometric Verification Queue (`/admin/enrollment`) & Directory (`/students`)
 
-```
-+---------------------------------------------------------------------------------------+
-|  Pending Review (5)   |   Approved (142)   |   Recapture Required (3)   |   Rejected (1)  |
-+---------------------------------------------------------------------------------------+
-| [Photo]  Roll No: 23CSE042                                                            |
-|          Name: Priya Patel                                                            |
-|          Department: Computer Science & Engineering                                   |
-|          Submitted: 10 Nov 2026, 08:30 IST                                            |
-|          Consent: Verified (v2026.1-v1)                                               |
-|                                                                                       |
-|  [ ✓ Approve & Enroll ]    [ ⟳ Request Recapture ]    [ ✕ Reject Submission ]         |
-+---------------------------------------------------------------------------------------+
-```
-
-### 4.1 Queue Features
-- **Status Filter Tabs:** Switch between `PENDING`, `APPROVED`, `RECAPTURE_REQUIRED`, and `REJECTED`.
-- **Authenticated Photo Streaming:** Student photos are fetched dynamically via `GET /api/v1/enrollment/submissions/{id}/photo` using `Authorization: Bearer <token>`, preventing unauthorized public photo harvesting.
-- **Review Actions:**
-  - **Approve:** Invokes `POST /api/v1/enrollment/submissions/{id}/approve`. Triggers synchronous YOLOv8n-Face landmark alignment, SFace feature extraction, L2-normalization, and upserts into `students` and `student_embeddings`.
-  - **Request Recapture:** Invokes `POST /api/v1/enrollment/submissions/{id}/recapture` with review notes (e.g., "Image too blurry, please retake in well-lit area").
-  - **Reject:** Invokes `POST /api/v1/enrollment/submissions/{id}/reject` with rationale (e.g., "Photograph contains multiple individuals").
-
----
-
-## 5. Directory Verification (`/students`)
-The student directory (`apps/admin_console/app/students/page.tsx`) queries `GET /api/v1/academic/students` with authorization headers. All hardcoded mock student lists (`mockStudents`) have been removed; the table renders live records from PostgreSQL or displays an empty state when no students have been enrolled.
+- Filter tabs track `PENDING_REVIEW`, `APPROVED`, `RECAPTURE_REQUIRED`, and `REJECTED` submissions.
+- Photos stream securely through the BFF via `GET /api/v1/enrollment/submissions/{id}/photo` (`Cache-Control: private`).
+- **Approve** (`POST /submissions/{id}/approve`) runs **YuNet (`DetectorAdapter`)** + SFace 128-D extraction and stores templates in **`enrollment_profiles`**.
+- **Student Directory (`/students`)** is restricted in `sidebar.tsx` to `SUPER_ADMIN` and `ADMIN`, querying live `GET /api/v1/academic/students` records.

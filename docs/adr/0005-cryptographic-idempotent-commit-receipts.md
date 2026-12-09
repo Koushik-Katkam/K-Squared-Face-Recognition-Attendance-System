@@ -1,7 +1,7 @@
 # ADR 0005: Cryptographic Idempotent Commit Receipts
 
 ## Status
-Accepted
+Accepted *(Implementation Note: `CommitService` signs canonical JSON receipt payloads using **HMAC-SHA256** (`RECEIPT_SIGNING_KEY`, plus legacy verification fallback) with `decisions_digest` integrity verification and chained `receipt_version > 1` receipts across post-commit corrections, strengthening the initial raw SHA-256 sketch below.)*
 
 ## Context
 Mobile clients operating in university classroom environments encounter intermittent Wi-Fi or cellular connectivity. A network drop during attendance finalization could prompt the instructor to press "Confirm Commit" repeatedly. Without robust idempotency and transactional integrity, duplicate ledger rows could be inserted, double-crediting conducted units or distorting analytical aggregations.

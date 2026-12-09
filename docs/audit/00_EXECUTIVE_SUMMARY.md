@@ -1,5 +1,7 @@
 # 00 — Executive Summary: K² FRS Comprehensive Engineering Audit
 
+> **Historical Point-in-Time Snapshot (`8249a44`, 2026-11-28):** This report captures the pre-remediation V8 audit baseline. All code-level P0/P1 findings from this audit (`SEC-01`..`SEC-06`, `ARC-01`..`ARC-02`, `DOC-01`, `NEXTJS-ADVISORY`, `PG-CONCURRENCY`) have since been resolved and landed on `main` (`89d1476`). See [`V9_FULL_SPRINT_EVIDENCE.md`](remediation/V9_FULL_SPRINT_EVIDENCE.md) and [`16_PRODUCTION_ACCEPTANCE_CHECKLIST.md`](16_PRODUCTION_ACCEPTANCE_CHECKLIST.md) for current release status.
+
 - **Project**: K² Face Recognition Attendance System (K² FRS)
 - **Target Institution**: Kakatiya University College of Engineering and Technology (KUCET)
 - **Audited Branch**: `feat/v8-production-upgrade`
