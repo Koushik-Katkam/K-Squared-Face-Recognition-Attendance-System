@@ -18,6 +18,7 @@ desktop.ini
 roadmap.md
 K-Squared-FRS-Forensic-Audit-and-Release-Roadmap.md
 pdf.pdf
+*.pdf
 
 # Environment Variables & Secrets (Keep .env.example)
 .env
