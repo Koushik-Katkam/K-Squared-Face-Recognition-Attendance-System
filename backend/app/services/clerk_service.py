@@ -15,7 +15,7 @@ from urllib.parse import quote
 import httpx
 
 from app.core.config import settings
-from app.core.errors import AuthenticationError, BusinessRuleViolationError
+from app.core.errors import AuthenticationError, BusinessRuleViolationError, UpstreamServiceError
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ class ClerkService:
             ) as stream_resp:
                 encoding = (stream_resp.headers.get("content-encoding") or "").strip().lower()
                 if encoding and encoding != "identity":
-                    raise AuthenticationError(
+                    raise UpstreamServiceError(
                         "Rejected compressed upstream Clerk response.",
                         reason_code="CLERK_UNSAFE_RESPONSE",
                     )
@@ -88,7 +88,7 @@ class ClerkService:
                 for chunk in stream_resp.iter_raw():
                     total += len(chunk)
                     if total > _MAX_CLERK_RESPONSE_BYTES:
-                        raise AuthenticationError(
+                        raise UpstreamServiceError(
                             "Clerk upstream response exceeded safe memory limit.",
                             reason_code="CLERK_RESPONSE_TOO_LARGE",
                         )
@@ -101,11 +101,14 @@ class ClerkService:
                 )
 
     @staticmethod
-    def _json_or_default(resp: httpx.Response, default: Any) -> Any:
+    def _parse_json(resp: httpx.Response) -> Any:
         try:
             return json.loads(resp.content.decode("utf-8"))
-        except Exception:
-            return default
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise UpstreamServiceError(
+                "Received malformed JSON payload from Clerk upstream service.",
+                reason_code="CLERK_INVALID_RESPONSE",
+            ) from exc
 
     @staticmethod
     def is_configured() -> bool:
@@ -148,7 +151,13 @@ class ClerkService:
                 "Clerk account verification rejected by provider.",
                 reason_code="CLERK_UPSTREAM_ERROR",
             )
-        return cls._json_or_default(resp, {})
+        payload = cls._parse_json(resp)
+        if not isinstance(payload, dict):
+            raise UpstreamServiceError(
+                "Unexpected Clerk user profile payload shape.",
+                reason_code="CLERK_INVALID_RESPONSE",
+            )
+        return payload
 
     @classmethod
     def find_clerk_user_by_email(cls, email: str) -> Optional[Dict[str, Any]]:
@@ -160,12 +169,17 @@ class ClerkService:
                 "/users",
                 params={"email_address[]": email.strip().lower(), "limit": 5},
             )
-            if resp.status_code == 200:
-                users = cls._json_or_default(resp, [])
-                if isinstance(users, list) and users:
-                    return users[0]
         except httpx.HTTPError as exc:
             logger.warning("Clerk user lookup failed for email lookup: %s", exc)
+            return None
+        if resp.status_code == 200:
+            users = cls._parse_json(resp)
+            if isinstance(users, list):
+                return users[0] if users else None
+            raise UpstreamServiceError(
+                "Unexpected Clerk user lookup payload shape.",
+                reason_code="CLERK_INVALID_RESPONSE",
+            )
         return None
 
     @classmethod
@@ -174,12 +188,17 @@ class ClerkService:
             return []
         try:
             resp = cls._request("GET", "/users", params={"limit": limit})
-            if resp.status_code == 200:
-                data = cls._json_or_default(resp, [])
-                if isinstance(data, list):
-                    return data
         except httpx.HTTPError as exc:
             logger.warning("Clerk list_users unavailable: %s", exc)
+            return []
+        if resp.status_code == 200:
+            data = cls._parse_json(resp)
+            if isinstance(data, list):
+                return data
+            raise UpstreamServiceError(
+                "Unexpected Clerk user directory payload shape.",
+                reason_code="CLERK_INVALID_RESPONSE",
+            )
         return []
 
     @classmethod
@@ -188,12 +207,17 @@ class ClerkService:
             return []
         try:
             resp = cls._request("GET", "/invitations", params={"limit": limit, "status": "pending"})
-            if resp.status_code == 200:
-                data = cls._json_or_default(resp, [])
-                if isinstance(data, list):
-                    return data
         except httpx.HTTPError as exc:
             logger.warning("Clerk list_invitations unavailable: %s", exc)
+            return []
+        if resp.status_code == 200:
+            data = cls._parse_json(resp)
+            if isinstance(data, list):
+                return data
+            raise UpstreamServiceError(
+                "Unexpected Clerk invitations payload shape.",
+                reason_code="CLERK_INVALID_RESPONSE",
+            )
         return []
 
     @classmethod
@@ -236,7 +260,7 @@ class ClerkService:
                 },
             )
             if resp.status_code in (200, 201):
-                inv = cls._json_or_default(resp, {})
+                inv = cls._parse_json(resp)
                 return {
                     "status": "INVITED",
                     "clerk_user_id": None,

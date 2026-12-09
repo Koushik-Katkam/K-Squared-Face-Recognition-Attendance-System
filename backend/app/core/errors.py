@@ -120,3 +120,14 @@ class BusinessRuleViolationError(AppBaseException):
             details=details,
         )
 
+
+class UpstreamServiceError(AppBaseException):
+    def __init__(self, message: str, reason_code: str = "UPSTREAM_SERVICE_ERROR", details: Optional[Dict[str, Any]] = None):
+        super().__init__(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            code="UPSTREAM_SERVICE_ERROR",
+            message=message,
+            reason_code=reason_code,
+            details=details,
+        )
+

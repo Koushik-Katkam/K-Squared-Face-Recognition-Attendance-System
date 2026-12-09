@@ -392,12 +392,23 @@ class DemoService:
             Image.MAX_IMAGE_PIXELS = _MAX_DEMO_IMAGE_PIXELS
             pil_raw = Image.open(io.BytesIO(image_bytes))
             w_raw, h_raw = pil_raw.size
-            if w_raw <= 0 or h_raw <= 0 or (w_raw * h_raw) > _MAX_DEMO_IMAGE_PIXELS:
-                raise ValueError(f"Image dimensions ({w_raw}x{h_raw}) exceed safe pixel limit.")
+        except Image.DecompressionBombError as exc:
+            raise ValueError("Image exceeds safe pixel limit; please resize before uploading.") from exc
+        except Exception as exc:
+            raise ValueError(f"Uploaded file is not a valid decoded image: {exc}") from exc
+
+        if w_raw <= 0 or h_raw <= 0 or (w_raw * h_raw) > _MAX_DEMO_IMAGE_PIXELS:
+            raise ValueError(
+                f"Image dimensions ({w_raw}x{h_raw}) exceed safe pixel limit; please resize before uploading."
+            )
+
+        try:
             pil_raw.verify()
             image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
             # Crucial: normalize EXIF rotation so bounding boxes align exactly with upright displays
             image = ImageOps.exif_transpose(image)
+        except Image.DecompressionBombError as exc:
+            raise ValueError("Image exceeds safe pixel limit; please resize before uploading.") from exc
         except Exception as exc:
             raise ValueError(f"Uploaded file is not a valid decoded image: {exc}") from exc
 
