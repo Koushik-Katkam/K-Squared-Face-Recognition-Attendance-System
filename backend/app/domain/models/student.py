@@ -191,7 +191,6 @@ class BiometricDeletionRecord(Base):
     __table_args__ = (
         CheckConstraint("student_id IS NOT NULL OR target_type = 'RAW_FRAME'", name="ck_del_student_or_frame"),
         Index("idx_biometric_del_status_attempt", "status", "attempt_count"),
-        Index("idx_biometric_del_student", "student_id"),
     )
 
 
