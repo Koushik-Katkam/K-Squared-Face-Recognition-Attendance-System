@@ -14,6 +14,8 @@ import numpy as np
 import cv2
 from PIL import Image
 
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
 logger = logging.getLogger("app.worker")
 from sqlalchemy import select, func
 from sqlalchemy.exc import SQLAlchemyError

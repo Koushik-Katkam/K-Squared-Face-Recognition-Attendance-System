@@ -18,6 +18,10 @@ class Base(DeclarativeBase):
 # Connection pool configuration depends on target dialect
 def build_engine(database_url: str, **custom_kwargs):
     """Builds a SQLAlchemy engine with dialect-specific pooling configuration."""
+    if database_url.startswith("postgres://"):
+        database_url = "postgresql+psycopg2://" + database_url[len("postgres://"):]
+    elif database_url.startswith("postgresql://"):
+        database_url = "postgresql+psycopg2://" + database_url[len("postgresql://"):]
     kwargs = {"echo": settings.DEBUG}
     url = make_url(database_url)
     if url.get_backend_name() == "sqlite":

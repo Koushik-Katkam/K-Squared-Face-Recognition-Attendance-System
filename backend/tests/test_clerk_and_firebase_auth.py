@@ -213,3 +213,97 @@ def test_firebase_student_signup_matches_email_or_roll_number(auth_client):
     }
     denied = client.post("/api/v1/auth/firebase/signup", json={"id_token": "fb-hijack", "roll_number": "24567T0002"})
     assert denied.status_code == 403
+
+
+def test_clerk_identifier_validation_blocks_path_traversal(auth_client):
+    from app.core.errors import BusinessRuleViolationError
+
+    client, _, monkeypatch = auth_client
+    monkeypatch.setattr(settings, "CLERK_SECRET_KEY", "clerk-secret-fixture-for-validation")
+    super_tok = client.post("/api/v1/auth/login", json={"email": "principal@kucet.ac.in", "password": "SuperAdminSecretPass123!"}).json()["data"]["access_token"]
+
+    # Direct service boundary must reject traversal / special chars before any HTTP call
+    for bad_id in ("../users/abc", "inv_123/../../x", "inv_123?admin=true", "inv%2f123"):
+        with pytest.raises(BusinessRuleViolationError):
+            ClerkService.revoke_invitation(bad_id)
+        with pytest.raises(BusinessRuleViolationError):
+            ClerkService.get_clerk_user(bad_id)
+
+    # HTTP route must reject invalid invitation IDs at FastAPI validation
+    bad_resp = client.delete(
+        "/api/v1/auth/clerk/invitations/inv..evil",
+        headers={"Authorization": f"Bearer {super_tok}"},
+    )
+    assert bad_resp.status_code == 422
+
+
+def test_clerk_upstream_guards_return_502_and_fail_closed_on_malformed_json(monkeypatch):
+    import httpx
+    from contextlib import contextmanager
+    from app.core.errors import UpstreamServiceError
+
+    monkeypatch.setattr(settings, "CLERK_SECRET_KEY", "clerk-secret-fixture-for-validation")
+
+    class _FakeStreamResp:
+        def __init__(self, status_code=200, headers=None, chunks=None):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self._chunks = chunks or [b"[]"]
+            self.request = httpx.Request("GET", "https://api.clerk.com/v1/users")
+
+        def iter_raw(self):
+            return iter(self._chunks)
+
+    def _patch_client(resp_obj):
+        class _FakeClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            @contextmanager
+            def stream(self, *args, **kwargs):
+                yield resp_obj
+
+        monkeypatch.setattr(httpx, "Client", _FakeClient)
+
+    # 1. Compressed response must raise 502 (not 401 session expiration)
+    _patch_client(_FakeStreamResp(headers={"content-encoding": "gzip"}))
+    with pytest.raises(UpstreamServiceError) as exc_gzip:
+        ClerkService._request("GET", "/users")
+    assert exc_gzip.value.status_code == 502
+
+    # 2. Oversized response (> 2 MiB) must raise 502 (not 401)
+    _patch_client(_FakeStreamResp(chunks=[b"x" * (2 * 1024 * 1024 + 1)]))
+    with pytest.raises(UpstreamServiceError) as exc_big:
+        ClerkService._request("GET", "/users")
+    assert exc_big.value.status_code == 502
+
+    # 3. Malformed JSON must raise 502 rather than returning an empty lookup
+    _patch_client(_FakeStreamResp(chunks=[b"{bad json"]))
+    with pytest.raises(UpstreamServiceError) as exc_json:
+        ClerkService.find_clerk_user_by_email("faculty@kucet.ac.in")
+    assert exc_json.value.status_code == 502
+
+    # 4. Valid empty array still cleanly signals absent account
+    _patch_client(_FakeStreamResp(chunks=[b"[]"]))
+    assert ClerkService.find_clerk_user_by_email("absent@kucet.ac.in") is None
+
+
+def test_demo_service_preserves_pixel_limit_error_message(monkeypatch):
+    import io
+    from PIL import Image
+    from app.services import demo_service as ds_mod
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(10, 20, 30)).save(buf, format="JPEG")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS)
+    monkeypatch.setattr(ds_mod, "_MAX_DEMO_IMAGE_PIXELS", 1000)
+    with pytest.raises(ValueError, match=r"exceeds? safe pixel limit; please resize"):
+        ds_mod.DemoService.analyze_demo_photo(image_bytes=buf.getvalue())
+
+

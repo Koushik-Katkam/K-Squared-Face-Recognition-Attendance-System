@@ -72,9 +72,15 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
           ElevatedButton(
             onPressed: () async {
               if (codeCtrl.text.trim().isEmpty || nameCtrl.text.trim().isEmpty) return;
-              await ref.read(apiProvider).createDepartment(code: codeCtrl.text, name: nameCtrl.text);
-              if (ctx.mounted) Navigator.pop(ctx);
-              await _loadCampusData();
+              final messenger = ScaffoldMessenger.of(context);
+              try {
+                await ref.read(apiProvider).createDepartment(code: codeCtrl.text, name: nameCtrl.text);
+                if (ctx.mounted) Navigator.pop(ctx);
+                await _loadCampusData();
+              } catch (e) {
+                if (!mounted) return;
+                messenger.showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.errorRed));
+              }
             },
             style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryNavy, foregroundColor: Colors.white),
             child: const Text('Create'),
@@ -166,15 +172,27 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
                     IconButton(
                       icon: const Icon(Icons.check_circle, color: AppTheme.statusMatched),
                       onPressed: () async {
-                        await ref.read(apiProvider).reviewEnrollmentSubmission(submissionId: s['id'].toString(), decision: 'approve');
-                        await _loadCampusData();
+                        final messenger = ScaffoldMessenger.of(context);
+                        try {
+                          await ref.read(apiProvider).reviewEnrollmentSubmission(submissionId: s['id'].toString(), decision: 'approve');
+                          await _loadCampusData();
+                        } catch (e) {
+                          if (!mounted) return;
+                          messenger.showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.errorRed));
+                        }
                       },
                     ),
                     IconButton(
                       icon: const Icon(Icons.cancel, color: AppTheme.errorRed),
                       onPressed: () async {
-                        await ref.read(apiProvider).reviewEnrollmentSubmission(submissionId: s['id'].toString(), decision: 'reject', reason: 'Rejected by Super Admin');
-                        await _loadCampusData();
+                        final messenger = ScaffoldMessenger.of(context);
+                        try {
+                          await ref.read(apiProvider).reviewEnrollmentSubmission(submissionId: s['id'].toString(), decision: 'reject', reason: 'Rejected by Super Admin');
+                          await _loadCampusData();
+                        } catch (e) {
+                          if (!mounted) return;
+                          messenger.showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.errorRed));
+                        }
                       },
                     ),
                   ],

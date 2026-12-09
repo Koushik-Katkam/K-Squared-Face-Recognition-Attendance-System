@@ -5,10 +5,12 @@ K² FRS — Authentication Endpoints.
 import hashlib
 import hmac
 
+from typing import Annotated
+
 from fastapi.responses import JSONResponse
 from pydantic import EmailStr
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
 from sqlalchemy.orm import Session
 from app.api.dependencies import get_current_account, get_correlation_id, require_roles
 from app.core.config import settings
@@ -148,7 +150,7 @@ def provision_clerk_user(
 
 @router.delete("/clerk/invitations/{invitation_id}", response_model=ResponseEnvelope[dict])
 def revoke_clerk_invitation(
-    invitation_id: str,
+    invitation_id: Annotated[str, Path(min_length=3, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")],
     current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
     correlation_id: str = Depends(get_correlation_id),
 ):

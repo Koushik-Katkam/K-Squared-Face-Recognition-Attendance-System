@@ -49,6 +49,10 @@ async def run_async_migrations() -> None:
     url = get_url()
     if not ("asyncpg" in url or "aiosqlite" in url):
         from sqlalchemy import create_engine
+        if url.startswith("postgres://"):
+            url = "postgresql+psycopg2://" + url[len("postgres://"):]
+        elif url.startswith("postgresql://"):
+            url = "postgresql+psycopg2://" + url[len("postgresql://"):]
         connectable = create_engine(url, poolclass=pool.NullPool)
         with connectable.connect() as connection:
             do_run_migrations(connection)

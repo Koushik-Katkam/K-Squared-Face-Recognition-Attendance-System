@@ -125,12 +125,13 @@ def test_live_postgresql_pg_dump_and_restore_drill(tmp_path: Path):
         pytest.skip("PostgreSQL client tools unavailable on host PATH")
 
     clean_url = pg_url.replace("postgresql+psycopg2://", "postgresql://")
+    sa_url = clean_url.replace("postgresql://", "postgresql+psycopg2://", 1)
     parsed = urlparse(clean_url)
     restore_db_name = f"k2_restore_drill_{uuid4().hex}"
     admin_url = parsed._replace(path="/postgres").geturl()
     target_url = parsed._replace(path=f"/{restore_db_name}").geturl()
     department_id = str(uuid4())
-    source = create_engine(clean_url)
+    source = create_engine(sa_url)
 
     # Ensure disposable target database exists cleanly
     conn_admin = psycopg2.connect(admin_url)

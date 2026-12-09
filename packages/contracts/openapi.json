@@ -653,6 +653,9 @@
             "required": true,
             "schema": {
               "type": "string",
+              "minLength": 3,
+              "maxLength": 80,
+              "pattern": "^[A-Za-z0-9_-]+$",
               "title": "Invitation Id"
             }
           },
@@ -9211,6 +9214,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -9284,6 +9288,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -9344,6 +9349,7 @@
           },
           "photo": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Photo"
           }
@@ -9396,6 +9402,7 @@
           },
           "photo": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Photo"
           }
@@ -9416,6 +9423,7 @@
         "properties": {
           "photo": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "Photo"
           }
@@ -9435,6 +9443,7 @@
           },
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -9454,6 +9463,7 @@
           },
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
