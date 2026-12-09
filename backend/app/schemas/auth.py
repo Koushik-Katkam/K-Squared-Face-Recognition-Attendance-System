@@ -31,6 +31,13 @@ class ClerkLoginRequest(BaseModel):
     remember: bool = True
 
 
+class GoogleLoginRequest(BaseModel):
+    id_token: str
+    roll_number: Optional[str] = None
+    one_time_code: Optional[OneTimeCode] = None
+    remember: bool = True
+
+
 class AuthProvidersConfigResponse(BaseModel):
     clerk_enabled: bool
     clerk_publishable_key: Optional[str] = None
@@ -38,6 +45,8 @@ class AuthProvidersConfigResponse(BaseModel):
     firebase_enabled: bool
     firebase_project_id: Optional[str] = None
     firebase_api_key: Optional[str] = None
+    google_enabled: bool = False
+    google_client_id: Optional[str] = None
 
 
 class TokenResponse(BaseModel):

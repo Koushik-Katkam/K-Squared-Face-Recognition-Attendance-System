@@ -6,6 +6,7 @@ import '../../../logic/session_provider.dart';
 import '../demo_visualizer_screen.dart';
 import '../developer_student_manager_screen.dart';
 import '../model_manager_screen.dart';
+import '../../widgets/ui_formatters.dart';
 
 /// Technical Operator / Developer Console inside mobile (strictly scoped away from institutional ledger tables).
 class DeveloperPortalScreen extends ConsumerStatefulWidget {
@@ -69,7 +70,7 @@ class _DeveloperPortalScreenState extends ConsumerState<DeveloperPortalScreen> {
       appBar: AppBar(
         backgroundColor: const Color(0xFF0F172A),
         foregroundColor: Colors.white,
-        title: const Text('K² Developer Console', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+        title: const Text('System Diagnostics', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
         actions: [
           IconButton(icon: const Icon(Icons.refresh), onPressed: _loadTelemetry),
           if (!widget.embeddedPreview)
@@ -96,10 +97,11 @@ class _DeveloperPortalScreenState extends ConsumerState<DeveloperPortalScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text('Operator Identity & Endpoint', style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
+                          const Text('Account & Endpoint', style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
                           const SizedBox(height: 6),
-                          Text('Email: ${auth.email ?? '-'} • Role: ${auth.role ?? 'DEVELOPER'}', style: const TextStyle(fontSize: 13)),
-                          Text('Control Plane: ${api.baseUrl}', style: const TextStyle(fontSize: 12, color: AppTheme.textMutedLight)),
+                          _kvRow('Signed In', auth.email ?? '-'),
+                          _kvRow('Role', formatRoleLabel(auth.role ?? 'DEVELOPER')),
+                          _kvRow('Server', api.baseUrl),
                         ],
                       ),
                     ),
@@ -113,13 +115,13 @@ class _DeveloperPortalScreenState extends ConsumerState<DeveloperPortalScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text('Backend Readiness Telemetry', style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
+                          const Text('Service Health', style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
                           const SizedBox(height: 8),
-                          _kvRow('Overall Status', _readiness['status']),
+                          _kvRow('Overall', _readiness['status']),
                           _kvRow('Database', _readiness['database']),
                           _kvRow('Worker Queue', _readiness['worker_queue']),
-                          _kvRow('Storage Provider', _readiness['storage']),
-                          _kvRow('Model Registry', _readiness['model_registry']),
+                          _kvRow('Storage', _readiness['storage']),
+                          _kvRow('Models', _readiness['model_registry']),
                         ],
                       ),
                     ),
@@ -133,39 +135,37 @@ class _DeveloperPortalScreenState extends ConsumerState<DeveloperPortalScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text('SLOs & Circuit Breakers', style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
+                          const Text('System Status', style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
                           const SizedBox(height: 8),
-                          Text(_slos.isEmpty ? 'No SLO samples recorded yet.' : _slos.toString(), style: const TextStyle(fontSize: 11, fontFamily: 'monospace')),
-                          const Divider(),
-                          Text(_breakers.isEmpty ? 'All circuit breakers closed.' : _breakers.toString(), style: const TextStyle(fontSize: 11, fontFamily: 'monospace')),
+                          ..._buildReadableDiagnostics(),
                         ],
                       ),
                     ),
                   ),
                   const SizedBox(height: 16),
-                  const Text('Developer AI & Device Diagnostics', style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
+                  const Text('Tools', style: TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
                   const SizedBox(height: 8),
                   Card(
                     child: ListTile(
                       leading: const Icon(Icons.hub_outlined, color: AppTheme.primaryNavy),
-                      title: const Text('ONNX Model Manager & Benchmarks'),
-                      subtitle: const Text('Inspect SFace / MobileFaceNet / Fine-Tuned SHA-256 digests'),
+                      title: const Text('Recognition Models'),
+                      subtitle: const Text('Verify weights and SHA-256 checksums'),
                       onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const ModelManagerScreen())),
                     ),
                   ),
                   Card(
                     child: ListTile(
                       leading: const Icon(Icons.camera_enhance_outlined, color: Color(0xFF059669)),
-                      title: const Text('Debug Face Visualizer'),
-                      subtitle: const Text('Test Dual Fusion AI, ArcFace 512-D, SFace 128-D live'),
+                      title: const Text('Face Recognition Preview'),
+                      subtitle: const Text('Test camera detection & matching live'),
                       onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const DemoVisualizerScreen())),
                     ),
                   ),
                   Card(
                     child: ListTile(
-                      leading: const Icon(Icons.storage_outlined, color: AppTheme.primaryNavy),
-                      title: const Text('Local SQLCipher Biometric Gallery Inspector'),
-                      subtitle: const Text('Manage local device embeddings & portrait cache'),
+                      leading: const Icon(Icons.photo_library_outlined, color: AppTheme.primaryNavy),
+                      title: const Text('Student Photos'),
+                      subtitle: const Text('View synced photos, edit details, or remove duplicates'),
                       onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const DeveloperStudentManagerScreen())),
                     ),
                   ),
@@ -175,14 +175,95 @@ class _DeveloperPortalScreenState extends ConsumerState<DeveloperPortalScreen> {
     );
   }
 
+  List<Widget> _buildReadableDiagnostics() {
+    final rows = <Widget>[];
+    final metrics = _slos['metrics'] ?? _slos['items'] ?? _slos['slos'];
+    if (metrics is List && metrics.isNotEmpty) {
+      for (final item in metrics) {
+        if (item is Map) {
+          final label = (item['name'] ?? formatStatusLabel(item['id']?.toString() ?? 'Metric')).toString();
+          final perf = item['current_performance'];
+          final target = item['target_percentage'];
+          final rawStatus = (item['status'] ?? '').toString().toUpperCase();
+          final valueText = perf != null
+              ? '$perf%'
+              : (rawStatus == 'NO_DATA' || rawStatus.isEmpty)
+                  ? (target != null ? 'Ready ($target% target)' : 'Ready')
+                  : formatStatusLabel(rawStatus);
+          rows.add(_kvRow(label, valueText));
+        }
+      }
+    } else if (_slos.isNotEmpty) {
+      for (final e in _slos.entries) {
+        if (e.value is! List && e.value is! Map) {
+          rows.add(_kvRow(formatStatusLabel(e.key), e.value));
+        }
+      }
+    }
+
+    if (rows.isNotEmpty && _breakers.isNotEmpty) {
+      rows.add(const Divider(height: 16));
+    }
+
+    if (_breakers.isNotEmpty) {
+      final listVal = _breakers['circuit_breakers'] ?? _breakers['breakers'];
+      if (listVal is List) {
+        for (final b in listVal) {
+          if (b is Map) {
+            final name = _friendlyComponentName((b['name'] ?? 'Service').toString());
+            final state = (b['state'] ?? 'CLOSED').toString().toUpperCase();
+            final failures = (b['failure_count'] as num?)?.toInt() ?? 0;
+            rows.add(_kvRow(name, state == 'CLOSED' && failures == 0 ? 'Healthy' : '$state ($failures errors)'));
+          }
+        }
+      } else {
+        for (final e in _breakers.entries) {
+          final val = e.value;
+          final name = _friendlyComponentName(e.key);
+          if (val is Map) {
+            final state = (val['state'] ?? 'CLOSED').toString().toUpperCase();
+            final failures = (val['failure_count'] as num?)?.toInt() ?? 0;
+            rows.add(_kvRow(name, state == 'CLOSED' && failures == 0 ? 'Healthy' : '$state ($failures errors)'));
+          } else {
+            rows.add(_kvRow(name, val));
+          }
+        }
+      }
+    }
+
+    if (rows.isEmpty) {
+      rows.add(const Text('All services running normally.', style: TextStyle(fontSize: 12, color: AppTheme.textMutedLight)));
+    }
+    return rows;
+  }
+
+  String _friendlyComponentName(String raw) {
+    final lower = raw.trim().toLowerCase();
+    if (lower.contains('cloudinary') || lower.contains('storage')) return 'Cloud Photo Storage';
+    if (lower.contains('database') || lower.contains('postgres')) return 'College Database';
+    return formatStatusLabel(raw);
+  }
+
+  String _formatMetricValue(dynamic val) {
+    if (val == null) return '-';
+    if (val is Map) {
+      if (val.containsKey('status')) return formatStatusLabel(val['status']?.toString());
+      return 'Healthy';
+    }
+    if (val is List) return '${val.length} active';
+    if (val is String && val.contains('_')) return formatStatusLabel(val);
+    return '$val';
+  }
+
   Widget _kvRow(String key, dynamic val) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
+      padding: const EdgeInsets.symmetric(vertical: 3),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           Text(key, style: const TextStyle(fontSize: 12, color: AppTheme.textMutedLight)),
-          Flexible(child: Text('${val ?? '-'}', textAlign: TextAlign.end, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600))),
+          const SizedBox(width: 12),
+          Flexible(child: Text(_formatMetricValue(val), textAlign: TextAlign.end, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600))),
         ],
       ),
     );

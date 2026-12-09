@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -7,11 +8,15 @@ import 'package:image_picker/image_picker.dart';
 import '../../core/ai/on_device_vision_service.dart';
 import '../../core/database/local_database_service.dart';
 import '../../core/theme/app_theme.dart';
+import '../../core/utils/kucet_roll_parser.dart';
 import '../../data/models/domain_contracts.dart';
 import '../../logic/session_provider.dart';
 import 'model_manager_screen.dart';
+import 'developer_student_manager_screen.dart';
 import 'demo_visualizer/face_boxes_painter.dart';
 import 'demo_visualizer/sweep_models.dart';
+import '../widgets/full_screen_image_viewer.dart';
+import '../widgets/ui_formatters.dart';
 
 class DemoVisualizerScreen extends ConsumerStatefulWidget {
   const DemoVisualizerScreen({super.key});
@@ -47,7 +52,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   bool _isRosterExpanded = false;
   int _analysisRequestGeneration = 0;
   bool _preferOnDevice = true;
-  String _inferenceEngineLabel = 'On-Device AI';
+  String _inferenceEngineLabel = 'On-Device';
   int _learnedTemplatesCount = 0;
   final OnDeviceVisionService _onDeviceVision = OnDeviceVisionService();
   final LocalDatabaseService _localDb = LocalDatabaseService();
@@ -55,33 +60,33 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   final List<Map<String, String>> _modelOptions = const [
     {
       'id': 'fusion_dual',
-      'title': 'Dual Fusion AI',
-      'label': 'ArcFace 512-D + SFace 128-D (Dual Accuracy)',
-      'detector': 'ML Kit 5-Point Landmarks',
-      'recognizer': 'MobileFaceNet 512-D + SFace 128-D Fusion',
-      'dim': '512+128-D',
-      'desc': 'Fast 512-D ArcFace pass with automatic 128-D SFace cross-verification on uncertain faces + adaptive pose memory.',
-      'badge': 'Dual AI (512+128)',
+      'title': 'Smart Dual Match',
+      'label': 'Best Accuracy (Recommended)',
+      'detector': 'Auto Face Finder',
+      'recognizer': 'Smart Dual Match',
+      'dim': 'Best',
+      'desc': 'Runs a quick classroom scan first and double-checks harder faces automatically using saved angles.',
+      'badge': 'Smart Dual',
     },
     {
       'id': 'option_1',
-      'title': 'ArcFace 512-D',
-      'label': 'ArcFace MobileNet (512-D High Speed)',
-      'detector': 'ML Kit 5-Point / SCRFD-500M',
-      'recognizer': 'MobileFaceNet ArcFace',
-      'dim': '512-D',
-      'desc': '512-D normalized ArcFace embeddings, ultra-fast crowd inference, highest separation across 49+ students.',
-      'badge': 'ArcFace (512-D)',
+      'title': 'Fast Group Mode',
+      'label': 'Fast Group Scan',
+      'detector': 'Fast Face Finder',
+      'recognizer': 'Fast Group Match',
+      'dim': 'Fast',
+      'desc': 'Quick matching designed for large classroom group photos.',
+      'badge': 'Fast Mode',
     },
     {
       'id': 'option_3',
-      'title': 'SFace 128-D',
-      'label': 'OpenCV Zoo SFace (128-D Standard)',
-      'detector': 'ML Kit 5-Point / SCRFD-2.5G',
-      'recognizer': 'OpenCV Zoo SFace (BGR)',
-      'dim': '128-D',
-      'desc': '128-D official OpenCV Zoo SFace embeddings with affine landmark alignment and BGR preprocessing.',
-      'badge': 'SFace (128-D)',
+      'title': 'Detailed Match',
+      'label': 'Detailed Face Match',
+      'detector': 'Aligned Face Finder',
+      'recognizer': 'Detailed Match',
+      'dim': 'Detailed',
+      'desc': 'Careful alignment and matching for side angles or lower light.',
+      'badge': 'Detailed',
     },
   ];
 
@@ -395,7 +400,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         setState(() {
           _totalEnrolledStudents = localCount;
           _learnedTemplatesCount = stats['learned_templates'] ?? 0;
-          _inferenceEngineLabel = 'On-Device AI';
+          _inferenceEngineLabel = 'On-Device';
         });
       }
     } catch (_) {
@@ -415,19 +420,16 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     try {
       final XFile? file = await _picker.pickImage(
         source: ImageSource.camera,
-        maxWidth: 1920,
-        maxHeight: 1920,
-        imageQuality: 92,
+        imageQuality: 100,
       );
       if (file == null) return;
 
-      final bytes = await file.readAsBytes();
-      final decoded = await decodeImageFromList(bytes);
-      final size = Size(decoded.width.toDouble(), decoded.height.toDouble());
+      final rawBytes = await file.readAsBytes();
+      final prepared = await OnDeviceVisionService.prepareDisplayFrame(rawBytes);
       final frame = SweepFrame(
-        bytes: bytes,
+        bytes: prepared.bytes,
         name: 'Sweep #${_sweepFrames.length + 1} (${file.name})',
-        pixelSize: size,
+        pixelSize: prepared.pixelSize,
         isAnalyzing: true,
       );
 
@@ -450,29 +452,45 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   Future<void> _pickGalleryImages() async {
     try {
       final List<XFile> pickedFiles = await _picker.pickMultiImage(
-        maxWidth: 1920,
-        maxHeight: 1920,
-        imageQuality: 92,
+        imageQuality: 100,
       );
       if (pickedFiles.isEmpty) return;
 
       final newFrames = <SweepFrame>[];
+      int skippedCount = 0;
       for (final file in pickedFiles) {
-        final bytes = await file.readAsBytes();
-        final decoded = await decodeImageFromList(bytes);
-        final size = Size(decoded.width.toDouble(), decoded.height.toDouble());
-        final frame = SweepFrame(
-          bytes: bytes,
-          name: 'Sweep #${_sweepFrames.length + newFrames.length + 1} (${file.name})',
-          pixelSize: size,
-          isAnalyzing: true,
-        );
-        newFrames.add(frame);
+        try {
+          final rawBytes = await file.readAsBytes();
+          final prepared = await OnDeviceVisionService.prepareDisplayFrame(rawBytes);
+          newFrames.add(
+            SweepFrame(
+              bytes: prepared.bytes,
+              name: 'Sweep #${_sweepFrames.length + newFrames.length + 1} (${file.name})',
+              pixelSize: prepared.pixelSize,
+              isAnalyzing: true,
+            ),
+          );
+        } catch (_) {
+          skippedCount++;
+        }
       }
+      if (newFrames.isEmpty) {
+        if (mounted && skippedCount > 0) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Could not read the selected image files.'),
+              backgroundColor: AppTheme.errorRed,
+            ),
+          );
+        }
+        return;
+      }
+      if (!mounted) return;
 
+      final startIndex = _sweepFrames.length;
       setState(() {
         _sweepFrames.addAll(newFrames);
-        _activeFrameIndex = _sweepFrames.length - 1;
+        _activeFrameIndex = startIndex;
         _selectedFaceIndex = null;
       });
 
@@ -502,18 +520,17 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       try {
         final f = File(p);
         if (await f.exists()) {
-          final bytes = await f.readAsBytes();
-          final decoded = await decodeImageFromList(bytes);
-          final size = Size(decoded.width.toDouble(), decoded.height.toDouble());
+          final rawBytes = await f.readAsBytes();
+          final prepared = await OnDeviceVisionService.prepareDisplayFrame(rawBytes);
           final name = p.contains('boys1')
               ? 'Classroom Sweep Shot #1 (boys1.jpeg)'
               : 'Classroom Sweep Shot #2 (boys2.jpeg)';
           if (!newFrames.any((fr) => fr.name == name)) {
             newFrames.add(
               SweepFrame(
-                bytes: bytes,
+                bytes: prepared.bytes,
                 name: name,
-                pixelSize: size,
+                pixelSize: prepared.pixelSize,
                 isAnalyzing: true,
               ),
             );
@@ -542,7 +559,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     if (!_preferOnDevice) {
       try {
         final remoteModelId = _selectedModel == 'fusion_dual' ? 'option_1' : _selectedModel;
-        final result = await ref.read(apiProvider).analyzeDemoImage(
+        final result = await ref.read(apiProvider).analyzeDemoImageStream(
           imageBytes: frame.bytes,
           filename: frame.name,
           matchThreshold: _matchThreshold,
@@ -552,12 +569,18 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           academicYear: _selectedYear,
           cohortMode: _selectedPoolMode,
           modelId: remoteModelId,
+          onStatus: (statusLabel) {
+            if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
+              setState(() => frame.analysisStatus = statusLabel);
+            }
+          },
         );
 
         if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
           setState(() {
             frame.analysis = result;
             frame.isAnalyzing = false;
+            frame.analysisStatus = null;
             frame.error = null;
             _totalEnrolledStudents = result.totalEnrolledStudents;
             _inferenceEngineLabel = 'Remote Server';
@@ -565,7 +588,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         }
         return;
       } catch (_) {
-        // Automatic zero-fail failover to offline on-device ONNX inference
+        // Automatic zero-fail failover to offline on-device streaming pipeline
       }
     }
 
@@ -579,6 +602,14 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         blurThreshold: _blurThreshold,
         departmentCode: _selectedDepartment,
         academicYear: _selectedYear,
+        onProgress: (partial, statusLabel) {
+          if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
+            setState(() {
+              frame.analysis = partial;
+              frame.analysisStatus = statusLabel;
+            });
+          }
+        },
       );
 
       if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
@@ -586,12 +617,13 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         setState(() {
           frame.analysis = result;
           frame.isAnalyzing = false;
+          frame.analysisStatus = null;
           frame.error = null;
           _totalEnrolledStudents = result.totalEnrolledStudents;
           if (newLearned > 0) {
             _learnedTemplatesCount += newLearned;
           }
-          _inferenceEngineLabel = 'On-Device AI';
+          _inferenceEngineLabel = 'On-Device';
         });
       }
     } catch (e) {
@@ -600,6 +632,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           frame.analysis = null;
           frame.error = 'On-device inference failed. $e';
           frame.isAnalyzing = false;
+          frame.analysisStatus = null;
         });
       }
     }
@@ -609,7 +642,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     final gen = ++_analysisRequestGeneration;
     setState(() {
       _preferOnDevice = !_preferOnDevice;
-      _inferenceEngineLabel = _preferOnDevice ? 'On-Device AI' : 'Remote Auto';
+      _inferenceEngineLabel = _preferOnDevice ? 'On-Device' : 'Server';
       if (!_preferOnDevice && _selectedModel == 'fusion_dual') {
         _selectedModel = 'option_1';
         _matchThreshold = _defaultThresholdFor('option_1');
@@ -625,9 +658,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     try {
       final file = await _picker.pickImage(
         source: source,
-        maxWidth: 1600,
-        maxHeight: 1600,
-        imageQuality: 92,
+        imageQuality: 100,
       );
       if (file == null || !mounted) return;
       final bytes = await file.readAsBytes();
@@ -645,6 +676,22 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     }
   }
 
+  static String _inferBatchForRoll(String rollNumber, String selectedYear) {
+    final cleanSelected = selectedYear.trim();
+    if (cleanSelected.isNotEmpty && cleanSelected.toUpperCase() != 'ALL') {
+      return cleanSelected;
+    }
+    return KucetRollParser.parse(rollNumber)?.batchRange ?? 'ALL';
+  }
+
+  static String _inferDepartmentForRoll(String rollNumber, String selectedDept) {
+    final cleanDept = selectedDept.trim();
+    if (cleanDept.isNotEmpty && cleanDept.toUpperCase() != 'ALL') {
+      return cleanDept;
+    }
+    return KucetRollParser.parse(rollNumber)?.departmentCode ?? 'ALL';
+  }
+
   Future<void> _promptEnrollIdentity({
     required Uint8List imageBytes,
     required bool isAlreadyFaceCrop,
@@ -656,34 +703,72 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Enroll Face on Device', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(10),
-              child: Image.memory(imageBytes, width: 88, height: 88, fit: BoxFit.cover),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: nameController,
-              textCapitalization: TextCapitalization.words,
-              decoration: const InputDecoration(
-                labelText: 'Full Name',
-                hintText: 'e.g. Aarav Kumar',
-                isDense: true,
+        contentPadding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: Image.memory(imageBytes, width: 84, height: 84, fit: BoxFit.cover),
               ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: rollController,
-              textCapitalization: TextCapitalization.characters,
-              decoration: const InputDecoration(
-                labelText: 'Roll / ID Number',
-                hintText: 'e.g. 22568T6701',
-                isDense: true,
+              const SizedBox(height: 10),
+              TextField(
+                controller: nameController,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(
+                  labelText: 'Full Name',
+                  hintText: 'e.g. Bairi Ganesh',
+                  isDense: true,
+                ),
               ),
-            ),
-          ],
+              const SizedBox(height: 10),
+              TextField(
+                controller: rollController,
+                textCapitalization: TextCapitalization.characters,
+                inputFormatters: [UpperCaseTextInputFormatter()],
+                autocorrect: false,
+                enableSuggestions: false,
+                decoration: const InputDecoration(
+                  labelText: 'Roll / ID Number',
+                  hintText: 'e.g. 24567T0906 or 255673069L',
+                  isDense: true,
+                ),
+              ),
+              ValueListenableBuilder<TextEditingValue>(
+                valueListenable: rollController,
+                builder: (_, value, __) {
+                  final parsed = KucetRollParser.parse(value.text);
+                  if (parsed == null) return const SizedBox.shrink();
+                  final previewParts = <String>[
+                    if (parsed.departmentCode != null) parsed.departmentCode!,
+                    '${parsed.yearFilterLabel} (${parsed.batchRange})',
+                    if (parsed.isLateral) 'Lateral Entry (${parsed.degreeWindow})',
+                  ];
+                  return Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFEFF6FF),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFFBFDBFE)),
+                      ),
+                      child: Text(
+                        previewParts.join(' · '),
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF1E3A8A),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
@@ -693,7 +778,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
               Navigator.pop(ctx, true);
             },
             icon: const Icon(Icons.save_alt, size: 16),
-            label: const Text('Enroll Offline'),
+            label: const Text('Save Student'),
           ),
         ],
       ),
@@ -701,20 +786,31 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
 
     if (confirmed != true || !mounted) return;
 
+    final rollUpper = rollController.text.trim().toUpperCase();
+    final fullName = nameController.text.trim();
+    final effectiveDept = _inferDepartmentForRoll(rollUpper, _selectedDepartment);
+    final effectiveYear = _inferBatchForRoll(rollUpper, _selectedYear);
+
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Extracting 512-D & 128-D face templates on device...')),
+      const SnackBar(content: Text('Saving photo & syncing with college server...')),
     );
 
     try {
       await _onDeviceVision.enrollStandaloneFace(
         imageBytes: imageBytes,
-        rollNumber: rollController.text.trim(),
-        fullName: nameController.text.trim(),
-        department: _selectedDepartment,
-        academicYear: _selectedYear,
+        rollNumber: rollUpper,
+        fullName: fullName,
+        department: effectiveDept,
+        academicYear: effectiveYear,
         activeModelId: _selectedModel,
         isAlreadyFaceCrop: isAlreadyFaceCrop,
+        replacePrimaryEmbeddings: true,
       );
+      bool syncedOnline = false;
+      try {
+        final syncRes = await ref.read(bidirectionalSyncProvider).syncNow().timeout(const Duration(seconds: 25));
+        syncedOnline = !syncRes.skipped;
+      } catch (_) {}
       await _loadEnrolledGalleryCount();
       if (_sweepFrames.isNotEmpty) {
         await _reanalyzeAllFrames();
@@ -722,7 +818,11 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Enrolled ${nameController.text.trim()} locally for offline matching!'),
+            content: Text(
+              syncedOnline
+                  ? 'Saved ${nameController.text.trim()} photo & face templates to phone and server!'
+                  : 'Saved ${nameController.text.trim()} on this phone (will sync online automatically).',
+            ),
             backgroundColor: const Color(0xFF10B981),
           ),
         );
@@ -748,6 +848,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
 
   Future<void> _startRecorrectWorkflow({
     Uint8List? classroomCropBytes,
+    List<double>? probeVector,
+    List<double>? secondaryProbeVector,
     String? currentPredictedLabel,
     String? preselectedStudentId,
   }) async {
@@ -872,6 +974,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           final saved = await _onDeviceVision.markFaceAsNegativeExclusion(
             classroomCropBytes: classroomCropBytes,
             scopeStudentId: scopeId,
+            probeVector: probeVector,
+            secondaryProbeVector: secondaryProbeVector,
             label: currentPredictedLabel,
             activeModelId: _selectedModel,
           );
@@ -879,7 +983,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           if (switchedToOffline && mounted) {
             setState(() {
               _preferOnDevice = true;
-              _inferenceEngineLabel = 'On-Device AI';
+              _inferenceEngineLabel = 'On-Device';
             });
           }
           await _loadEnrolledGalleryCount();
@@ -893,7 +997,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     ? 'Marked as Non-Database Stranger ($saved exclusion rule saved offline).'
                     : 'Blocked false match against $currentPredictedLabel ($saved rule saved offline).')
                 : 'Already covered by an existing offline exclusion rule.';
-            final modeNote = switchedToOffline ? ' Switched to On-Device AI to apply it.' : '';
+            final modeNote = switchedToOffline ? ' Switched to on-device mode to apply.' : '';
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
                 content: Text('$ruleText$modeNote'),
@@ -931,7 +1035,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  'Provide 1 clear reference photo of this student. AI will verify their Roll Number & Name and learn their appearance offline.',
+                  'Choose one clear photo of this student to verify their roll number and update local matching.',
                   style: TextStyle(fontSize: 12, color: Colors.grey.shade700),
                 ),
                 const SizedBox(height: 16),
@@ -967,9 +1071,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     try {
       picked = await _picker.pickImage(
         source: source,
-        maxWidth: 1600,
-        maxHeight: 1600,
-        imageQuality: 92,
+        imageQuality: 100,
       );
       if (picked != null) {
         refBytes = await picked.readAsBytes();
@@ -1077,7 +1179,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                           children: [
                             _buildBase64Thumbnail(dbPortrait, size: 64),
                             const SizedBox(height: 4),
-                            const Text('DB Portrait', style: TextStyle(fontSize: 10, color: Colors.grey)),
+                            const Text('Enrolled Photo', style: TextStyle(fontSize: 10, color: Colors.grey)),
                           ],
                         ),
                       ],
@@ -1167,6 +1269,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       final learned = await _onDeviceVision.applyTeacherRecorrection(
         targetStudentId: confirmedStudentId,
         classroomCropBytes: classroomCropBytes,
+        probeVector: probeVector,
+        secondaryProbeVector: secondaryProbeVector,
         verifiedReferenceEmbeddings: verification.embeddingsByNamespace,
         referenceSharpness: verification.sharpnessScore,
         activeModelId: _selectedModel,
@@ -1175,10 +1279,13 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       if (switchedToOffline && mounted) {
         setState(() {
           _preferOnDevice = true;
-          _inferenceEngineLabel = 'On-Device AI';
+          _inferenceEngineLabel = 'On-Device';
         });
       }
       await _loadEnrolledGalleryCount();
+      try {
+        await ref.read(bidirectionalSyncProvider).syncNow().timeout(const Duration(seconds: 20));
+      } catch (_) {}
       if (_sweepFrames.isNotEmpty) {
         final gen = ++_analysisRequestGeneration;
         await _reanalyzeAllFrames(generation: gen);
@@ -1188,7 +1295,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           ? '${targetRow['full_name']} (${targetRow['roll_number']})'
           : confirmedStudentId;
       if (mounted) {
-        final modeNote = switchedToOffline ? ' Switched to On-Device AI to apply it.' : '';
+        final modeNote = switchedToOffline ? ' Switched to on-device mode to apply.' : '';
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Trained $label (+$learned templates saved offline) & updated matches!$modeNote'),
@@ -1206,117 +1313,16 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   }
 
   Future<void> _showLocalGalleryDialog() async {
-    final students = await _localDb.listStandaloneEnrolledStudents();
-    final stats = await _localDb.getStandaloneLearningStats();
-    final negCount = stats['negative_exclusions'] ?? 0;
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            const Icon(Icons.verified_user_outlined, color: Color(0xFF10B981), size: 20),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                'On-Device Gallery (${students.length})',
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-        ),
-        content: SizedBox(
-          width: double.maxFinite,
-          child: students.isEmpty
-              ? const Text('No local faces enrolled yet. Enroll from Camera, Gallery, or any detected Stranger face.')
-              : ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 320),
-                  child: ListView.separated(
-                    shrinkWrap: true,
-                    itemCount: students.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
-                    itemBuilder: (_, idx) {
-                      final s = students[idx];
-                      return ListTile(
-                        dense: true,
-                        leading: _buildBase64Thumbnail(s['portrait_base64'] as String?, size: 36),
-                        title: Text(s['full_name'] as String, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                        subtitle: Text(s['roll_number'] as String, style: const TextStyle(fontSize: 11)),
-                        trailing: IconButton(
-                          icon: const Icon(Icons.delete_outline, size: 18, color: Colors.redAccent),
-                          onPressed: () async {
-                            final ok = await _localDb.deleteStandaloneIdentity(s['student_id'] as String);
-                            if (!ok) {
-                              if (mounted) {
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(
-                                    content: Text('Encrypted offline storage is unavailable.'),
-                                    backgroundColor: AppTheme.errorRed,
-                                  ),
-                                );
-                              }
-                              return;
-                            }
-                            if (ctx.mounted) Navigator.pop(ctx);
-                            await _loadEnrolledGalleryCount();
-                            if (_sweepFrames.isNotEmpty) {
-                              final gen = ++_analysisRequestGeneration;
-                              await _reanalyzeAllFrames(generation: gen);
-                            }
-                          },
-                        ),
-                      );
-                    },
-                  ),
-                ),
-        ),
-        actions: [
-          if (negCount > 0)
-            TextButton.icon(
-              onPressed: () async {
-                final ok = await _localDb.clearNegativeExclusions();
-                if (!ok) {
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Encrypted offline storage is unavailable.'),
-                        backgroundColor: AppTheme.errorRed,
-                      ),
-                    );
-                  }
-                  return;
-                }
-                if (ctx.mounted) Navigator.pop(ctx);
-                await _loadEnrolledGalleryCount();
-                if (_sweepFrames.isNotEmpty) {
-                  final gen = ++_analysisRequestGeneration;
-                  await _reanalyzeAllFrames(generation: gen);
-                }
-              },
-              icon: const Icon(Icons.restore, size: 16, color: Colors.orange),
-              label: Text('Clear Exclusions ($negCount)', style: const TextStyle(color: Colors.orange)),
-            ),
-          TextButton.icon(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _enrollFromPhotoSource(ImageSource.camera);
-            },
-            icon: const Icon(Icons.camera_alt, size: 16),
-            label: const Text('Enroll Camera'),
-          ),
-          TextButton.icon(
-            onPressed: () {
-              Navigator.pop(ctx);
-              _enrollFromPhotoSource(ImageSource.gallery);
-            },
-            icon: const Icon(Icons.photo_library_outlined, size: 16),
-            label: const Text('Enroll Gallery'),
-          ),
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
-        ],
-      ),
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const DeveloperStudentManagerScreen()),
     );
+    if (!mounted) return;
+    await _loadEnrolledGalleryCount();
+    if (_sweepFrames.isNotEmpty) {
+      final gen = ++_analysisRequestGeneration;
+      await _reanalyzeAllFrames(generation: gen);
+    }
   }
 
   Future<void> _reanalyzeAllFrames({int? generation}) async {
@@ -1365,8 +1371,118 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     return list;
   }
 
+  static double _boxIoU(List<double> a, List<double> b) {
+    if (a.length < 4 || b.length < 4) return 0.0;
+    final interX1 = a[0] > b[0] ? a[0] : b[0];
+    final interY1 = a[1] > b[1] ? a[1] : b[1];
+    final interX2 = a[2] < b[2] ? a[2] : b[2];
+    final interY2 = a[3] < b[3] ? a[3] : b[3];
+    if (interX2 <= interX1 || interY2 <= interY1) return 0.0;
+    final inter = (interX2 - interX1) * (interY2 - interY1);
+    final areaA = ((a[2] - a[0]).clamp(0.0, 1.0)) * ((a[3] - a[1]).clamp(0.0, 1.0));
+    final areaB = ((b[2] - b[0]).clamp(0.0, 1.0)) * ((b[3] - b[1]).clamp(0.0, 1.0));
+    final unionArea = areaA + areaB - inter;
+    return unionArea > 0 ? inter / unionArea : 0.0;
+  }
+
+  /// Resolves unmatched/ambiguous faces in the active shot when another shot in the same
+  /// multi-shot capture already verified that student as PRESENT (e.g. partial occlusion in one frame).
+  List<DemoFaceBox> _resolvedDetectedFaces(DemoAnalysisResponse? analysis) {
+    if (analysis == null) return const [];
+    if (_sweepFrames.length <= 1) return analysis.detectedFaces;
+
+    final grantedById = <String, DemoStudentResult>{
+      for (final g in _consolidatedGranted) g.studentId: g,
+    };
+    final alreadyMatchedHere = <String>{
+      for (final f in analysis.detectedFaces)
+        if ((f.attendanceGranted || f.status == 'MATCHED' || f.status == 'PRESENT') &&
+            (f.studentId ?? '').isNotEmpty)
+          f.studentId!,
+    };
+    final otherFrameMatchedBoxes = <DemoFaceBox>[];
+    for (final frame in _sweepFrames) {
+      final a = frame.analysis;
+      if (a == null || a == analysis) continue;
+      for (final f in a.detectedFaces) {
+        if ((f.attendanceGranted || f.status == 'MATCHED' || f.status == 'PRESENT') &&
+            (f.studentId ?? '').isNotEmpty &&
+            !alreadyMatchedHere.contains(f.studentId)) {
+          otherFrameMatchedBoxes.add(f);
+        }
+      }
+    }
+
+    final resolved = <DemoFaceBox>[];
+    for (final f in analysis.detectedFaces) {
+      final isAlreadyMatched = f.attendanceGranted || f.status == 'MATCHED' || f.status == 'PRESENT';
+      if (isAlreadyMatched) {
+        resolved.add(f);
+        continue;
+      }
+
+      DemoStudentResult? promotedStudent;
+      // 1) Candidate top match is already PRESENT from another shot in this sweep
+      final sid = f.suggestedStudentId;
+      if (sid != null &&
+          grantedById.containsKey(sid) &&
+          !alreadyMatchedHere.contains(sid) &&
+          f.similarityScore >= 0.25) {
+        promotedStudent = grantedById[sid];
+      }
+
+      // 2) Or spatial face box closely aligns with a student matched in another shot
+      if (promotedStudent == null) {
+        double bestIoU = 0.0;
+        for (final ob in otherFrameMatchedBoxes) {
+          final obSid = ob.studentId ?? '';
+          if (obSid.isEmpty || alreadyMatchedHere.contains(obSid)) continue;
+          final iou = _boxIoU(f.box, ob.box);
+          if (iou >= 0.30 && iou > bestIoU) {
+            bestIoU = iou;
+            promotedStudent = grantedById[obSid];
+          }
+        }
+      }
+
+      if (promotedStudent != null) {
+        alreadyMatchedHere.add(promotedStudent.studentId);
+        resolved.add(DemoFaceBox(
+          faceIndex: f.faceIndex,
+          box: f.box,
+          detectionScore: f.detectionScore,
+          qualityScore: f.qualityScore,
+          qualityReason: 'Confirmed as ${promotedStudent.fullName} across multi-shot sweep',
+          faceCropBase64: f.faceCropBase64,
+          status: 'MATCHED',
+          attendanceGranted: true,
+          studentId: promotedStudent.studentId,
+          rollNumber: promotedStudent.rollNumber,
+          fullName: promotedStudent.fullName,
+          similarityScore: promotedStudent.similarityScore ?? f.similarityScore,
+          margin: f.margin,
+          referencePhotoBase64: promotedStudent.referencePhotoBase64,
+          colorHex: '#10B981',
+          badgeLabel: 'MATCHED',
+          effectiveThreshold: f.effectiveThreshold,
+          faceWidthPx: f.faceWidthPx,
+          faceHeightPx: f.faceHeightPx,
+          suggestedStudentId: promotedStudent.studentId,
+          probeVector: f.probeVector,
+          secondaryProbeVector: f.secondaryProbeVector,
+        ));
+      } else {
+        resolved.add(f);
+      }
+    }
+    return resolved;
+  }
+
   List<DemoFaceBox> get _activeFrameUnidentified {
-    return _currentFrame?.analysis?.unidentifiedFaces ?? [];
+    final resolved = _resolvedDetectedFaces(_currentFrame?.analysis);
+    return resolved
+        .where((f) => !(f.attendanceGranted || f.status == 'MATCHED' || f.status == 'PRESENT'))
+        .toList();
   }
 
   Color _parseHexColor(String hex) {
@@ -1384,9 +1500,12 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     double radius = 8,
     VoidCallback? onTap,
     String? tooltip,
+    String? previewTitle,
+    String? previewSubtitle,
   }) {
+    final hasImage = dataUri != null && dataUri.isNotEmpty;
     Widget content;
-    if (dataUri == null || dataUri.isEmpty) {
+    if (!hasImage) {
       content = Container(
         width: size,
         height: size,
@@ -1407,6 +1526,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
             width: size,
             height: size,
             fit: BoxFit.cover,
+            filterQuality: FilterQuality.high,
             alignment: Alignment.topCenter,
             errorBuilder: (_, __, ___) => Container(
               width: size,
@@ -1429,9 +1549,19 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       }
     }
 
-    if (onTap != null) {
+    final effectiveTap = onTap ??
+        (hasImage
+            ? () => openFullScreenImageViewer(
+                  context,
+                  title: previewTitle ?? 'Student Photo',
+                  subtitle: previewSubtitle,
+                  base64Data: dataUri,
+                )
+            : null);
+
+    if (effectiveTap != null) {
       return InkWell(
-        onTap: onTap,
+        onTap: effectiveTap,
         borderRadius: BorderRadius.circular(radius),
         child: tooltip != null ? Tooltip(message: tooltip, child: content) : content,
       );
@@ -1534,15 +1664,22 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                               BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 6, offset: const Offset(0, 2)),
                             ],
                           ),
-                          child: _buildBase64Thumbnail(faceCropBase64, size: 96, radius: 11),
+                          child: _buildBase64Thumbnail(
+                            faceCropBase64,
+                            size: 96,
+                            radius: 11,
+                            previewTitle: title,
+                            previewSubtitle: 'Detected face in class photo',
+                            tooltip: 'Tap to zoom photo',
+                          ),
                         ),
                         const SizedBox(height: 6),
                         const Text(
-                          'Classroom Crop',
+                          'Detected Face',
                           style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF334155)),
                         ),
                         const Text(
-                          '(Live Frame)',
+                          'From Photo',
                           style: TextStyle(fontSize: 9.5, color: Color(0xFF94A3B8)),
                         ),
                       ],
@@ -1592,15 +1729,22 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                               BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 6, offset: const Offset(0, 2)),
                             ],
                           ),
-                          child: _buildBase64Thumbnail(referencePhotoBase64, size: 96, radius: 11),
+                          child: _buildBase64Thumbnail(
+                            referencePhotoBase64,
+                            size: 96,
+                            radius: 11,
+                            previewTitle: title,
+                            previewSubtitle: '$rollNumber · Saved Reference Photo',
+                            tooltip: 'Tap to zoom photo',
+                          ),
                         ),
                         const SizedBox(height: 6),
                         const Text(
-                          'DB Reference',
+                          'Saved Photo',
                           style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Color(0xFF334155)),
                         ),
                         const Text(
-                          '(Enrolled)',
+                          '(Reference)',
                           style: TextStyle(fontSize: 9.5, color: Color(0xFF94A3B8)),
                         ),
                       ],
@@ -1622,7 +1766,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text('Model Architecture:', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                          const Text('Matching Mode:', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
                           Text(_currentModelOption['title'] ?? _selectedModel, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Color(0xFF0F172A))),
                         ],
                       ),
@@ -1927,6 +2071,14 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         ),
         actions: [
           IconButton(
+            icon: const Icon(Icons.photo_library_outlined, size: 21),
+            tooltip: 'Student Photos & Duplicates',
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.all(6),
+            constraints: const BoxConstraints(),
+            onPressed: _showLocalGalleryDialog,
+          ),
+          IconButton(
             icon: const Icon(Icons.refresh, size: 21),
             tooltip: 'Refresh Gallery & Re-Analyze',
             visualDensity: VisualDensity.compact,
@@ -2003,6 +2155,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                           Center(
                             child: Image.memory(
                               currentFrame.bytes,
+                              key: ValueKey(currentFrame),
                               fit: BoxFit.contain,
                             ),
                           ),
@@ -2012,7 +2165,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                               onTapUp: (details) {
                                 final pos = details.localPosition;
                                 int? tappedIdx;
-                                for (final face in result.detectedFaces) {
+                                for (final face in _resolvedDetectedFaces(result)) {
                                   final box = face.box;
                                   final x1 = imageRect.left + box[0] * imageRect.width;
                                   final y1 = imageRect.top + box[1] * imageRect.height;
@@ -2031,7 +2184,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                               child: CustomPaint(
                                 size: Size(constraints.maxWidth, constraints.maxHeight),
                                 painter: FaceBoxesPainter(
-                                  detectedFaces: result.detectedFaces,
+                                  detectedFaces: _resolvedDetectedFaces(result),
                                   selectedFaceIndex: _selectedFaceIndex,
                                   imageRect: imageRect,
                                   displayMode: _overlayMode,
@@ -2080,37 +2233,48 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     child: _buildSelectedFaceInspectionCard(result),
                   ),
 
-                // Loading Spinner Overlay
-                if (currentFrame.isAnalyzing)
-                  Container(
-                    color: Colors.black54,
-                    child: Center(
-                      child: Card(
-                        color: Colors.white,
-                        margin: const EdgeInsets.all(24),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              const CircularProgressIndicator(),
-                              const SizedBox(height: 16),
-                              Text(
-                                '${_currentModelOption['recognizer']} Inference in Progress...',
-                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'Extracting ${_currentModelOption['dim']} embeddings using ${_currentModelOption['detector']}',
-                                style: const TextStyle(fontSize: 11, color: Colors.grey),
-                                textAlign: TextAlign.center,
-                              ),
-                            ],
+                // Sleek non-blocking streaming indicator (keeps photo 100% clear & visible)
+                if (currentFrame.isAnalyzing) ...[
+                  const Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: LinearProgressIndicator(
+                      minHeight: 3,
+                      backgroundColor: Colors.transparent,
+                      valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF10B981)),
+                    ),
+                  ),
+                  Positioned(
+                    bottom: 10,
+                    left: 10,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.72),
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const SizedBox(
+                            width: 11,
+                            height: 11,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.8,
+                              valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF34D399)),
+                            ),
                           ),
-                        ),
+                          const SizedBox(width: 7),
+                          Text(
+                            currentFrame.analysisStatus ?? 'Detecting faces...',
+                            style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                          ),
+                        ],
                       ),
                     ),
                   ),
+                ],
               ],
             ),
           ),
@@ -2431,9 +2595,10 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   }
 
   Widget _buildSelectedFaceInspectionCard(DemoAnalysisResponse result) {
-    final face = result.detectedFaces.firstWhere(
+    final resolvedFaces = _resolvedDetectedFaces(result);
+    final face = resolvedFaces.firstWhere(
       (f) => f.faceIndex == _selectedFaceIndex,
-      orElse: () => result.detectedFaces.first,
+      orElse: () => resolvedFaces.first,
     );
 
     final isMatched = face.status == 'MATCHED';
@@ -2495,17 +2660,20 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     tooltip: 'Tap to inspect reference portrait',
                   ),
                   const SizedBox(height: 2),
-                  const Text('DB Portrait', style: TextStyle(fontSize: 8, color: Colors.grey)),
+                  const Text('Enrolled Photo', style: TextStyle(fontSize: 8, color: Colors.grey)),
                 ],
               ),
             ],
-            const SizedBox(width: 12),
+            const SizedBox(width: 8),
             Expanded(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 2,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
@@ -2518,24 +2686,25 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                           style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.bold, color: color),
                         ),
                       ),
-                      const SizedBox(width: 6),
                       Text(
-                        isMatched ? 'MATCHED' : face.status,
+                        isMatched ? 'Matched' : _friendlyFaceStatus(face.status),
                         style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: color),
                       ),
                     ],
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    isMatched ? '${face.fullName} (${face.rollNumber})' : face.badgeLabel,
+                    isMatched ? '${face.fullName} (${face.rollNumber})' : _friendlyFaceStatus(face.badgeLabel),
                     style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black87),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    'Similarity: ${face.similarityScore.toStringAsFixed(3)}  \u2022  Threshold: ${(face.effectiveThreshold ?? _matchThreshold).toStringAsFixed(3)}',
+                    'Similarity: ${face.similarityScore.toStringAsFixed(3)} · Threshold: ${(face.effectiveThreshold ?? _matchThreshold).toStringAsFixed(3)}',
                     style: const TextStyle(fontSize: 9.5, color: Colors.black54),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ],
               ),
@@ -2546,19 +2715,26 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                   final cropBytes = _decodeDataUriBytes(face.faceCropBase64);
                   _startRecorrectWorkflow(
                     classroomCropBytes: cropBytes,
-                    currentPredictedLabel: isMatched ? '${face.fullName} (${face.rollNumber})' : 'Stranger',
+                    probeVector: face.probeVector,
+                    secondaryProbeVector: face.secondaryProbeVector,
+                    currentPredictedLabel: isMatched ? '${face.fullName} (${face.rollNumber})' : 'Not Enrolled',
                     preselectedStudentId: isMatched ? face.studentId : null,
                   );
                 },
-                icon: const Icon(Icons.auto_fix_high, size: 15),
-                label: const Text('Recorrect', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                icon: const Icon(Icons.auto_fix_high, size: 14),
+                label: const Text('Recorrect', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.bold)),
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
               ),
             IconButton(
               icon: const Icon(Icons.close, size: 18),
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
               onPressed: () {
                 setState(() {
                   _selectedFaceIndex = null;
@@ -2569,6 +2745,23 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         ),
       ),
     );
+  }
+
+  static String _friendlyFaceStatus(String raw) {
+    switch (raw.trim().toUpperCase()) {
+      case 'MATCHED':
+      case 'PRESENT':
+        return 'Matched';
+      case 'AMBIGUOUS_LOOKALIKE_CONFLICT':
+        return 'Lookalike Conflict';
+      case 'STRANGER':
+      case 'UNKNOWN':
+        return 'Not Enrolled';
+      case 'LOW_QUALITY':
+        return 'Low Clarity';
+      default:
+        return raw;
+    }
   }
 
   Widget _buildEmptyState() {
@@ -2593,7 +2786,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
             ),
             const SizedBox(height: 8),
             Text(
-              'Capture a group photo or multi-photo sweep burst. The system detects faces, extracts normalized embeddings, and matches against live PostgreSQL student identities.',
+              'Take a group photo or add multiple angles. The app finds faces and matches them against saved student photos.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 13, color: Colors.grey.shade700, height: 1.4),
             ),
@@ -2667,9 +2860,9 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     const SizedBox(width: 6),
                     Flexible(
                       child: Text(
-                        _learnedTemplatesCount > 0
-                            ? '$_inferenceEngineLabel: $_totalEnrolledStudents Students + $_learnedTemplatesCount Learned Poses'
-                            : '$_inferenceEngineLabel: $_totalEnrolledStudents Enrolled (${_currentModelOption['dim']})',
+                        _preferOnDevice
+                            ? '$_totalEnrolledStudents Students Ready${_learnedTemplatesCount > _totalEnrolledStudents ? ' · $_learnedTemplatesCount poses' : ''}'
+                            : '$_totalEnrolledStudents Students (${_currentModelOption['dim']})',
                         style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -2689,7 +2882,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                 color: _preferOnDevice ? const Color(0xFF065F46) : AppTheme.primaryNavy,
               ),
               label: Text(
-                _preferOnDevice ? 'Offline On-Device (No Server)' : 'Remote Server + Offline Fallback',
+                _preferOnDevice ? 'Mode: On This Phone' : 'Mode: College Server',
                 style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
                 overflow: TextOverflow.ellipsis,
               ),
@@ -2997,6 +3190,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                       final cropBytes = _decodeDataUriBytes(item.faceCropBase64);
                       _startRecorrectWorkflow(
                         classroomCropBytes: cropBytes,
+                        probeVector: item.probeVector,
+                        secondaryProbeVector: item.secondaryProbeVector,
                         currentPredictedLabel: '${item.fullName} (${item.rollNumber})',
                         preselectedStudentId: item.studentId,
                       );
@@ -3168,16 +3363,16 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Face #${item.faceIndex} — ${item.status}',
+                          'Face #${item.faceIndex} — ${_friendlyFaceStatus(item.status)}',
                           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: color),
                         ),
                         Text(
-                          item.badgeLabel,
+                          _friendlyFaceStatus(item.badgeLabel),
                           style: const TextStyle(fontSize: 11, color: Colors.grey),
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          'Attendance NOT Granted',
+                          'Not matched to enrolled student',
                           style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.red.shade800),
                         ),
                       ],
@@ -3193,6 +3388,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                             final cropBytes = _decodeDataUriBytes(item.faceCropBase64);
                             _startRecorrectWorkflow(
                               classroomCropBytes: cropBytes,
+                              probeVector: item.probeVector,
+                              secondaryProbeVector: item.secondaryProbeVector,
                               currentPredictedLabel: 'Face #${item.faceIndex} (Stranger)',
                             );
                           },

@@ -14,6 +14,7 @@ class SweepFrame {
   final Size? pixelSize;
   DemoAnalysisResponse? analysis;
   bool isAnalyzing;
+  String? analysisStatus;
   String? error;
 
   SweepFrame({
@@ -22,6 +23,7 @@ class SweepFrame {
     this.pixelSize,
     this.analysis,
     this.isAnalyzing = false,
+    this.analysisStatus,
     this.error,
   });
 }

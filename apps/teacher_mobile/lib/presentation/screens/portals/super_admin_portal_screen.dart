@@ -4,6 +4,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../logic/auth_provider.dart';
 import '../../../logic/session_provider.dart';
 import '../home_screen.dart';
+import '../../widgets/ui_formatters.dart';
 import 'clerk_directory_widget.dart';
 import 'developer_portal_screen.dart';
 
@@ -62,7 +63,12 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(controller: codeCtrl, decoration: const InputDecoration(labelText: 'Department Code (e.g. CSD)', border: OutlineInputBorder())),
+            TextField(
+              controller: codeCtrl,
+              textCapitalization: TextCapitalization.characters,
+              inputFormatters: [UpperCaseTextInputFormatter()],
+              decoration: const InputDecoration(labelText: 'Department Code (e.g. CSD)', border: OutlineInputBorder()),
+            ),
             const SizedBox(height: 10),
             TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'Department Name', border: OutlineInputBorder())),
           ],
@@ -145,10 +151,12 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
             const SizedBox(height: 6),
             ..._departments.map((d) => Card(
                   elevation: 0,
+                  margin: const EdgeInsets.only(bottom: 6),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10), side: const BorderSide(color: AppTheme.borderLight)),
                   child: ListTile(
                     dense: true,
-                    title: Text('${d['code']} — ${d['name']}', style: const TextStyle(fontWeight: FontWeight.w600)),
-                    subtitle: Text('ID: ${d['id']}', style: const TextStyle(fontSize: 11)),
+                    leading: StatusPill(label: d['code']?.toString() ?? '-', color: AppTheme.primaryNavy),
+                    title: Text(d['name']?.toString() ?? '', style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
                   ),
                 )),
           ],
@@ -165,7 +173,7 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
             return Card(
               child: ListTile(
                 title: Text('${s['full_name']} (${s['roll_number']})'),
-                subtitle: Text('Status: ${s['status']}'),
+                subtitle: Text(formatStatusLabel(s['status']?.toString())),
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -214,8 +222,14 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
               margin: const EdgeInsets.only(bottom: 8),
               child: ListTile(
                 dense: true,
-                title: Text(ev['action']?.toString() ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-                subtitle: Text('${ev['reason'] ?? ''}\n${ev['timestamp'] ?? ''}', style: const TextStyle(fontSize: 11)),
+                title: Text(formatStatusLabel(ev['action']?.toString()), style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                subtitle: Text(
+                  [
+                    if ((ev['reason']?.toString() ?? '').isNotEmpty) ev['reason'].toString(),
+                    formatTimestampShort(ev['timestamp']?.toString()),
+                  ].where((s) => s.isNotEmpty).join('\n'),
+                  style: const TextStyle(fontSize: 12),
+                ),
               ),
             );
           },
@@ -228,7 +242,7 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
       appBar: AppBar(
         backgroundColor: AppTheme.primaryNavy,
         foregroundColor: Colors.white,
-        title: const Text('K² Super Admin Console', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+        title: const Text('Campus Administration', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
         actions: [
           IconButton(icon: const Icon(Icons.logout), onPressed: () => ref.read(authProvider.notifier).logout()),
         ],
@@ -241,9 +255,9 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
         onTap: (i) => setState(() => _tabIndex = i),
         items: const [
           BottomNavigationBarItem(icon: Icon(Icons.account_balance_outlined), label: 'Campus'),
-          BottomNavigationBarItem(icon: Icon(Icons.mark_email_read_outlined), label: 'Clerk Users'),
-          BottomNavigationBarItem(icon: Icon(Icons.how_to_reg_outlined), label: 'Biometrics'),
-          BottomNavigationBarItem(icon: Icon(Icons.receipt_long_outlined), label: 'Audit'),
+          BottomNavigationBarItem(icon: Icon(Icons.manage_accounts_outlined), label: 'Staff Access'),
+          BottomNavigationBarItem(icon: Icon(Icons.how_to_reg_outlined), label: 'Enrollments'),
+          BottomNavigationBarItem(icon: Icon(Icons.receipt_long_outlined), label: 'Activity'),
         ],
       ),
     );

@@ -970,14 +970,12 @@ def test_admin_without_department_or_cross_department_appeals_and_corrections_bl
     assert exc_cross_corr.value.reason_code == "DEPARTMENT_ACCESS_RESTRICTED"
 
 
-def test_demo_unauthenticated_isolation(db_session: Session, seed_data, monkeypatch):
+def test_demo_unauthenticated_isolation(db_session: Session, seed_data):
     """The demo workflow never loads an institutional gallery."""
     import io
-    from app.core.config import settings
     from app.domain.models.student import EnrollmentProfile, EnrollmentSubmission
     from app.domain.enums import EnrollmentSubmissionStatus
 
-    monkeypatch.setattr(settings, "DEMO_SYNTHETIC_GALLERY", False)
     student = seed_data["students"][0]
     profile = EnrollmentProfile(
         student_id=student.id,

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_sqlcipher/sqflite.dart';
+import '../utils/kucet_roll_parser.dart';
 
 /// Thrown when an encrypted local biometric database exists without its Android Keystore key.
 class BiometricKeyLostException implements Exception {
@@ -83,7 +84,7 @@ class LocalDatabaseService {
   factory LocalDatabaseService() => _instance;
   LocalDatabaseService._internal();
 
-  static const int _schemaVersion = 10;
+  static const int _schemaVersion = 12;
   static const String globalStrangerScope = '__GLOBAL_STRANGER__';
   static const String _dbFileName = 'kucet_frs_offline.db';
   static final List<int> _sqlitePlaintextMagic = utf8.encode('SQLite format 3\x00');
@@ -189,6 +190,15 @@ class LocalDatabaseService {
       password: dbKey,
       version: _schemaVersion,
       onCreate: (db, version) async => _createTables(db),
+      onUpgrade: (db, oldVersion, newVersion) async {
+        await _createTables(db);
+        if (oldVersion < 12) {
+          await db.execute(
+            "DELETE FROM standalone_sync_outbox WHERE payload_json NOT LIKE '%explicit_photo_upload%' AND action = 'UPSERT'",
+          );
+          await db.delete('sync_metadata', where: 'meta_key = ?', whereArgs: ['last_pull_cursor']);
+        }
+      },
     );
     try {
       await encryptedDb.transaction((txn) async {
@@ -281,6 +291,12 @@ class LocalDatabaseService {
           await db.execute('DROP TABLE IF EXISTS class_packs');
         }
         await _createTables(db);
+        if (oldVersion < 12) {
+          await db.execute(
+            "DELETE FROM standalone_sync_outbox WHERE payload_json NOT LIKE '%explicit_photo_upload%' AND action = 'UPSERT'",
+          );
+          await db.delete('sync_metadata', where: 'meta_key = ?', whereArgs: ['last_pull_cursor']);
+        }
       },
     );
 
@@ -404,6 +420,39 @@ class LocalDatabaseService {
     ''');
 
     await db.execute('CREATE INDEX IF NOT EXISTS idx_neg_excl_ns ON standalone_negative_exclusions (namespace, student_id)');
+
+    // Encrypted outbox & cursor tables for automatic bidirectional E2EE sync
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS standalone_sync_outbox (
+        op_id TEXT PRIMARY KEY,
+        entity_type TEXT NOT NULL,
+        student_id TEXT NOT NULL,
+        roll_number TEXT NOT NULL,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_outbox_updated ON standalone_sync_outbox (updated_at)');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS standalone_sync_rejected_ops (
+        op_id TEXT PRIMARY KEY,
+        student_id TEXT NOT NULL,
+        roll_number TEXT NOT NULL,
+        action TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        error_message TEXT NOT NULL,
+        rejected_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_metadata (
+        meta_key TEXT PRIMARY KEY,
+        meta_value TEXT NOT NULL
+      )
+    ''');
   }
 
   /// Clears cached student portraits and templates on logout / consent purge / account switch.
@@ -788,11 +837,10 @@ class LocalDatabaseService {
     return dot / (sqrt(normA) * sqrt(normB));
   }
 
+  // Restrict bootstrap ingestion strictly to app-private sandbox paths (never shared /sdcard storage).
   static const List<String> _bootstrapSyncPaths = [
     '/data/user/0/com.kucet.frs.frs_teacher_app/files/offline_gallery_sync.json',
     '/data/user/0/com.kucet.frs.frs_teacher_app/app_flutter/offline_gallery_sync.json',
-    '/sdcard/Android/data/com.kucet.frs.frs_teacher_app/files/offline_gallery_sync.json',
-    '/storage/emulated/0/Android/data/com.kucet.frs.frs_teacher_app/files/offline_gallery_sync.json',
   ];
 
   bool _isSyncingBootstrap = false;
@@ -806,6 +854,7 @@ class LocalDatabaseService {
       }
       if (_db != null && !_isSyncingBootstrap) {
         await syncBootstrapBundleIfPresent(databaseOverride: _db);
+        await backfillOutboxIfNeeded(databaseOverride: _db);
       }
       return _db;
     } catch (e) {
@@ -965,8 +1014,9 @@ class LocalDatabaseService {
     String academicYear = '1',
     String? portraitBase64,
     required Map<String, List<double>> embeddingsByNamespace,
+    bool replacePrimaryEmbeddings = false,
   }) async {
-    final cleanRoll = rollNumber.trim();
+    final cleanRoll = rollNumber.trim().toUpperCase();
     final cleanName = fullName.trim();
     if (cleanRoll.isEmpty || cleanName.isEmpty) {
       throw ArgumentError('Roll number and full name are required.');
@@ -982,29 +1032,50 @@ class LocalDatabaseService {
 
     final existing = await database.query(
       'standalone_students',
-      columns: ['student_id'],
-      where: 'roll_number = ?',
+      columns: ['student_id', 'portrait_base64'],
+      where: 'UPPER(TRIM(roll_number)) = ?',
       whereArgs: [cleanRoll],
       limit: 1,
     );
     final studentId = existing.isNotEmpty
         ? existing.first['student_id'] as String
         : 'local_${DateTime.now().microsecondsSinceEpoch}';
+    final hadNoPortraitBefore = existing.isEmpty ||
+        ((existing.first['portrait_base64'] as String?) ?? '').trim().isEmpty;
+    final shouldReplacePrimary = replacePrimaryEmbeddings || hadNoPortraitBefore;
+    final hasPortrait = portraitBase64 != null && portraitBase64.trim().isNotEmpty;
+
+    final parsedRoll = KucetRollParser.parse(cleanRoll);
+    final cleanDeptRaw = department.trim();
+    final resolvedDept = (cleanDeptRaw.isEmpty || cleanDeptRaw.toUpperCase() == 'ALL')
+        ? (parsedRoll?.departmentCode ?? 'ALL')
+        : cleanDeptRaw;
+
+    final cleanYearRaw = academicYear.trim();
+    final resolvedYear = (cleanYearRaw.isEmpty || cleanYearRaw.toUpperCase() == 'ALL')
+        ? (parsedRoll?.batchRange ?? 'ALL')
+        : cleanYearRaw;
 
     await database.transaction((txn) async {
+      final nowIso = DateTime.now().toUtc().toIso8601String();
       await txn.insert(
         'standalone_students',
         {
           'student_id': studentId,
           'roll_number': cleanRoll,
           'full_name': cleanName,
-          'department': department.trim().isEmpty ? 'ALL' : department.trim(),
-          'academic_year': academicYear.trim().isEmpty ? '1' : academicYear.trim(),
+          'department': resolvedDept,
+          'academic_year': resolvedYear,
           'portrait_base64': portraitBase64,
-          'created_at': DateTime.now().toIso8601String(),
+          'created_at': nowIso,
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
+
+      if (shouldReplacePrimary) {
+        await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [studentId]);
+        await txn.delete('standalone_negative_exclusions', where: 'student_id = ?', whereArgs: [studentId]);
+      }
 
       for (final entry in embeddingsByNamespace.entries) {
         final existingPrimary = await txn.query(
@@ -1014,7 +1085,7 @@ class LocalDatabaseService {
           whereArgs: [studentId, entry.key],
           limit: 1,
         );
-        if (existingPrimary.isEmpty) {
+        if (existingPrimary.isEmpty || shouldReplacePrimary) {
           await txn.insert(
             'standalone_embeddings',
             {
@@ -1037,16 +1108,42 @@ class LocalDatabaseService {
               'vector_json': jsonEncode(entry.value),
               'source_kind': 'ENROLLED_POSE',
               'quality_score': 90.0,
-              'created_at': DateTime.now().toIso8601String(),
+              'created_at': nowIso,
             },
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
         }
       }
+
+      await _enqueueStudentUpsertTxn(
+        txn,
+        studentId: studentId,
+        nowIso: nowIso,
+        explicitPhotoUpload: hasPortrait,
+      );
     });
 
     _standaloneRevision++;
     return studentId;
+  }
+
+  static String? _buildYearFilterClause(String column, String? academicYear, List<dynamic> args) {
+    final yr = (academicYear ?? '').trim().toUpperCase();
+    if (yr.isEmpty || yr == 'ALL') return null;
+    if (yr == '1' || yr == '1ST' || yr == 'FIRST YEAR' || yr == '2026-2030') {
+      return "($column = 'ALL' OR $column = '1' OR LOWER($column) LIKE '%first%' OR LOWER($column) LIKE '%1st%' OR $column LIKE '%2026-2030%' OR $column LIKE '%2030%')";
+    }
+    if (yr == '2' || yr == '2ND' || yr == 'SECOND YEAR' || yr == '2025-2029') {
+      return "($column = 'ALL' OR $column = '2' OR LOWER($column) LIKE '%second%' OR LOWER($column) LIKE '%2nd%' OR $column LIKE '%2025-2029%' OR $column LIKE '%2029%')";
+    }
+    if (yr == '3' || yr == '3RD' || yr == 'THIRD YEAR' || yr == '2024-2028') {
+      return "($column = 'ALL' OR $column = '3' OR $column LIKE '%2024-2028%' OR $column LIKE '%2028%' OR ((LOWER($column) LIKE '%3rd%' OR LOWER($column) LIKE '%third%') AND $column NOT LIKE '%2027%'))";
+    }
+    if (yr == '4' || yr == '4TH' || yr == 'FINAL YEAR' || yr == '2023-2027') {
+      return "($column = 'ALL' OR $column = '4' OR LOWER($column) LIKE '%4th%' OR LOWER($column) LIKE '%fourth%' OR LOWER($column) LIKE '%final%' OR $column LIKE '%2023-2027%' OR $column LIKE '%2027%')";
+    }
+    args.add(academicYear!.trim());
+    return "($column = ? OR $column = 'ALL')";
   }
 
   /// Returns locally enrolled standalone identities for offline recognition.
@@ -1063,9 +1160,9 @@ class LocalDatabaseService {
       whereClauses.add("(department = ? OR department = 'ALL')");
       args.add(department);
     }
-    if (academicYear != null && academicYear.isNotEmpty && academicYear != 'ALL') {
-      whereClauses.add("(academic_year = ? OR academic_year = 'ALL')");
-      args.add(academicYear);
+    final yearClause = _buildYearFilterClause('academic_year', academicYear, args);
+    if (yearClause != null) {
+      whereClauses.add(yearClause);
     }
 
     return database.query(
@@ -1091,9 +1188,9 @@ class LocalDatabaseService {
       whereClauses.add("(ss.department = ? OR ss.department = 'ALL')");
       args.add(department);
     }
-    if (academicYear != null && academicYear.isNotEmpty && academicYear != 'ALL') {
-      whereClauses.add("(ss.academic_year = ? OR ss.academic_year = 'ALL')");
-      args.add(academicYear);
+    final yearClause = _buildYearFilterClause('ss.academic_year', academicYear, args);
+    if (yearClause != null) {
+      whereClauses.add(yearClause);
     }
 
     return database.rawQuery(
@@ -1313,10 +1410,11 @@ class LocalDatabaseService {
           whereArgs: [scopeStudentId, namespace],
         );
         for (final row in bankRows) {
-          if (row['source_kind'] == 'ADAPTIVE') {
+          final kind = row['source_kind']?.toString() ?? '';
+          if (kind == 'ADAPTIVE' || kind == 'TEACHER_RECORRECT') {
             try {
               final v = (jsonDecode(row['vector_json'] as String) as List).map((x) => (x as num).toDouble()).toList();
-              if (computeCosineSimilarity(vector, v) >= 0.85) {
+              if (computeCosineSimilarity(vector, v) >= 0.72) {
                 await txn.delete('standalone_template_bank', where: 'template_id = ?', whereArgs: [row['template_id']]);
               }
             } catch (_) {}
@@ -1377,6 +1475,49 @@ class LocalDatabaseService {
     return (global: global, perStudent: perStudent);
   }
 
+  /// Clears any stored negative exclusion rules that match [vector] for [globalStrangerScope]
+  /// or [targetStudentId] so a teacher's explicit Verify & Train override immediately takes effect.
+  Future<int> clearMatchingNegativeExclusions({
+    String? targetStudentId,
+    required String namespace,
+    required List<double> vector,
+    double cosineThreshold = 0.65,
+  }) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null || vector.isEmpty) return 0;
+
+    final scopes = <String>{globalStrangerScope};
+    if (targetStudentId != null && targetStudentId.isNotEmpty) {
+      scopes.add(targetStudentId);
+    }
+    final placeholders = List.filled(scopes.length, '?').join(', ');
+    final rows = await database.query(
+      'standalone_negative_exclusions',
+      columns: ['exclusion_id', 'vector_json'],
+      where: 'namespace = ? AND student_id IN ($placeholders)',
+      whereArgs: [namespace, ...scopes],
+    );
+
+    final toDelete = <String>[];
+    for (final row in rows) {
+      try {
+        final v = (jsonDecode(row['vector_json'] as String) as List).map((x) => (x as num).toDouble()).toList();
+        if (computeCosineSimilarity(vector, v) >= cosineThreshold) {
+          toDelete.add(row['exclusion_id'] as String);
+        }
+      } catch (_) {}
+    }
+    if (toDelete.isEmpty) return 0;
+
+    await database.transaction((txn) async {
+      for (final id in toDelete) {
+        await txn.delete('standalone_negative_exclusions', where: 'exclusion_id = ?', whereArgs: [id]);
+      }
+    });
+    _standaloneRevision++;
+    return toDelete.length;
+  }
+
   /// Clears stored negative exclusion rules. Returns `false` if storage is unavailable.
   Future<bool> clearNegativeExclusions() async {
     final database = await _ensureStandaloneDb();
@@ -1396,17 +1537,1079 @@ class LocalDatabaseService {
   }
 
   /// Removes a standalone local student identity, embeddings, and student-scoped exclusions.
-  /// Preserves globalStrangerScope exclusion rules. Returns `false` if storage is unavailable.
-  Future<bool> deleteStandaloneIdentity(String studentId) async {
-    final database = await _ensureStandaloneDb();
+  /// Enqueues an encrypted sync tombstone so the server also removes the record on next sync.
+  Future<bool> deleteStandaloneIdentity(String studentId, {Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
     if (database == null) return false;
     await database.transaction((txn) async {
+      final rows = await txn.query(
+        'standalone_students',
+        columns: ['roll_number'],
+        where: 'student_id = ?',
+        whereArgs: [studentId],
+        limit: 1,
+      );
+      final roll = rows.isNotEmpty ? (rows.first['roll_number'] as String? ?? '') : '';
       await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [studentId]);
       await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [studentId]);
       await txn.delete('standalone_negative_exclusions', where: 'student_id = ?', whereArgs: [studentId]);
       await txn.delete('standalone_students', where: 'student_id = ?', whereArgs: [studentId]);
+      await txn.delete('standalone_sync_outbox', where: 'student_id = ?', whereArgs: [studentId]);
+      if (roll.isNotEmpty) {
+        await txn.delete('standalone_sync_outbox', where: 'UPPER(TRIM(roll_number)) = ?', whereArgs: [roll.trim().toUpperCase()]);
+        final nowIso = DateTime.now().toUtc().toIso8601String();
+        final opId = 'del_${studentId}_${DateTime.now().microsecondsSinceEpoch}';
+        await txn.insert(
+          'standalone_sync_outbox',
+          {
+            'op_id': opId,
+            'entity_type': 'STUDENT',
+            'student_id': studentId,
+            'roll_number': roll,
+            'action': 'DELETE',
+            'payload_json': jsonEncode({
+              'op_id': opId,
+              'action': 'DELETE',
+              'student_id': studentId,
+              'roll_number': roll,
+            }),
+            'updated_at': nowIso,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
     });
     _standaloneRevision++;
     return true;
+  }
+
+  /// Loads every student photo record saved in on-device storage (both phone-saved photos and offline packs).
+  Future<List<Map<String, dynamic>>> loadAllLocalPhotoRecords({Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return const [];
+
+    final standaloneRows = await database.rawQuery('''
+      SELECT
+        ss.student_id,
+        ss.roll_number,
+        ss.full_name,
+        ss.department,
+        ss.academic_year,
+        ss.portrait_base64,
+        ss.created_at,
+        (SELECT COUNT(*) FROM standalone_template_bank stb WHERE stb.student_id = ss.student_id) AS pose_count,
+        (SELECT COUNT(*) FROM standalone_embeddings se WHERE se.student_id = ss.student_id) AS model_count
+      FROM standalone_students ss
+      ORDER BY UPPER(TRIM(ss.roll_number)) ASC, ss.created_at DESC
+    ''');
+
+    final packRows = await database.rawQuery('''
+      SELECT
+        es.student_id,
+        es.pack_id,
+        es.roll_number,
+        es.full_name,
+        es.department,
+        es.academic_year,
+        es.portrait_base64,
+        cp.title AS pack_title
+      FROM enrolled_students es
+      LEFT JOIN class_packs cp ON cp.id = es.pack_id
+      WHERE es.is_active = 1
+      ORDER BY UPPER(TRIM(es.roll_number)) ASC
+    ''');
+
+    final records = <Map<String, dynamic>>[];
+    for (final r in standaloneRows) {
+      records.add({
+        ...r,
+        'storage_kind': 'standalone',
+        'source_label': 'Saved on Phone',
+      });
+    }
+    for (final r in packRows) {
+      records.add({
+        ...r,
+        'pose_count': 1,
+        'model_count': 1,
+        'storage_kind': 'pack',
+        'source_label': (r['pack_title']?.toString().isNotEmpty ?? false)
+            ? r['pack_title'].toString()
+            : 'Offline Class Pack',
+      });
+    }
+    return records;
+  }
+
+  /// Plans duplicate student & template cleanup without side effects.
+  @visibleForTesting
+  static ({
+    List<({String keepId, String dropId, String normRoll, String? fallbackPortrait})> duplicatePairs,
+    List<String> duplicateTemplateIds,
+    List<({String packId, String studentId})> duplicatePackRows,
+  }) planLocalDatabaseDeduplication({
+    required List<Map<String, dynamic>> standaloneRows,
+    required List<Map<String, dynamic>> templateRows,
+    required List<Map<String, dynamic>> packRows,
+  }) {
+    final byNormRoll = <String, List<Map<String, dynamic>>>{};
+    for (final row in standaloneRows) {
+      final normRoll = (row['roll_number'] as String? ?? '').trim().toUpperCase();
+      if (normRoll.isEmpty) continue;
+      byNormRoll.putIfAbsent(normRoll, () => []).add(row);
+    }
+
+    final duplicatePairs = <({String keepId, String dropId, String normRoll, String? fallbackPortrait})>[];
+    for (final entry in byNormRoll.entries) {
+      if (entry.value.length <= 1) continue;
+      final sorted = List<Map<String, dynamic>>.from(entry.value)
+        ..sort((a, b) {
+          final aHasImg = (a['portrait_base64'] as String? ?? '').trim().isNotEmpty ? 1 : 0;
+          final bHasImg = (b['portrait_base64'] as String? ?? '').trim().isNotEmpty ? 1 : 0;
+          if (aHasImg != bHasImg) return bHasImg.compareTo(aHasImg);
+          final aPg = (a['student_id'] as String? ?? '').startsWith('pg_') ? 1 : 0;
+          final bPg = (b['student_id'] as String? ?? '').startsWith('pg_') ? 1 : 0;
+          if (aPg != bPg) return bPg.compareTo(aPg);
+          return (b['created_at'] as String? ?? '').compareTo(a['created_at'] as String? ?? '');
+        });
+      final keepId = sorted.first['student_id'] as String;
+      for (int i = 1; i < sorted.length; i++) {
+        duplicatePairs.add((
+          keepId: keepId,
+          dropId: sorted[i]['student_id'] as String,
+          normRoll: entry.key,
+          fallbackPortrait: sorted[i]['portrait_base64'] as String?,
+        ));
+      }
+    }
+
+    final duplicateTemplateIds = <String>[];
+    final seenByStudentNs = <String, List<List<double>>>{};
+    final seenJson = <String>{};
+
+    for (final row in templateRows) {
+      final tid = row['template_id'] as String;
+      final sid = row['student_id'] as String;
+      final ns = row['namespace'] as String;
+      final vJson = (row['vector_json'] as String? ?? '').trim();
+      final exactKey = '$sid|$ns|$vJson';
+      if (!seenJson.add(exactKey)) {
+        duplicateTemplateIds.add(tid);
+        continue;
+      }
+      try {
+        final vec = (jsonDecode(vJson) as List).map((e) => (e as num).toDouble()).toList();
+        final bucketKey = '$sid|$ns';
+        final existingVecs = seenByStudentNs.putIfAbsent(bucketKey, () => []);
+        final isNearDup = existingVecs.any((e) => computeCosineSimilarity(e, vec) >= 0.995);
+        if (isNearDup) {
+          duplicateTemplateIds.add(tid);
+        } else {
+          existingVecs.add(vec);
+        }
+      } catch (_) {}
+    }
+
+    final seenPackRoll = <String>{};
+    final duplicatePackRows = <({String packId, String studentId})>[];
+    for (final row in packRows) {
+      final packId = row['pack_id'] as String? ?? '';
+      final sid = row['student_id'] as String? ?? '';
+      final normRoll = (row['roll_number'] as String? ?? '').trim().toUpperCase();
+      if (normRoll.isEmpty) continue;
+      if (!seenPackRoll.add('$packId|$normRoll')) {
+        duplicatePackRows.add((packId: packId, studentId: sid));
+      }
+    }
+
+    return (
+      duplicatePairs: duplicatePairs,
+      duplicateTemplateIds: duplicateTemplateIds,
+      duplicatePackRows: duplicatePackRows,
+    );
+  }
+
+  /// Removes all extra learned angles (keeping only primary enrolled embeddings) for a student.
+  Future<int> clearExtraTemplatesForStudent(String studentId, {Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return 0;
+    final deleted = await database.delete(
+      'standalone_template_bank',
+      where: 'student_id = ?',
+      whereArgs: [studentId],
+    );
+    await database.delete(
+      'standalone_negative_exclusions',
+      where: 'student_id = ?',
+      whereArgs: [studentId],
+    );
+    if (deleted > 0) _standaloneRevision++;
+    return deleted;
+  }
+
+  /// Counts (dryRun: true) or merges & deletes (dryRun: false) duplicate local student records
+  /// and duplicate/near-identical saved face poses in on-device encrypted storage.
+  Future<({int duplicateStudents, int duplicatePoses, int removedRecords})> inspectAndDeduplicateLocalDatabase({
+    bool dryRun = true,
+    Database? databaseOverride,
+  }) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) {
+      return (duplicateStudents: 0, duplicatePoses: 0, removedRecords: 0);
+    }
+
+    final standaloneRows = await database.query(
+      'standalone_students',
+      orderBy: 'created_at DESC',
+    );
+    final templates = await database.query(
+      'standalone_template_bank',
+      orderBy: 'student_id ASC, namespace ASC, created_at DESC',
+    );
+    final packRows = await database.query(
+      'enrolled_students',
+      columns: ['pack_id', 'student_id', 'roll_number', 'portrait_base64'],
+      orderBy: 'pack_id ASC, roll_number ASC, student_id ASC',
+    );
+
+    final plan = planLocalDatabaseDeduplication(
+      standaloneRows: standaloneRows,
+      templateRows: templates,
+      packRows: packRows,
+    );
+    final duplicatePairs = plan.duplicatePairs;
+    final duplicateTemplateIds = plan.duplicateTemplateIds;
+    final duplicatePackRows = plan.duplicatePackRows;
+    final dupStudents = duplicatePairs.length + duplicatePackRows.length;
+
+    if (dryRun) {
+      return (
+        duplicateStudents: dupStudents,
+        duplicatePoses: duplicateTemplateIds.length,
+        removedRecords: 0,
+      );
+    }
+
+    int removed = 0;
+    await database.transaction((txn) async {
+      for (final dup in duplicatePairs) {
+        final keepRow = await txn.query(
+          'standalone_students',
+          columns: ['portrait_base64'],
+          where: 'student_id = ?',
+          whereArgs: [dup.keepId],
+          limit: 1,
+        );
+        final keepPortrait = (keepRow.isNotEmpty ? keepRow.first['portrait_base64'] as String? : null) ?? '';
+        if (keepPortrait.trim().isEmpty && (dup.fallbackPortrait ?? '').trim().isNotEmpty) {
+          await txn.update(
+            'standalone_students',
+            {'portrait_base64': dup.fallbackPortrait, 'roll_number': dup.normRoll},
+            where: 'student_id = ?',
+            whereArgs: [dup.keepId],
+          );
+        } else {
+          await txn.update(
+            'standalone_students',
+            {'roll_number': dup.normRoll},
+            where: 'student_id = ?',
+            whereArgs: [dup.keepId],
+          );
+        }
+        await txn.rawUpdate(
+          'UPDATE OR IGNORE standalone_embeddings SET student_id = ? WHERE student_id = ?',
+          [dup.keepId, dup.dropId],
+        );
+        await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [dup.dropId]);
+        await txn.rawUpdate(
+          'UPDATE OR IGNORE standalone_template_bank SET student_id = ? WHERE student_id = ?',
+          [dup.keepId, dup.dropId],
+        );
+        await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [dup.dropId]);
+        await txn.rawUpdate(
+          'UPDATE OR IGNORE standalone_negative_exclusions SET student_id = ? WHERE student_id = ?',
+          [dup.keepId, dup.dropId],
+        );
+        await txn.delete('standalone_negative_exclusions', where: 'student_id = ?', whereArgs: [dup.dropId]);
+        // Reconcile pending sync outbox entries before deleting the dropped row so its stale snapshot
+        // cannot upload while any valid local edits on the merged survivor are preserved.
+        final dropOutbox = await txn.query(
+          'standalone_sync_outbox',
+          columns: ['action', 'payload_json'],
+          where: 'student_id = ?',
+          whereArgs: [dup.dropId],
+        );
+        bool dropHadPendingUpsert = false;
+        bool dropHadExplicitPhoto = false;
+        for (final row in dropOutbox) {
+          if (row['action']?.toString() == 'UPSERT') {
+            dropHadPendingUpsert = true;
+            try {
+              final decoded = jsonDecode(row['payload_json'] as String) as Map<String, dynamic>;
+              if (decoded['explicit_photo_upload'] == true) {
+                dropHadExplicitPhoto = true;
+              }
+            } catch (_) {}
+          }
+        }
+        await txn.delete('standalone_sync_outbox', where: 'student_id = ?', whereArgs: [dup.dropId]);
+        if (dropHadPendingUpsert) {
+          final keepOutbox = await txn.query(
+            'standalone_sync_outbox',
+            columns: ['op_id'],
+            where: 'student_id = ? AND action = ?',
+            whereArgs: [dup.keepId, 'UPSERT'],
+            limit: 1,
+          );
+          if (keepOutbox.isEmpty || dropHadExplicitPhoto) {
+            await _enqueueStudentUpsertTxn(
+              txn,
+              studentId: dup.keepId,
+              nowIso: DateTime.now().toUtc().toIso8601String(),
+              explicitPhotoUpload: dropHadExplicitPhoto,
+            );
+          }
+        }
+        removed += await txn.delete('standalone_students', where: 'student_id = ?', whereArgs: [dup.dropId]);
+      }
+
+      for (final tid in duplicateTemplateIds) {
+        removed += await txn.delete('standalone_template_bank', where: 'template_id = ?', whereArgs: [tid]);
+      }
+
+      for (final pdup in duplicatePackRows) {
+        await txn.delete(
+          'student_embeddings',
+          where: 'pack_id = ? AND student_id = ?',
+          whereArgs: [pdup.packId, pdup.studentId],
+        );
+        removed += await txn.delete(
+          'enrolled_students',
+          where: 'pack_id = ? AND student_id = ?',
+          whereArgs: [pdup.packId, pdup.studentId],
+        );
+      }
+    });
+
+    if (removed > 0) _standaloneRevision++;
+    return (
+      duplicateStudents: dupStudents,
+      duplicatePoses: duplicateTemplateIds.length,
+      removedRecords: removed,
+    );
+  }
+
+  /// Finds different student entries (`roll_number` differs) that appear to be the SAME person:
+  /// either identical saved portrait bytes or very high face similarity (`>= minSimilarity`).
+  Future<
+      List<
+          ({
+            Map<String, dynamic> studentA,
+            Map<String, dynamic> studentB,
+            double similarity,
+            bool exactPhotoMatch,
+            String reason,
+          })>> findCrossStudentDuplicateFaces({
+    double minSimilarity = 0.72,
+    Database? databaseOverride,
+  }) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return const [];
+
+    final students = await database.query(
+      'standalone_students',
+      orderBy: 'roll_number ASC',
+    );
+    if (students.length < 2) return const [];
+
+    final embRows = await database.query(
+      'standalone_embeddings',
+      columns: ['student_id', 'namespace', 'vector_json'],
+    );
+    final embByStudent = <String, Map<String, List<double>>>{};
+    for (final row in embRows) {
+      final sid = row['student_id'] as String? ?? '';
+      final ns = row['namespace'] as String? ?? '';
+      final raw = row['vector_json'] as String? ?? '';
+      if (sid.isEmpty || ns.isEmpty || raw.isEmpty) continue;
+      try {
+        final vec = (jsonDecode(raw) as List).map((e) => (e as num).toDouble()).toList();
+        if (vec.isNotEmpty) {
+          embByStudent.putIfAbsent(sid, () => {})[ns] = vec;
+        }
+      } catch (_) {}
+    }
+
+    String cleanB64(String? raw) {
+      if (raw == null) return '';
+      final t = raw.trim();
+      final comma = t.indexOf(',');
+      return comma >= 0 ? t.substring(comma + 1).trim() : t;
+    }
+
+    final cleanPhotoBySid = <String, String>{};
+    for (final s in students) {
+      final sid = s['student_id'] as String? ?? '';
+      cleanPhotoBySid[sid] = cleanB64(s['portrait_base64'] as String?);
+    }
+
+    final conflicts = <({
+      Map<String, dynamic> studentA,
+      Map<String, dynamic> studentB,
+      double similarity,
+      bool exactPhotoMatch,
+      String reason,
+    })>[];
+
+    const preferredNamespaces = ['mobilefacenet_512d_v1', 'sface_128d_v1'];
+    for (int i = 0; i < students.length; i++) {
+      final a = students[i];
+      final sidA = a['student_id'] as String? ?? '';
+      final rollA = (a['roll_number'] as String? ?? '').trim().toUpperCase();
+      final photoA = cleanPhotoBySid[sidA] ?? '';
+      final embMapA = embByStudent[sidA];
+
+      for (int j = i + 1; j < students.length; j++) {
+        final b = students[j];
+        final sidB = b['student_id'] as String? ?? '';
+        final rollB = (b['roll_number'] as String? ?? '').trim().toUpperCase();
+        if (rollA.isNotEmpty && rollB.isNotEmpty && rollA == rollB) continue;
+
+        final photoB = cleanPhotoBySid[sidB] ?? '';
+        if (photoA.length > 32 && photoB.length > 32 && photoA == photoB) {
+          conflicts.add((
+            studentA: Map<String, dynamic>.from(a),
+            studentB: Map<String, dynamic>.from(b),
+            similarity: 1.0,
+            exactPhotoMatch: true,
+            reason: 'Identical photo saved under two names',
+          ));
+          continue;
+        }
+
+        final embMapB = embByStudent[sidB];
+        if (embMapA == null || embMapB == null) continue;
+        double bestSim = -1.0;
+        for (final ns in preferredNamespaces) {
+          final va = embMapA[ns];
+          final vb = embMapB[ns];
+          if (va != null && vb != null && va.length == vb.length) {
+            final sim = computeCosineSimilarity(va, vb);
+            if (sim > bestSim) bestSim = sim;
+          }
+        }
+        if (bestSim >= minSimilarity) {
+          conflicts.add((
+            studentA: Map<String, dynamic>.from(a),
+            studentB: Map<String, dynamic>.from(b),
+            similarity: bestSim,
+            exactPhotoMatch: false,
+            reason: 'Same person face (${(bestSim * 100).round()}% match)',
+          ));
+        }
+      }
+    }
+
+    conflicts.sort((x, y) => y.similarity.compareTo(x.similarity));
+    return conflicts;
+  }
+
+  /// Removes a phone-saved student record cleanly and queues a cloud sync DELETE if applicable.
+  Future<bool> deleteStandaloneStudentRecord({
+    required String studentId,
+    Database? databaseOverride,
+  }) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return false;
+    final rows = await database.query(
+      'standalone_students',
+      columns: ['roll_number'],
+      where: 'student_id = ?',
+      whereArgs: [studentId],
+      limit: 1,
+    );
+    final roll = rows.isNotEmpty ? (rows.first['roll_number'] as String? ?? '').trim().toUpperCase() : '';
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    int removed = 0;
+    await database.transaction((txn) async {
+      await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [studentId]);
+      await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [studentId]);
+      await txn.delete('standalone_negative_exclusions', where: 'student_id = ?', whereArgs: [studentId]);
+      removed = await txn.delete('standalone_students', where: 'student_id = ?', whereArgs: [studentId]);
+      if (removed > 0 && roll.isNotEmpty) {
+        await txn.delete('standalone_sync_outbox', where: 'student_id = ?', whereArgs: [studentId]);
+        final opId = 'del_${studentId}_${DateTime.now().microsecondsSinceEpoch}';
+        await txn.insert(
+          'standalone_sync_outbox',
+          {
+            'op_id': opId,
+            'entity_type': 'STUDENT',
+            'student_id': studentId,
+            'roll_number': roll,
+            'action': 'DELETE',
+            'payload_json': jsonEncode({
+              'op_id': opId,
+              'action': 'DELETE',
+              'student_id': studentId,
+              'roll_number': roll,
+            }),
+            'updated_at': nowIso,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+    if (removed > 0) _standaloneRevision++;
+    return removed > 0;
+  }
+
+  /// Updates a student's saved local name, roll number, department, or year and queues sync push.
+  Future<bool> updateStandaloneStudentRecord({
+    required String studentId,
+    required String rollNumber,
+    required String fullName,
+    String? department,
+    String? academicYear,
+    Database? databaseOverride,
+  }) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return false;
+    await database.transaction((txn) async {
+      await txn.update(
+        'standalone_students',
+        {
+          'roll_number': rollNumber.trim().toUpperCase(),
+          'full_name': fullName.trim(),
+          if (department != null) 'department': department.trim(),
+          if (academicYear != null) 'academic_year': academicYear.trim(),
+        },
+        where: 'student_id = ?',
+        whereArgs: [studentId],
+      );
+      await _enqueueStudentUpsertTxn(txn, studentId: studentId, nowIso: DateTime.now().toUtc().toIso8601String());
+    });
+    _standaloneRevision++;
+    return true;
+  }
+
+  /// Replaces or removes the displayed thumbnail portrait on a phone-saved student record and queues sync push.
+  Future<bool> updateStandalonePortrait({
+    required String studentId,
+    String? portraitBase64,
+    Database? databaseOverride,
+  }) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return false;
+    await database.transaction((txn) async {
+      await txn.update(
+        'standalone_students',
+        {'portrait_base64': portraitBase64},
+        where: 'student_id = ?',
+        whereArgs: [studentId],
+      );
+      await _enqueueStudentUpsertTxn(
+        txn,
+        studentId: studentId,
+        nowIso: DateTime.now().toUtc().toIso8601String(),
+        clearPortrait: portraitBase64 == null || portraitBase64.trim().isEmpty,
+        explicitPhotoUpload: portraitBase64 != null && portraitBase64.trim().isNotEmpty,
+      );
+    });
+    _standaloneRevision++;
+    return true;
+  }
+
+  Future<void> _enqueueStudentUpsertTxn(
+    Transaction txn, {
+    required String studentId,
+    required String nowIso,
+    bool clearPortrait = false,
+    bool explicitPhotoUpload = false,
+  }) async {
+    final rows = await txn.query(
+      'standalone_students',
+      where: 'student_id = ?',
+      whereArgs: [studentId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return;
+    final row = rows.first;
+    final roll = (row['roll_number'] as String? ?? '').trim().toUpperCase();
+    final fullName = (row['full_name'] as String? ?? '').trim();
+    if (roll.isEmpty || fullName.isEmpty) return;
+
+    final embRows = await txn.query(
+      'standalone_embeddings',
+      columns: ['namespace', 'vector_json'],
+      where: 'student_id = ?',
+      whereArgs: [studentId],
+    );
+    final embeddings = <String, dynamic>{};
+    for (final er in embRows) {
+      try {
+        embeddings[er['namespace'] as String] = jsonDecode(er['vector_json'] as String);
+      } catch (_) {}
+    }
+
+    final existingOutbox = await txn.query(
+      'standalone_sync_outbox',
+      columns: ['payload_json'],
+      where: 'student_id = ? AND action = ?',
+      whereArgs: [studentId, 'UPSERT'],
+      limit: 1,
+    );
+    bool preservedExplicitPhoto = explicitPhotoUpload;
+    if (!preservedExplicitPhoto && !clearPortrait && existingOutbox.isNotEmpty) {
+      try {
+        final prevPayload = jsonDecode(existingOutbox.first['payload_json'] as String) as Map<String, dynamic>;
+        preservedExplicitPhoto = prevPayload['explicit_photo_upload'] == true;
+      } catch (_) {}
+    }
+
+    await txn.delete('standalone_sync_outbox', where: 'student_id = ?', whereArgs: [studentId]);
+    final opId = 'ups_${studentId}_${DateTime.now().microsecondsSinceEpoch}';
+    await txn.insert(
+      'standalone_sync_outbox',
+      {
+        'op_id': opId,
+        'entity_type': 'STUDENT',
+        'student_id': studentId,
+        'roll_number': roll,
+        'action': 'UPSERT',
+        'payload_json': jsonEncode({
+          'op_id': opId,
+          'action': 'UPSERT',
+          'student_id': studentId,
+          'roll_number': roll,
+          'full_name': fullName,
+          'department': row['department'],
+          'academic_year': row['academic_year'],
+          'portrait_base64': row['portrait_base64'],
+          if (clearPortrait) 'clear_portrait': true,
+          if (preservedExplicitPhoto) 'explicit_photo_upload': true,
+          'embeddings': embeddings,
+        }),
+        'updated_at': nowIso,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> loadPendingSyncOutbox({int limit = 40, Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return const [];
+    final rows = await database.query(
+      'standalone_sync_outbox',
+      orderBy: 'updated_at ASC',
+      limit: limit,
+    );
+    final ops = <Map<String, dynamic>>[];
+    for (final r in rows) {
+      try {
+        ops.add(jsonDecode(r['payload_json'] as String) as Map<String, dynamic>);
+      } catch (_) {}
+    }
+    return ops;
+  }
+
+  Future<int> getStandaloneStudentCount({Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return 0;
+    return Sqflite.firstIntValue(await database.rawQuery('SELECT COUNT(*) FROM standalone_students')) ?? 0;
+  }
+
+  Future<int> getPendingOutboxCount({Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return 0;
+    return Sqflite.firstIntValue(await database.rawQuery('SELECT COUNT(*) FROM standalone_sync_outbox')) ?? 0;
+  }
+
+  Future<void> markOutboxSynced(List<String> opIds, {Database? databaseOverride}) async {
+    if (opIds.isEmpty) return;
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return;
+    await database.transaction((txn) async {
+      for (final id in opIds) {
+        await txn.delete('standalone_sync_outbox', where: 'op_id = ?', whereArgs: [id]);
+      }
+    });
+  }
+
+  /// Moves a permanently rejected outbox operation (e.g., HTTP 400/403/422) out of the runnable queue
+  /// into an inspectable table so later valid uploads proceed without discarding audit evidence.
+  Future<void> markOutboxPermanentlyRejected(
+    String opId,
+    String errorMessage, {
+    Database? databaseOverride,
+  }) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return;
+    await database.transaction((txn) async {
+      await txn.execute('''
+        CREATE TABLE IF NOT EXISTS standalone_sync_rejected_ops (
+          op_id TEXT PRIMARY KEY,
+          student_id TEXT NOT NULL,
+          roll_number TEXT NOT NULL,
+          action TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          error_message TEXT NOT NULL,
+          rejected_at TEXT NOT NULL
+        )
+      ''');
+      final rows = await txn.query(
+        'standalone_sync_outbox',
+        where: 'op_id = ?',
+        whereArgs: [opId],
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        final r = rows.first;
+        await txn.insert(
+          'standalone_sync_rejected_ops',
+          {
+            'op_id': r['op_id'],
+            'student_id': r['student_id'],
+            'roll_number': r['roll_number'],
+            'action': r['action'],
+            'payload_json': r['payload_json'],
+            'error_message': errorMessage,
+            'rejected_at': DateTime.now().toUtc().toIso8601String(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        await txn.delete('standalone_sync_outbox', where: 'op_id = ?', whereArgs: [opId]);
+      }
+    });
+  }
+
+  Future<List<Map<String, dynamic>>> loadPermanentlyRejectedOutbox({Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return const [];
+    try {
+      return await database.query('standalone_sync_rejected_ops', orderBy: 'rejected_at DESC');
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<String?> getSyncCursor({Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return null;
+    final rows = await database.query(
+      'sync_metadata',
+      columns: ['meta_value'],
+      where: 'meta_key = ?',
+      whereArgs: ['last_pull_cursor'],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : rows.first['meta_value'] as String?;
+  }
+
+  Future<void> setSyncCursor(String cursor, {Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return;
+    await database.insert(
+      'sync_metadata',
+      {'meta_key': 'last_pull_cursor', 'meta_value': cursor},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  /// Applies server-pulled updates & deletions into encrypted SQLCipher without echoing back to outbox.
+  Future<({int upserted, int deleted})> applyServerDeltaToLocal({
+    required List<dynamic> upserts,
+    required List<dynamic> deletes,
+    required String serverCursor,
+    Database? databaseOverride,
+  }) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return (upserted: 0, deleted: 0);
+
+    int upsertedCount = 0;
+    int deletedCount = 0;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+
+    await database.transaction((txn) async {
+      for (final rawDel in deletes) {
+        if (rawDel is! Map) continue;
+        final delSid = rawDel['student_id']?.toString().trim() ?? '';
+        final delRoll = rawDel['roll_number']?.toString().trim().toUpperCase() ?? '';
+        final matchingIds = <String>{if (delSid.isNotEmpty) delSid};
+        if (delRoll.isNotEmpty) {
+          final byRoll = await txn.query(
+            'standalone_students',
+            columns: ['student_id'],
+            where: 'UPPER(TRIM(roll_number)) = ?',
+            whereArgs: [delRoll],
+          );
+          for (final r in byRoll) {
+            matchingIds.add(r['student_id'] as String);
+          }
+        }
+        for (final sid in matchingIds) {
+          await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [sid]);
+          await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [sid]);
+          await txn.delete('standalone_negative_exclusions', where: 'student_id = ?', whereArgs: [sid]);
+          deletedCount += await txn.delete('standalone_students', where: 'student_id = ?', whereArgs: [sid]);
+        }
+      }
+
+      final pendingOutboxRows = await txn.query(
+        'standalone_sync_outbox',
+        columns: ['student_id', 'roll_number'],
+      );
+      final pendingSids = <String>{
+        for (final r in pendingOutboxRows)
+          if ((r['student_id']?.toString() ?? '').isNotEmpty) r['student_id'].toString(),
+      };
+      final pendingRolls = <String>{
+        for (final r in pendingOutboxRows)
+          if ((r['roll_number']?.toString() ?? '').trim().isNotEmpty) r['roll_number'].toString().trim().toUpperCase(),
+      };
+
+      for (final rawUp in upserts) {
+        if (rawUp is! Map) continue;
+        final roll = (rawUp['roll_number']?.toString() ?? '').trim().toUpperCase();
+        final fullName = (rawUp['full_name']?.toString() ?? '').trim();
+        if (roll.isEmpty || fullName.isEmpty) continue;
+        final sid = (rawUp['student_id']?.toString() ?? '').trim().isNotEmpty
+            ? rawUp['student_id'].toString().trim()
+            : 'pg_$roll';
+        final portraitDeleted = rawUp['portrait_deleted'] == true;
+        if (pendingRolls.contains(roll) || pendingSids.contains(sid)) {
+          // Even when a local metadata edit is pending, apply authoritative server biometric removals
+          // and strip purged portrait/template data from any queued outbox snapshot while keeping local metadata edits.
+          if (portraitDeleted) {
+            final matchingLocal = await txn.query(
+              'standalone_students',
+              columns: ['student_id'],
+              where: 'student_id = ? OR UPPER(TRIM(roll_number)) = ?',
+              whereArgs: [sid, roll],
+            );
+            for (final mr in matchingLocal) {
+              final mSid = mr['student_id'] as String?;
+              if (mSid == null || mSid.isEmpty) continue;
+              await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [mSid]);
+              await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [mSid]);
+              await txn.update(
+                'standalone_students',
+                {'portrait_base64': null},
+                where: 'student_id = ?',
+                whereArgs: [mSid],
+              );
+            }
+            final queuedRows = await txn.query(
+              'standalone_sync_outbox',
+              columns: ['op_id', 'payload_json'],
+              where: 'student_id = ? OR UPPER(TRIM(roll_number)) = ?',
+              whereArgs: [sid, roll],
+            );
+            for (final qr in queuedRows) {
+              try {
+                final payload = jsonDecode(qr['payload_json'] as String) as Map<String, dynamic>;
+                payload['portrait_base64'] = null;
+                payload['embeddings'] = <String, dynamic>{};
+                payload.remove('explicit_photo_upload');
+                await txn.update(
+                  'standalone_sync_outbox',
+                  {'payload_json': jsonEncode(payload)},
+                  where: 'op_id = ?',
+                  whereArgs: [qr['op_id']],
+                );
+              } catch (_) {}
+            }
+            upsertedCount++;
+          }
+          // Preserve un-pushed local metadata edits until the pending outbox commits them to the server.
+          continue;
+        }
+
+        final existing = await txn.query(
+          'standalone_students',
+          columns: ['student_id', 'portrait_base64'],
+          where: 'UPPER(TRIM(roll_number)) = ?',
+          whereArgs: [roll],
+          limit: 1,
+        );
+        String? preservedPortrait;
+        if (existing.isNotEmpty) {
+          final oldSid = existing.first['student_id'] as String;
+          preservedPortrait = existing.first['portrait_base64'] as String?;
+          if (oldSid != sid) {
+            await txn.rawUpdate('UPDATE OR IGNORE standalone_embeddings SET student_id = ? WHERE student_id = ?', [sid, oldSid]);
+            await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [oldSid]);
+            await txn.rawUpdate('UPDATE OR IGNORE standalone_template_bank SET student_id = ? WHERE student_id = ?', [sid, oldSid]);
+            await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [oldSid]);
+            await txn.delete('standalone_students', where: 'student_id = ?', whereArgs: [oldSid]);
+          }
+        }
+
+        final incomingPortrait = rawUp['portrait_base64'] as String?;
+        final effectivePortrait = portraitDeleted
+            ? null
+            : ((incomingPortrait != null && incomingPortrait.trim().isNotEmpty)
+                ? incomingPortrait
+                : preservedPortrait);
+
+        await txn.insert(
+          'standalone_students',
+          {
+            'student_id': sid,
+            'roll_number': roll,
+            'full_name': fullName,
+            'department': (rawUp['department']?.toString() ?? 'ALL').trim(),
+            'academic_year': (rawUp['academic_year']?.toString() ?? 'ALL').trim(),
+            'portrait_base64': effectivePortrait,
+            'created_at': rawUp['updated_at']?.toString() ?? nowIso,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+
+        final embMap = rawUp['embeddings'];
+        if (embMap is Map) {
+          if (portraitDeleted && embMap.isEmpty) {
+            await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [sid]);
+            await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [sid]);
+          }
+          for (final entry in embMap.entries) {
+            final vec = entry.value;
+            if (vec is List && vec.isNotEmpty) {
+              final primaryDoubles = vec.map((v) => (v as num).toDouble()).toList();
+              final nsKey = entry.key.toString();
+              await txn.insert(
+                'standalone_embeddings',
+                {
+                  'student_id': sid,
+                  'namespace': nsKey,
+                  'dimension': vec.length,
+                  'vector_json': jsonEncode(vec),
+                },
+                conflictAlgorithm: ConflictAlgorithm.replace,
+              );
+              // Sweep any mismatched/corrupted local extra angles (sim < 0.25 to canonical server vector)
+              final extraRows = await txn.query(
+                'standalone_template_bank',
+                columns: ['template_id', 'vector_json'],
+                where: 'student_id = ? AND namespace = ?',
+                whereArgs: [sid, nsKey],
+              );
+              for (final er in extraRows) {
+                try {
+                  final ev = (jsonDecode(er['vector_json'] as String) as List)
+                      .map((v) => (v as num).toDouble())
+                      .toList();
+                  if (computeCosineSimilarity(primaryDoubles, ev) < 0.25) {
+                    await txn.delete(
+                      'standalone_template_bank',
+                      where: 'template_id = ?',
+                      whereArgs: [er['template_id']],
+                    );
+                  }
+                } catch (_) {}
+              }
+            }
+          }
+        }
+        // Only push a phone-only portrait to PostgreSQL/Cloudinary if server didn't explicitly mark it deleted or fail fetch.
+        final portraitFetchFailed = rawUp['portrait_fetch_failed'] == true;
+        if (!portraitDeleted &&
+            !portraitFetchFailed &&
+            (incomingPortrait == null || incomingPortrait.trim().isEmpty) &&
+            (preservedPortrait != null && preservedPortrait.trim().isNotEmpty)) {
+          await _enqueueStudentUpsertTxn(txn, studentId: sid, nowIso: nowIso);
+        }
+        upsertedCount++;
+      }
+
+      if (serverCursor.isNotEmpty) {
+        await txn.insert(
+          'sync_metadata',
+          {'meta_key': 'last_pull_cursor', 'meta_value': serverCursor},
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+
+    if (upsertedCount > 0 || deletedCount > 0) {
+      _standaloneRevision++;
+    }
+    return (upserted: upsertedCount, deleted: deletedCount);
+  }
+
+  /// Ensures only phone-created students absent from server (or all when forceAll: true)
+  /// are queued for encrypted upload without overwriting server HD photos on first sync.
+  Future<int> queueLocalOnlyStudentsNotOnServer({
+    required Set<String> serverRolls,
+    Set<String> deletedRolls = const {},
+    Database? databaseOverride,
+  }) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return 0;
+    final normalizedServerRolls = serverRolls.map((r) => r.trim().toUpperCase()).where((r) => r.isNotEmpty).toSet();
+    final normalizedDeletedRolls = deletedRolls.map((r) => r.trim().toUpperCase()).where((r) => r.isNotEmpty).toSet();
+    int queued = 0;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await database.transaction((txn) async {
+      final students = await txn.query('standalone_students', columns: ['student_id', 'roll_number']);
+      for (final s in students) {
+        final sid = s['student_id'] as String?;
+        final roll = (s['roll_number'] as String? ?? '').trim().toUpperCase();
+        if (sid == null || sid.isEmpty || roll.isEmpty) continue;
+        if (normalizedDeletedRolls.contains(roll)) {
+          await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [sid]);
+          await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [sid]);
+          await txn.delete('standalone_negative_exclusions', where: 'student_id = ?', whereArgs: [sid]);
+          await txn.delete('standalone_students', where: 'student_id = ?', whereArgs: [sid]);
+          await txn.delete('standalone_sync_outbox', where: 'student_id = ?', whereArgs: [sid]);
+          continue;
+        }
+        if (normalizedServerRolls.contains(roll)) continue;
+        await _enqueueStudentUpsertTxn(txn, studentId: sid, nowIso: nowIso, explicitPhotoUpload: true);
+        queued++;
+      }
+      await txn.insert(
+        'sync_metadata',
+        {'meta_key': 'v11_outbox_backfilled', 'meta_value': '1'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+    return queued;
+  }
+
+  /// Ensures pre-existing standalone students created before schema v11 are queued for initial cloud sync.
+  Future<int> backfillOutboxIfNeeded({bool forceAll = false, Database? databaseOverride}) async {
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) return 0;
+
+    if (!forceAll) {
+      final flag = await database.query(
+        'sync_metadata',
+        columns: ['meta_value'],
+        where: 'meta_key = ?',
+        whereArgs: ['v11_outbox_backfilled'],
+        limit: 1,
+      );
+      if (flag.isNotEmpty && flag.first['meta_value'] == '1') {
+        return 0;
+      }
+    }
+
+    int queued = 0;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await database.transaction((txn) async {
+      final students = await txn.query('standalone_students', columns: ['student_id']);
+      for (final s in students) {
+        final sid = s['student_id'] as String?;
+        if (sid == null || sid.isEmpty) continue;
+        await _enqueueStudentUpsertTxn(txn, studentId: sid, nowIso: nowIso);
+        queued++;
+      }
+      await txn.insert(
+        'sync_metadata',
+        {'meta_key': 'v11_outbox_backfilled', 'meta_value': '1'},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+    return queued;
   }
 }

@@ -91,7 +91,7 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Remove Offline Class Pack'),
         content: Text(
-          'Remove cached biometric templates for "${pack.title}"? You will need internet to download it again.',
+          'Remove offline class photos for "${pack.title}"? You will need internet to download them again.',
         ),
         actions: [
           TextButton(
@@ -128,9 +128,9 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
         title: const Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Class Database Packs', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+            Text('Offline Classes', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
             Text(
-              'Authorized Offline Student Biometrics',
+              'Download class rosters for offline attendance',
               style: TextStyle(fontSize: 11, color: Colors.white70),
             ),
           ],
@@ -170,12 +170,12 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const Text(
-                            'Authorized Class Packs',
+                            'Offline Class Access',
                             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: AppTheme.primaryNavy),
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            'Download approved student rosters and face embeddings to conduct attendance without laptop or internet. Secured with lease encryption.',
+                            'Download student photos and class lists so you can take attendance even without internet.',
                             style: theme.textTheme.bodySmall?.copyWith(color: AppTheme.textMutedLight, height: 1.3),
                           ),
                         ],
@@ -346,7 +346,7 @@ class _ClassPackScreenState extends ConsumerState<ClassPackScreen> {
                               const Icon(Icons.people_outline, size: 16, color: AppTheme.textMutedLight),
                               const SizedBox(width: 4),
                               Text(
-                                '${pack.enrolledStudentCount} Students (${pack.embeddingsCount} Templates)',
+                                '${pack.enrolledStudentCount} Students (${pack.embeddingsCount} Saved Photos)',
                                 style: const TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
                               ),
                               const SizedBox(width: 14),

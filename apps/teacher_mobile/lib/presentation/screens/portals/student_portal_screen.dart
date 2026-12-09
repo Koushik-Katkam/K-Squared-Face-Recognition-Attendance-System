@@ -4,6 +4,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../logic/auth_provider.dart';
 import '../../../logic/session_provider.dart';
 import '../student_enrollment_screen.dart';
+import '../../widgets/ui_formatters.dart';
 
 /// Dedicated Student Mobile Portal (Firebase Sign-In / Sign-Up -> PostgreSQL Student Dossier).
 class StudentPortalScreen extends ConsumerStatefulWidget {
@@ -117,7 +118,7 @@ class _StudentPortalScreenState extends ConsumerState<StudentPortalScreen> {
       appBar: AppBar(
         backgroundColor: AppTheme.primaryNavy,
         foregroundColor: Colors.white,
-        title: const Text('KUCET Student Portal', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+        title: const Text('Student Portal', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
         actions: [
           IconButton(icon: const Icon(Icons.refresh), onPressed: _loadDossier),
           IconButton(icon: const Icon(Icons.logout), onPressed: () => ref.read(authProvider.notifier).logout()),
@@ -152,21 +153,43 @@ class _StudentPortalScreenState extends ConsumerState<StudentPortalScreen> {
                         ),
                         child: Padding(
                           padding: const EdgeInsets.all(16),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                          child: Row(
                             children: [
-                              Text(
-                                _profile?['full_name']?.toString() ?? (auth.email ?? 'Student'),
-                                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
+                              CircleAvatar(
+                                radius: 24,
+                                backgroundColor: AppTheme.primaryNavy.withValues(alpha: 0.1),
+                                child: Text(
+                                  () {
+                                    final rawName = (_profile?['full_name']?.toString() ?? auth.email ?? 'S').trim();
+                                    return (rawName.isNotEmpty ? rawName.substring(0, 1) : 'S').toUpperCase();
+                                  }(),
+                                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
+                                ),
                               ),
-                              const SizedBox(height: 4),
-                              Text(
-                                'Roll: ${_profile?['roll_number'] ?? '-'} • ${_profile?['cohort_name'] ?? ''}',
-                                style: const TextStyle(fontSize: 13, color: AppTheme.textMutedLight),
-                              ),
-                              Text(
-                                '${_profile?['department_name'] ?? ''} (${_profile?['academic_year'] ?? ''})',
-                                style: const TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
+                              const SizedBox(width: 14),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      _profile?['full_name']?.toString() ?? (auth.email ?? 'Student'),
+                                      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      [
+                                        if ((_profile?['roll_number']?.toString() ?? '').isNotEmpty) 'Roll ${_profile!['roll_number']}',
+                                        if ((_profile?['cohort_name']?.toString() ?? '').isNotEmpty) _profile!['cohort_name'].toString(),
+                                      ].join(' · '),
+                                      style: const TextStyle(fontSize: 13, color: AppTheme.textMutedLight),
+                                    ),
+                                    if ((_profile?['department_name']?.toString() ?? '').isNotEmpty)
+                                      Text(
+                                        '${_profile!['department_name']}${_profile?['academic_year'] != null ? ' (${_profile!['academic_year']})' : ''}',
+                                        style: const TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
+                                      ),
+                                  ],
+                                ),
                               ),
                             ],
                           ),
@@ -184,30 +207,33 @@ class _StudentPortalScreenState extends ConsumerState<StudentPortalScreen> {
                             hasConsent ? Icons.verified_user : Icons.privacy_tip_outlined,
                             color: hasConsent ? AppTheme.statusMatched : Colors.amber.shade700,
                           ),
-                          title: const Text('Biometric Consent & Portrait Enrollment', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                          title: const Text('Face Profile & Consent', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
                           subtitle: Text(
                             hasConsent
-                                ? 'Consent granted (Notice ${_consent?['notice_version'] ?? ''})'
-                                : 'No active biometric consent on file — photo-free manual attendance remains eligible.',
+                                ? 'Active (${_consent?['notice_version'] ?? 'Standard'})'
+                                : 'Not enrolled. Manual roll-call attendance remains active.',
                             style: const TextStyle(fontSize: 12),
                           ),
                           trailing: TextButton(
                             onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const StudentEnrollmentScreen())),
-                            child: const Text('Enroll Photo'),
+                            child: Text(hasConsent ? 'Update' : 'Enroll'),
                           ),
                         ),
                       ),
                       const SizedBox(height: 18),
-                      const Text('Subject Attendance Summary', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
+                      const Text('Subject Attendance', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
                       const SizedBox(height: 8),
                       if (_attendance.isEmpty)
                         const Card(
-                          child: Padding(padding: EdgeInsets.all(16), child: Text('No finalized course units recorded yet.')),
+                          child: Padding(padding: EdgeInsets.all(16), child: Text('No attendance records yet.')),
                         )
                       else
                         ..._attendance.map((item) {
                           final pct = item['attendance_percent'];
                           final pctStr = pct is num ? '${pct.toStringAsFixed(1)}%' : 'N/A';
+                          final pctColor = pct is num
+                              ? (pct >= 75 ? AppTheme.statusMatched : Colors.amber.shade800)
+                              : AppTheme.textMutedLight;
                           return Card(
                             elevation: 0,
                             margin: const EdgeInsets.only(bottom: 8),
@@ -218,13 +244,10 @@ class _StudentPortalScreenState extends ConsumerState<StudentPortalScreen> {
                             child: ListTile(
                               title: Text('${item['subject_code']} — ${item['subject_name']}', style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
                               subtitle: Text(
-                                'Attended ${item['attended_conducted_units']} / ${item['eligible_conducted_units']} units • ${item['eligibility_status']}',
+                                '${item['attended_conducted_units']} of ${item['eligible_conducted_units']} units · ${formatStatusLabel(item['eligibility_status']?.toString())}',
                                 style: const TextStyle(fontSize: 12),
                               ),
-                              trailing: Text(
-                                pctStr,
-                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: AppTheme.primaryNavy),
-                              ),
+                              trailing: StatusPill(label: pctStr, color: pctColor),
                             ),
                           );
                         }),
@@ -232,27 +255,44 @@ class _StudentPortalScreenState extends ConsumerState<StudentPortalScreen> {
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          const Text('Attendance Appeals', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
+                          const Text('Appeals', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy)),
                           TextButton.icon(
                             onPressed: _openAppealDialog,
                             icon: const Icon(Icons.add, size: 16),
-                            label: const Text('New Appeal'),
+                            label: const Text('Submit Appeal'),
                           ),
                         ],
                       ),
                       if (_appeals.isEmpty)
                         const Card(
-                          child: Padding(padding: EdgeInsets.all(16), child: Text('No appeals filed.')),
+                          child: Padding(padding: EdgeInsets.all(16), child: Text('No appeals submitted.')),
                         )
                       else
-                        ..._appeals.map((ap) => Card(
-                              elevation: 0,
-                              margin: const EdgeInsets.only(bottom: 8),
-                              child: ListTile(
-                                title: Text('Session ${ap['session_id']}', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                                subtitle: Text('${ap['reason']} • Status: ${ap['status']}', style: const TextStyle(fontSize: 12)),
+                        ..._appeals.asMap().entries.map((entry) {
+                          final ap = entry.value;
+                          final st = ap['status']?.toString() ?? 'PENDING';
+                          final titleText = ap['subject_name']?.toString() ??
+                              ap['subject_code']?.toString() ??
+                              'Appeal #${entry.key + 1}';
+                          return Card(
+                            elevation: 0,
+                            margin: const EdgeInsets.only(bottom: 8),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              side: const BorderSide(color: AppTheme.borderLight),
+                            ),
+                            child: ListTile(
+                              title: Text(titleText, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                              subtitle: Text(ap['reason']?.toString() ?? '', style: const TextStyle(fontSize: 12)),
+                              trailing: StatusPill(
+                                label: formatStatusLabel(st),
+                                color: st == 'APPROVED'
+                                    ? AppTheme.statusMatched
+                                    : (st == 'REJECTED' ? AppTheme.errorRed : Colors.amber.shade800),
                               ),
-                            )),
+                            ),
+                          );
+                        }),
                     ],
                   ),
                 ),

@@ -17,9 +17,7 @@ from app.domain.enums import EnrollmentSubmissionStatus
 
 
 @pytest.fixture
-def client(db_session, seed_data, monkeypatch):
-    from app.core.config import settings
-    monkeypatch.setattr(settings, "DEMO_SYNTHETIC_GALLERY", True)
+def client(db_session, seed_data):
     app = create_application()
     app.dependency_overrides[get_db] = lambda: db_session
 
@@ -76,7 +74,7 @@ def create_test_face_jpeg_bytes() -> bytes:
 
 
 def test_list_demo_enrolled_students(client: TestClient, db_session, seed_data):
-    """Verifies that the demo endpoint lists all enrolled student identities for authenticated faculty."""
+    """Verifies that the demo endpoint returns an empty list with no synthetic fixtures."""
     from app.core.security import create_access_token
     token = create_access_token(
         subject=str(seed_data["faculty_user"].id),
@@ -86,14 +84,7 @@ def test_list_demo_enrolled_students(client: TestClient, db_session, seed_data):
     res = client.get("/api/v1/demo/enrolled-students", headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 200
     payload = res.json()
-    assert "data" in payload
-    data = payload["data"]
-    assert isinstance(data, list)
-    assert len(data) > 0
-    first = data[0]
-    assert "student_id" in first
-    assert "roll_number" in first
-    assert "full_name" in first
+    assert payload.get("data") == []
 
 
 from unittest.mock import patch
@@ -173,20 +164,15 @@ def test_analyze_demo_image_blank_returns_zero_detections(client: TestClient, db
 
 
 def test_demo_privacy_sanitization_for_unauthenticated_callers(client: TestClient, db_session, seed_data):
-    """SEC-02: Public unauthenticated callers must be rejected with 401; authenticated callers receive profiles."""
+    """Unauthenticated and authenticated demo directory requests never leak institutional PII or synthetic fixtures."""
     from app.core.security import create_access_token
     from app.domain.models.academic import User
     from app.domain.enums import UserRole
 
-    # 1. Unauthenticated request -> must receive HTTP 200 with privacy-masked anonymous records
     res_anon = client.get("/api/v1/demo/enrolled-students")
     assert res_anon.status_code == 200
-    anon_students = res_anon.json()["data"]
-    assert len(anon_students) > 0
-    assert {row["student_id"] for row in anon_students} == {f"synthetic-{year}" for year in range(1, 5)}
-    assert anon_students[0]["photo_url"] is None
+    assert res_anon.json()["data"] == []
 
-    # 2. Authenticated Admin request -> full roll, unmasked name, real ID, and photo_url preserved
     admin = db_session.query(User).filter(User.role == UserRole.ADMIN).first()
     token = create_access_token(
         subject=str(admin.id),
@@ -198,11 +184,7 @@ def test_demo_privacy_sanitization_for_unauthenticated_callers(client: TestClien
         headers={"Authorization": f"Bearer {token}"},
     )
     assert res_admin.status_code == 200
-    admin_students = res_admin.json()["data"]
-    assert len(admin_students) > 0
-    assert not admin_students[0]["roll_number"].endswith("***")
-    assert not admin_students[0]["full_name"].endswith("***")
-    assert not admin_students[0]["student_id"].startswith("anon_")
+    assert res_admin.json()["data"] == []
 
 
 def test_list_demo_enrolled_students_with_year_and_mixed_filters(client: TestClient, db_session, seed_data):

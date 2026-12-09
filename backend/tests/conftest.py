@@ -21,8 +21,19 @@ from app.core.config import settings
 
 test_db_url = "sqlite://"
 os.environ["DATABASE_URL"] = test_db_url
+os.environ["IMAGE_STORAGE_PROVIDER"] = "local"
+os.environ["CLOUDINARY_CLOUD_NAME"] = ""
+os.environ["CLOUDINARY_API_KEY"] = ""
+os.environ["CLOUDINARY_API_SECRET"] = ""
+os.environ["CLOUDINARY_URL"] = ""
 settings.ENVIRONMENT = "test"
 settings.DATABASE_URL = test_db_url
+settings.IMAGE_STORAGE_PROVIDER = "local"
+settings.CLOUDINARY_CLOUD_NAME = None
+settings.CLOUDINARY_API_KEY = None
+settings.CLOUDINARY_API_SECRET = None
+settings.CLOUDINARY_URL = None
+settings.STORAGE_DIR = str(Path(tempfile.gettempdir()) / "k2_frs_test_storage")
 
 from app.core.database import Base, get_db, engine, SessionLocal
 TestSessionLocal = SessionLocal

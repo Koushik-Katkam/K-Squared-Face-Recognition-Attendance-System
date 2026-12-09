@@ -13,7 +13,7 @@ from app.core.config import settings
 from app.core.database import Base, get_db
 from app.core.security import hash_password
 from app.domain.enums import UserRole
-from app.domain.models.academic import AcademicYear, Cohort, Department, Faculty, User
+from app.domain.models.academic import Cohort, Department, Faculty, User
 from app.domain.models.student import Student
 from app.main import create_application
 from app.services.clerk_service import ClerkService
@@ -29,7 +29,10 @@ def auth_client(monkeypatch):
     monkeypatch.setattr(settings, "AUTH_REQUIRE_PRIVILEGED_MFA", False)
     monkeypatch.setattr(settings, "USE_CLERK_AUTH", True)
     monkeypatch.setattr(settings, "USE_FIREBASE_AUTH", True)
-    monkeypatch.setattr(settings, "CLERK_PUBLISHABLE_KEY", "pk_test_Y2hhcm1lZC1oYWdmaXNoLTQ5NTUuY2xlcmsuYWNjb3VudHMuZGV2JA")
+    monkeypatch.setattr(settings, "FIREBASE_PROJECT_ID", "test-firebase-project")
+    monkeypatch.setattr(settings, "USE_GOOGLE_AUTH", True)
+    monkeypatch.setattr(settings, "GOOGLE_OAUTH_CLIENT_ID", "test-google-oauth-client-id.apps.googleusercontent.com")
+    monkeypatch.setattr(settings, "CLERK_PUBLISHABLE_KEY", "pk_test_dGVzdC1rMmZycy5jbGVyay5hY2NvdW50cy5kZXYk")
     monkeypatch.setattr(settings, "CLERK_SECRET_KEY", None)
 
     with SessionLocal() as db:
@@ -74,8 +77,10 @@ def test_auth_providers_public_config_hides_secrets(auth_client):
     assert resp.status_code == 200
     body = resp.json()["data"]
     assert body["clerk_enabled"] is True
-    assert body["clerk_frontend_api_url"] == "https://charmed-hagfish-4955.clerk.accounts.dev"
+    assert body["clerk_frontend_api_url"] == "https://test-k2frs.clerk.accounts.dev"
     assert body["firebase_enabled"] is True
+    assert body["google_enabled"] is True
+    assert body["google_client_id"]
     assert "sk_test_" not in resp.text
 
 
@@ -305,5 +310,37 @@ def test_demo_service_preserves_pixel_limit_error_message(monkeypatch):
     monkeypatch.setattr(ds_mod, "_MAX_DEMO_IMAGE_PIXELS", 1000)
     with pytest.raises(ValueError, match=r"exceeds? safe pixel limit; please resize"):
         ds_mod.DemoService.analyze_demo_photo(image_bytes=buf.getvalue())
+
+
+def test_google_login_for_staff_and_students(auth_client):
+    client, _, monkeypatch = auth_client
+    google_claims = {}
+
+    monkeypatch.setattr("app.services.auth_service.verify_google_id_token", lambda tok: google_claims[tok])
+
+    # Unverified Google email must fail closed with 401
+    google_claims["g-unverified"] = {"email": "principal@kucet.ac.in", "email_verified": False}
+    unverified = client.post("/api/v1/auth/google", json={"id_token": "g-unverified"})
+    assert unverified.status_code == 401
+
+    # Existing staff/admin signs in cleanly with 1-tap Google Sign-In
+    google_claims["g-admin"] = {"email": "hod.csd@kucet.ac.in", "email_verified": True}
+    ok_admin = client.post("/api/v1/auth/google", json={"id_token": "g-admin"})
+    assert ok_admin.status_code == 200, ok_admin.text
+    assert ok_admin.json()["data"]["role"] == "ADMIN"
+
+    # Student matching institutional email signs in directly without typing roll number
+    google_claims["g-stu1"] = {"email": "stu1@kucet.ac.in", "email_verified": True}
+    ok_stu1 = client.post("/api/v1/auth/google", json={"id_token": "g-stu1"})
+    assert ok_stu1.status_code == 200, ok_stu1.text
+    assert ok_stu1.json()["data"]["role"] == "STUDENT"
+
+    # Personal Gmail student without roll number gets 401 USER_NOT_REGISTERED, then succeeds with roll number
+    google_claims["g-stu2"] = {"email": "personal.g2@gmail.com", "email_verified": True}
+    missing_roll = client.post("/api/v1/auth/google", json={"id_token": "g-stu2"})
+    assert missing_roll.status_code == 401
+    ok_stu2 = client.post("/api/v1/auth/google", json={"id_token": "g-stu2", "roll_number": "24567T0002"})
+    assert ok_stu2.status_code == 200, ok_stu2.text
+    assert ok_stu2.json()["data"]["role"] == "STUDENT"
 
 

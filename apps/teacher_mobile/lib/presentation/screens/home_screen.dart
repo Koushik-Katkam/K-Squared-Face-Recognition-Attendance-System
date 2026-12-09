@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/network/offline_sync_coordinator.dart';
@@ -5,9 +6,11 @@ import '../../core/theme/app_theme.dart';
 import '../../data/models/domain_contracts.dart';
 import '../../logic/auth_provider.dart';
 import '../../logic/session_provider.dart';
+import '../widgets/ui_formatters.dart';
 import 'attendance_history_screen.dart';
 import 'capture_gallery_screen.dart';
 import 'class_pack_screen.dart';
+import 'developer_student_manager_screen.dart';
 import 'model_manager_screen.dart';
 import 'proposal_review_screen.dart';
 import 'secure_storage_recovery_screen.dart';
@@ -45,6 +48,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
       await _attemptAutoSyncIfNeeded();
       await _loadFacultySchedule();
     });
+  }
+
+  static String _friendlyOfferingsError(Object err) {
+    final raw = err.toString().replaceFirst('Exception: ', '').trim();
+    final jsonStart = raw.indexOf('{');
+    if (jsonStart >= 0) {
+      try {
+        final decoded = jsonDecode(raw.substring(jsonStart));
+        if (decoded is Map) {
+          final errObj = decoded['error'];
+          if (errObj is Map && errObj['message'] is String) {
+            return errObj['message'] as String;
+          }
+          if (decoded['detail'] is String) {
+            return decoded['detail'] as String;
+          }
+        }
+      } catch (_) {}
+    }
+    return raw.isEmpty ? 'Could not reach the college server.' : raw;
   }
 
   Future<void> _loadFacultySchedule() async {
@@ -125,12 +148,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
         : journal.getPendingMutationsForAccount(auth.userId!).length;
     final failed = journal.getFailedMutationsForAccount(auth.userId ?? '');
     final facultyDisplayName = auth.email ?? 'Faculty Member';
-    final facultyDisplayDesignation = 'Faculty & Academic Instructor';
-    final facultyDisplayDept = auth.role != null ? '${auth.role} Access' : 'Department Faculty';
+    final roleTitle = formatRoleLabel(auth.role ?? 'FACULTY');
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('KUCET Faculty Portal'),
+        title: const Text('Faculty Workspace'),
         actions: [
           if (auth.role == 'ADMIN' || auth.role == 'SUPER_ADMIN')
             IconButton(
@@ -182,7 +204,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        'Role: ${auth.role ?? "FACULTY"}',
+                        'Role: ${formatRoleLabel(auth.role ?? "FACULTY")}',
                         style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
                       ),
                       const SizedBox(height: 8),
@@ -196,7 +218,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                           ),
                         ),
                         child: Text(
-                          auth.isOfflineDemo ? 'Offline Preview Session' : 'Authoritative Control Plane Active',
+                          auth.isOfflineDemo ? 'Offline Mode' : 'Connected to Server',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w600,
@@ -262,15 +284,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              facultyDisplayDesignation,
+                              roleTitle,
                               style: theme.textTheme.bodyMedium?.copyWith(
                                 color: AppTheme.primaryNavy,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 2),
                             Text(
-                              '$facultyDisplayDept\nKU College of Engineering & Technology (KUCET)',
+                              'Kakatiya University · KUCET',
                               style: theme.textTheme.bodyMedium,
                             ),
                           ],
@@ -304,12 +326,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             const Text(
-                              'Student Direct Enrollment',
+                              'Student Enrollment',
                               style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: AppTheme.textMainLight),
                             ),
                             const SizedBox(height: 2),
                             const Text(
-                              'Capture & enroll directly with Option 1 (ArcFace), Option 3 (SFace) & Fine-Tuned Models.',
+                              'Register student face photos and update consent.',
                               style: TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
                             ),
                           ],
@@ -376,12 +398,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                               ),
                               const SizedBox(height: 10),
                               const Text(
-                                'Vision Model Registry',
+                                'Recognition Models',
                                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                               ),
                               const SizedBox(height: 2),
                               const Text(
-                                'Packs & Inference Engines',
+                                'On-device weights & checks',
                                 style: TextStyle(fontSize: 11, color: AppTheme.textMutedLight),
                               ),
                             ],
@@ -424,12 +446,12 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                               ),
                               const SizedBox(height: 10),
                               const Text(
-                                'Class Data Packs',
+                                'Offline Classes',
                                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                               ),
                               const SizedBox(height: 2),
                               const Text(
-                                'Authorized Offline Rosters',
+                                'Saved rosters & class lists',
                                 style: TextStyle(fontSize: 11, color: AppTheme.textMutedLight),
                               ),
                             ],
@@ -438,6 +460,53 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                       ),
                     ),
                   ],
+                ),
+                const SizedBox(height: 12),
+                InkWell(
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const DeveloperStudentManagerScreen(),
+                      ),
+                    );
+                  },
+                  borderRadius: BorderRadius.circular(12),
+                  child: Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: AppTheme.surfaceLight,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: AppTheme.borderLight),
+                    ),
+                    child: Row(
+                      children: [
+                        CircleAvatar(
+                          radius: 16,
+                          backgroundColor: AppTheme.secondaryBlue.withValues(alpha: 0.1),
+                          child: const Icon(Icons.photo_library_outlined, color: AppTheme.secondaryBlue, size: 18),
+                        ),
+                        const SizedBox(width: 12),
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'Student Photos & Duplicates',
+                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                              ),
+                              SizedBox(height: 2),
+                              Text(
+                                'View full-size photos on this phone and clean duplicates',
+                                style: TextStyle(fontSize: 11, color: AppTheme.textMutedLight),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const Icon(Icons.arrow_forward_ios, size: 12, color: AppTheme.textMutedLight),
+                      ],
+                    ),
+                  ),
                 ),
 
                 // Secure Storage Recovery Alert
@@ -504,11 +573,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                'Interrupted Session In Progress',
+                                'Unfinished Session',
                                 style: TextStyle(fontWeight: FontWeight.bold, color: Colors.indigo.shade900, fontSize: 13),
                               ),
                               Text(
-                                '${sessionState.selectedOffering?['subjectCode'] ?? sessionState.sessionId} • ${sessionState.state.name.toUpperCase()}',
+                                '${sessionState.selectedOffering?['subjectCode'] ?? 'Draft'} · ${formatStatusLabel(sessionState.state.name)}',
                                 style: TextStyle(color: Colors.indigo.shade700, fontSize: 11),
                               ),
                             ],
@@ -573,7 +642,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '$accountPending Pending Offline Mutation(s)',
+                                '$accountPending Pending Sync',
                                 style: TextStyle(
                                   fontWeight: FontWeight.bold,
                                   color: Colors.amber.shade900,
@@ -583,7 +652,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                               const SizedBox(height: 2),
                               Text(
                                 _syncCoordinator?.lastSyncStatus ??
-                                    'Auto-sync armed for connectivity restoration & periodic retry.',
+                                    'Saved locally and will upload once online.',
                                 style: TextStyle(
                                   color: Colors.amber.shade800,
                                   fontSize: 11,
@@ -600,8 +669,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                                 SnackBar(
                                   content: Text(
                                     count > 0
-                                        ? 'Synchronized $count mutation(s) with control plane.'
-                                        : 'No new receipt. Check pending items or review the session.',
+                                        ? 'Uploaded $count pending record(s).'
+                                        : 'Nothing new to upload. Check session status.',
                                   ),
                                 ),
                               );
@@ -618,7 +687,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                 if (_scheduleEntries.isNotEmpty) ...[
                   const SizedBox(height: 20),
                   Text(
-                    'Today & Upcoming Schedule',
+                    'Schedule',
                     style: theme.textTheme.headlineMedium?.copyWith(fontSize: 17),
                   ),
                   const SizedBox(height: 8),
@@ -673,7 +742,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                               borderRadius: BorderRadius.circular(6),
                             ),
                             child: Text(
-                              statusStr,
+                              formatStatusLabel(statusStr),
                               style: TextStyle(
                                 fontSize: 10,
                                 fontWeight: FontWeight.bold,
@@ -697,7 +766,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                   children: [
                     Expanded(
                       child: Text(
-                        'Assigned Subject Offerings',
+                        'Your Subjects',
                         style: theme.textTheme.headlineMedium?.copyWith(fontSize: 18),
                       ),
                     ),
@@ -721,7 +790,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  'Select an assigned offering or authorized joint group to initiate attendance.',
+                  'Choose a class or joint group to take attendance.',
                   style: theme.textTheme.bodyMedium,
                 ),
 
@@ -764,7 +833,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                           ),
                           const SizedBox(height: 8),
                           Text(
-                            err.toString().replaceFirst('Exception: ', ''),
+                            _friendlyOfferingsError(err),
                             style: const TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
                           ),
                           const SizedBox(height: 12),
@@ -787,12 +856,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                               const Icon(Icons.school_outlined, size: 36, color: AppTheme.textMutedLight),
                               const SizedBox(height: 12),
                               const Text(
-                                'No Assigned Offerings Found',
+                                'No Subjects Assigned',
                                 style: TextStyle(fontWeight: FontWeight.bold),
                               ),
                               const SizedBox(height: 4),
                               const Text(
-                                'Verify faculty assignment on server or run demo seeder.',
+                                'Contact your department coordinator if your classes are missing.',
+                                textAlign: TextAlign.center,
                                 style: TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
                               ),
                               const SizedBox(height: 12),
@@ -845,7 +915,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> with WidgetsBindingObse
                                             borderRadius: BorderRadius.circular(6),
                                           ),
                                           child: const Text(
-                                            'Approved Joint Union',
+                                            'Joint Class',
                                             style: TextStyle(
                                               fontWeight: FontWeight.bold,
                                               fontSize: 11,

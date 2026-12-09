@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/database/local_database_service.dart';
 import '../core/network/api_service.dart';
@@ -83,8 +85,19 @@ class AuthNotifier extends Notifier<AuthState> {
           throw StateError('The server did not identify the authenticated account.');
         }
         _api.authToken = token;
+        _api.currentUserId = userId;
+        _api.currentUserRole = role;
         await LocalDatabaseService().bindAccount(userId);
-        await AndroidBackgroundSync.enable(_api);
+        await AndroidBackgroundSync.enable(
+          _api,
+          email: (res['email'] as String?) ?? fallbackEmail,
+          departmentId: deptId,
+        );
+        if (role != 'STUDENT') {
+          final sync = ref.read(bidirectionalSyncProvider);
+          unawaited(sync.checkAndAutoSync());
+          sync.startRealtimeSseStream(departmentId: deptId);
+        }
 
         state = state.copyWith(
           isAuthenticated: true,
@@ -150,12 +163,99 @@ class AuthNotifier extends Notifier<AuthState> {
     );
   }
 
+  Future<bool> loginWithGoogle({
+    required String googleIdToken,
+    String? rollNumber,
+    String? oneTimeCode,
+  }) {
+    return _completeExchange(
+      () => _api.loginWithGoogle(
+        googleIdToken: googleIdToken,
+        rollNumber: rollNumber,
+        oneTimeCode: oneTimeCode,
+      ),
+    );
+  }
+
+  static Map<String, dynamic> _decodeJwtClaims(String token) {
+    try {
+      final parts = token.split('.');
+      if (parts.length < 2) return const {};
+      final normalized = base64Url.normalize(parts[1]);
+      final decoded = utf8.decode(base64Url.decode(normalized));
+      final parsed = jsonDecode(decoded);
+      return parsed is Map ? Map<String, dynamic>.from(parsed) : const {};
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// Restores saved credentials seamlessly on app open and kicks off background sync.
+  Future<void> restoreSavedSession() async {
+    if (state.isAuthenticated) return;
+    try {
+      final meta = await AndroidBackgroundSync.readSavedSessionMetadata();
+      if (meta == null) return;
+      final token = meta['token'];
+      final userId = meta['account'];
+      if (token == null || token.isEmpty || userId == null || userId.isEmpty) return;
+
+      final claims = _decodeJwtClaims(token);
+      final exp = (claims['exp'] as num?)?.toInt();
+      if (exp != null && DateTime.now().millisecondsSinceEpoch >= exp * 1000) {
+        return;
+      }
+
+      final role = (meta['role']?.isNotEmpty == true)
+          ? meta['role']
+          : claims['role']?.toString();
+      if (role == null || role.isEmpty) return;
+      final email = (meta['email']?.isNotEmpty == true)
+          ? meta['email']
+          : claims['email']?.toString();
+      final deptId = (meta['department_id']?.isNotEmpty == true)
+          ? meta['department_id']
+          : claims['department_id']?.toString();
+
+      _api.authToken = token;
+      _api.currentUserId = userId;
+      _api.currentUserRole = role;
+      await LocalDatabaseService().bindAccount(userId);
+
+      state = state.copyWith(
+        isAuthenticated: true,
+        isLoading: false,
+        email: email,
+        userId: userId,
+        role: role,
+        departmentId: deptId,
+        token: token,
+        isOfflineDemo: false,
+      );
+
+      if (role.toUpperCase() != 'STUDENT') {
+        final sync = ref.read(bidirectionalSyncProvider);
+        unawaited(sync.checkAndAutoSync());
+        sync.startRealtimeSseStream(departmentId: deptId);
+      }
+    } catch (_) {
+      // Fall back quietly to LoginScreen if stored session is unreadable.
+    }
+  }
+
   void setError(String? message) {
     state = state.copyWith(isLoading: false, errorMessage: message);
   }
 
   Future<void> logout() async {
     String? cleanupError;
+    final sync = ref.read(bidirectionalSyncProvider);
+    try {
+      await sync.stopRealtimeSseStream();
+    } catch (_) {}
+    try {
+      await sync.syncNow().timeout(const Duration(seconds: 3));
+    } catch (_) {}
     try {
       await AndroidBackgroundSync.disable();
     } catch (e) {
@@ -167,7 +267,7 @@ class AuthNotifier extends Notifier<AuthState> {
       try {
         await LocalDatabaseService().clearAllBiometricCache();
       } catch (e) {
-        cleanupError = 'Local biometric cleanup requires recovery: $e';
+        cleanupError = 'Could not finish clearing local device data: $e';
       }
       // Pending attendance remains encrypted and can be replayed only by its owner.
       ref.invalidate(sessionProvider);

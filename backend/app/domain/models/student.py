@@ -40,6 +40,7 @@ class Student(Base):
         String(20), default=StudentLifecycleStatus.ACTIVE, nullable=False
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, index=True)
 
     cohort = relationship("Cohort", back_populates="students")
     enrollments: Mapped[List["Enrollment"]] = relationship("Enrollment", back_populates="student")

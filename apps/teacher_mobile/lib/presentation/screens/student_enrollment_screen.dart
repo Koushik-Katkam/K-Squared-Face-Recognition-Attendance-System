@@ -1,9 +1,11 @@
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import '../widgets/ui_formatters.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../core/theme/app_theme.dart';
 import '../../logic/session_provider.dart';
+import '../widgets/full_screen_image_viewer.dart';
 
 class StudentEnrollmentScreen extends ConsumerStatefulWidget {
   const StudentEnrollmentScreen({super.key});
@@ -19,7 +21,7 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
   final _emailController = TextEditingController();
 
   String _selectedDepartment = 'CSE';
-  String _selectedAcademicYear = '2023-2027';
+  String _selectedAcademicYear = '2026-2030';
 
   final List<String> _departments = const [
     'CSE',
@@ -32,10 +34,11 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
   ];
 
   final List<String> _academicYears = const [
-    '2023-2027',
+    '2026-2030',
+    '2025-2029',
     '2024-2028',
+    '2023-2027',
     '2022-2026',
-    '2021-2025',
   ];
 
   final ImagePicker _picker = ImagePicker();
@@ -61,7 +64,7 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
     try {
       final XFile? file = await _picker.pickImage(
         source: source,
-        imageQuality: 98,
+        imageQuality: 100,
         preferredCameraDevice: CameraDevice.front,
       );
       if (file == null) return;
@@ -92,7 +95,7 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
     setState(() {
       _isSubmitting = true;
       _errorMessage = null;
-      _statusMessage = 'Uploading to Cloudinary & computing multi-model embeddings...';
+      _statusMessage = 'Saving student photo and preparing face recognition...';
     });
 
     try {
@@ -150,13 +153,13 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              'Direct Student Enrollment',
+              'Register a Student',
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
             Text(
-              'RMX5003 Mobile Biometric Provisioning',
+              'Add student details and photo',
               style: TextStyle(fontSize: 10.5, color: Colors.white70),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -199,12 +202,12 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const Text(
-                            'One-Click Direct Enrollment',
+                            'Quick Student Registration',
                             style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: AppTheme.primaryNavy),
                           ),
                           const SizedBox(height: 2),
                           Text(
-                            'Enrolls instantly to Cloudinary storage and registers separate embeddings for Option 1 (512-D), Option 3 (128-D) & Fine-Tuned (128-D).',
+                            'Saves the student photo so all attendance scan modes recognize them automatically.',
                             style: theme.textTheme.bodySmall?.copyWith(color: AppTheme.textMutedLight, height: 1.3),
                           ),
                         ],
@@ -275,9 +278,12 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
                     TextFormField(
                       controller: _rollController,
                       textCapitalization: TextCapitalization.characters,
+                      inputFormatters: [UpperCaseTextInputFormatter()],
+                      autocorrect: false,
+                      enableSuggestions: false,
                       decoration: const InputDecoration(
                         labelText: 'Roll Number / Student ID *',
-                        hintText: 'e.g. 26567T0099',
+                        hintText: 'e.g. ROLL0001',
                         prefixIcon: Icon(Icons.badge_outlined),
                         border: OutlineInputBorder(),
                       ),
@@ -465,13 +471,21 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
         ),
         child: Row(
           children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: Image.memory(
-                _selectedPhotoBytes!,
-                width: 80,
-                height: 96,
-                fit: BoxFit.cover,
+            GestureDetector(
+              onTap: () => openFullScreenImageViewer(
+                context,
+                title: _nameController.text.trim().isEmpty ? 'Selected Student Photo' : _nameController.text.trim(),
+                subtitle: _rollController.text.trim().toUpperCase(),
+                imageBytes: _selectedPhotoBytes!,
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.memory(
+                  _selectedPhotoBytes!,
+                  width: 80,
+                  height: 96,
+                  fit: BoxFit.cover,
+                ),
               ),
             ),
             const SizedBox(width: 16),
@@ -632,13 +646,13 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
           const Divider(),
           const SizedBox(height: 8),
 
-          // Cloudinary Storage Status
+          // Saved Photo Link
           Row(
             children: [
               const Icon(Icons.cloud_done_rounded, color: AppTheme.secondaryBlue, size: 18),
               const SizedBox(width: 8),
               const Text(
-                'Cloudinary Portrait URL:',
+                'Saved Photo Address:',
                 style: TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
               ),
             ],
@@ -651,9 +665,9 @@ class _StudentEnrollmentScreenState extends ConsumerState<StudentEnrollmentScree
 
           const SizedBox(height: 12),
 
-          // Multi-Model Embeddings Status
+          // Ready for Face Recognition
           const Text(
-            'Multi-Model Embeddings Registered:',
+            'Ready for Attendance Modes:',
             style: TextStyle(fontWeight: FontWeight.w600, fontSize: 12),
           ),
           const SizedBox(height: 6),

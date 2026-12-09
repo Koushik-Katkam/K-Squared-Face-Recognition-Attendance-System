@@ -18,7 +18,7 @@ from app.domain.enums import UserRole
 from app.domain.models.academic import SubjectOffering, User
 from app.domain.models.session import AttendanceSession
 from app.domain.models.outbox import OutboxEvent
-from app.schemas.events import EventMessage, RealtimeEventType
+from app.schemas.events import EventMessage
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +226,14 @@ def validate_channel_subscription(user: User, channel: str, db: Session) -> bool
     """
     Validate whether the given user has permission to subscribe to a specific channel.
     """
+    if channel == "global:sync":
+        return user.role in (
+            UserRole.SUPER_ADMIN,
+            UserRole.ADMIN,
+            UserRole.SUB_ADMIN,
+            UserRole.FACULTY,
+            UserRole.DEVELOPER,
+        )
     if user.role == UserRole.DEVELOPER:
         return False
     if user.role == UserRole.SUPER_ADMIN:

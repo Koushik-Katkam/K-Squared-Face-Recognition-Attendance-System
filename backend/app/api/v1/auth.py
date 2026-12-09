@@ -29,6 +29,7 @@ from app.schemas.auth import (
     TokenResponse,
     UserResponse,
     FirebaseLoginRequest,
+    GoogleLoginRequest,
     ClerkDirectoryResponse,
     ClerkLoginRequest,
     ClerkProvisionRequest,
@@ -74,9 +75,10 @@ def login(
 
 @router.get("/providers", response_model=ResponseEnvelope[AuthProvidersConfigResponse])
 def get_auth_providers(correlation_id: str = Depends(get_correlation_id)):
-    """Returns non-secret client configuration for Clerk (staff) and Firebase (students)."""
+    """Returns non-secret client configuration for Sign-In providers."""
     pk = settings.resolved_clerk_publishable_key()
     fapi = settings.resolved_clerk_frontend_api_url()
+    gclient = (settings.GOOGLE_OAUTH_CLIENT_ID or "").strip()
     return ResponseEnvelope(
         data=AuthProvidersConfigResponse(
             clerk_enabled=bool(settings.USE_CLERK_AUTH and fapi),
@@ -85,9 +87,22 @@ def get_auth_providers(correlation_id: str = Depends(get_correlation_id)):
             firebase_enabled=bool(settings.USE_FIREBASE_AUTH and settings.FIREBASE_PROJECT_ID),
             firebase_project_id=settings.FIREBASE_PROJECT_ID if settings.USE_FIREBASE_AUTH else None,
             firebase_api_key=settings.FIREBASE_WEB_API_KEY if settings.USE_FIREBASE_AUTH else None,
+            google_enabled=bool(settings.USE_GOOGLE_AUTH and gclient),
+            google_client_id=gclient if (settings.USE_GOOGLE_AUTH and gclient) else None,
         ),
         correlation_id=correlation_id,
     )
+
+
+@router.post("/google", response_model=ResponseEnvelope[TokenResponse])
+def google_login(
+    creds: GoogleLoginRequest,
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Exchanges a verified Google ID token for a scoped session JWT."""
+    token = AuthService.authenticate_google_token(db, creds, correlation_id)
+    return ResponseEnvelope(data=token, correlation_id=correlation_id)
 
 
 @router.post("/firebase", response_model=ResponseEnvelope[TokenResponse])

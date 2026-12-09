@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'core/network/android_background_sync.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/database/local_database_service.dart';
+import 'core/network/bidirectional_sync_service.dart';
 import 'core/network/offline_sync_journal.dart';
 import 'core/theme/app_theme.dart';
 import 'logic/auth_provider.dart';
@@ -66,6 +68,11 @@ Future<void> syncAttendanceInBackground() async {
       final journal = container.read(offlineSyncJournalProvider);
       if (!journal.isStorageAvailable) throw StateError('Offline journal requires recovery');
       await container.read(sessionProvider.notifier).syncOfflineJournal();
+      if ((api.currentUserRole ?? '').toUpperCase() != 'STUDENT') {
+        try {
+          await BidirectionalSyncService(api: api, localDb: LocalDatabaseService()).checkAndAutoSync();
+        } catch (_) {}
+      }
       retry = api.authToken != null && journal.getPendingMutationsForAccount(api.currentUserId!).isNotEmpty;
     }
   } catch (e) {
@@ -85,25 +92,122 @@ class FrsTeacherApp extends ConsumerStatefulWidget {
   ConsumerState<FrsTeacherApp> createState() => _FrsTeacherAppState();
 }
 
-class _FrsTeacherAppState extends ConsumerState<FrsTeacherApp> {
+class _FrsTeacherAppState extends ConsumerState<FrsTeacherApp> with WidgetsBindingObserver {
   late bool _requiresRecovery;
+  final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
+  bool _isBigSyncDialogOpen = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _requiresRecovery = widget.initialRecoveryError != null;
     if (Platform.isAndroid) {
       AndroidBackgroundSync.channel.setMethodCallHandler((call) async {
         if (call.method == 'run' && !_requiresRecovery && ref.read(authProvider).isAuthenticated) {
           await ref.read(sessionProvider.notifier).syncOfflineJournal();
+          await ref.read(bidirectionalSyncProvider).checkAndAutoSync();
         }
         return null;
       });
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final syncSvc = ref.read(bidirectionalSyncProvider);
+      syncSvc.bigUpdatePrompt.addListener(_handleBigSyncPrompt);
+      if (!_requiresRecovery) {
+        unawaited(ref.read(authProvider.notifier).restoreSavedSession());
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && !_requiresRecovery && ref.read(authProvider).isAuthenticated) {
+      unawaited(ref.read(bidirectionalSyncProvider).checkAndAutoSync());
+    }
+  }
+
+  Future<void> _handleBigSyncPrompt() async {
+    final syncSvc = ref.read(bidirectionalSyncProvider);
+    final prompt = syncSvc.bigUpdatePrompt.value;
+    final ctx = _navKey.currentContext;
+    if (prompt == null || ctx == null || _isBigSyncDialogOpen) return;
+    _isBigSyncDialogOpen = true;
+    try {
+      final accept = await showDialog<bool>(
+        context: ctx,
+        barrierDismissible: true,
+        builder: (dCtx) => AlertDialog(
+          title: const Text('New Student Photos Available'),
+          content: Text(
+            '${prompt.summaryText} Updating downloads high-clarity portraits and may take a few seconds.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dCtx, false),
+              child: const Text('Later'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dCtx, true),
+              child: const Text('Update Now'),
+            ),
+          ],
+        ),
+      );
+      if (accept == true && ctx.mounted) {
+        showDialog<void>(
+          context: ctx,
+          barrierDismissible: false,
+          builder: (_) => const AlertDialog(
+            content: Row(
+              children: [
+                CircularProgressIndicator(),
+                SizedBox(width: 16),
+                Expanded(child: Text('Updating student photos cleanly...')),
+              ],
+            ),
+          ),
+        );
+        try {
+          final result = await syncSvc.syncNow(allowFullReconcile: true).timeout(const Duration(seconds: 70));
+          if (result.skipped) {
+            syncSvc.dismissBigUpdatePrompt();
+            if (ctx.mounted) {
+              ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+                SnackBar(
+                  content: Text(syncSvc.status.value.label),
+                ),
+              );
+            }
+          }
+        } catch (_) {
+          syncSvc.dismissBigUpdatePrompt();
+          if (ctx.mounted) {
+            ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+              const SnackBar(
+                content: Text('Update could not finish right now and will retry in background.'),
+              ),
+            );
+          }
+        } finally {
+          if (ctx.mounted && Navigator.of(ctx, rootNavigator: true).canPop()) {
+            Navigator.of(ctx, rootNavigator: true).pop();
+          }
+        }
+      } else {
+        syncSvc.dismissBigUpdatePrompt();
+      }
+    } finally {
+      _isBigSyncDialogOpen = false;
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    try {
+      ref.read(bidirectionalSyncProvider).bigUpdatePrompt.removeListener(_handleBigSyncPrompt);
+    } catch (_) {}
     if (Platform.isAndroid) AndroidBackgroundSync.channel.setMethodCallHandler(null);
     super.dispose();
   }
@@ -146,6 +250,7 @@ class _FrsTeacherAppState extends ConsumerState<FrsTeacherApp> {
     }
 
     return MaterialApp(
+      navigatorKey: _navKey,
       title: 'K² FRS Institutional Mobile',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.lightTheme,

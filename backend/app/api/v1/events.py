@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_correlation_id, get_current_user, get_db, require_institutional_access, security_scheme
+from app.api.dependencies import get_correlation_id, get_current_account, get_db, require_institutional_access, security_scheme
 from app.core.database import set_rls_session_context
 from app.core.errors import AuthenticationError, PermissionDeniedError
 from app.core.security import create_access_token, decode_access_token
@@ -88,7 +88,6 @@ def _resolve_sse_user(
     if payload.get("role") != user.role:
         raise AuthenticationError("User role permissions changed. Please re-authenticate.", reason_code="ROLE_CHANGED")
 
-    require_institutional_access(user)
     set_rls_session_context(
         db, user_id=user.id, role=UserRole(user.role).value,
         department_id=user.department_id or "",
@@ -105,12 +104,14 @@ class StreamTicketRequest(BaseModel):
 @router.post("/ticket", response_model=ResponseEnvelope[dict], summary="Issue short-lived SSE connection ticket")
 def issue_sse_ticket(
     request: Optional[StreamTicketRequest] = None,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_account),
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
     """Issues a short-lived (45s) single-purpose JWT ticket for browser EventSource handshakes."""
     channels = sorted({channel.strip() for channel in request.channels if channel.strip()}) if request else None
+    if not request:
+        require_institutional_access(current_user)
     if request and (not channels or any(not validate_channel_subscription(current_user, channel, db)
                                        for channel in channels)):
         raise HTTPException(status_code=403, detail="Access denied for one or more stream channels.")

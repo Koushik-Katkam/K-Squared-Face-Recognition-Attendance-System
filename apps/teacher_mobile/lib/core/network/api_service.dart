@@ -21,6 +21,22 @@ class CommitRejectedException implements Exception {
   String toString() => 'Attendance commit rejected (HTTP $statusCode). Refresh and review the session.';
 }
 
+class ApiHttpException implements Exception {
+  final int statusCode;
+  final String message;
+  const ApiHttpException(this.statusCode, this.message);
+
+  bool get isPermanentClientRejection =>
+      statusCode >= 400 &&
+      statusCode < 500 &&
+      statusCode != 401 &&
+      statusCode != 408 &&
+      statusCode != 429;
+
+  @override
+  String toString() => message;
+}
+
 class SignInRejectedException implements Exception {
   final String message;
   final String? reason;
@@ -190,6 +206,28 @@ class FrsApiService {
       headers: _headers(),
       body: jsonEncode({
         'id_token': firebaseIdToken,
+        if (roll != null && roll.isNotEmpty) 'roll_number': roll,
+        if (code != null && code.isNotEmpty) 'one_time_code': code,
+      }),
+    ).timeout(const Duration(seconds: 10));
+
+    return _handleAuthExchangeResponse(res);
+  }
+
+  /// POST /auth/google
+  /// Exchanges a verified Google ID token for a scoped app session.
+  Future<Map<String, dynamic>?> loginWithGoogle({
+    required String googleIdToken,
+    String? rollNumber,
+    String? oneTimeCode,
+  }) async {
+    final roll = rollNumber?.trim();
+    final code = oneTimeCode?.trim();
+    final res = await _client.post(
+      Uri.parse('$baseUrl/auth/google'),
+      headers: _headers(),
+      body: jsonEncode({
+        'id_token': googleIdToken,
         if (roll != null && roll.isNotEmpty) 'roll_number': roll,
         if (code != null && code.isNotEmpty) 'one_time_code': code,
       }),
@@ -672,6 +710,85 @@ class FrsApiService {
     throw Exception('Demo photo analysis failed on $baseUrl (HTTP ${res.statusCode}): ${res.body}');
   }
 
+  /// POST /demo/analyze/stream — Server-Sent Events realtime analysis stream
+  Future<DemoAnalysisResponse> analyzeDemoImageStream({
+    required List<int> imageBytes,
+    required String filename,
+    double matchThreshold = 0.460,
+    double marginThreshold = 0.10,
+    double blurThreshold = 50.0,
+    String? departmentCode,
+    String? academicYear,
+    String? cohortMode,
+    String? modelId,
+    void Function(String statusLabel)? onStatus,
+  }) async {
+    final uri = Uri.parse('$baseUrl/demo/analyze/stream');
+    final request = http.MultipartRequest('POST', uri);
+    request.headers['Accept'] = 'text/event-stream';
+    if (authToken != null && authToken!.isNotEmpty) {
+      request.headers['Authorization'] = 'Bearer $authToken';
+    }
+    request.fields['match_threshold'] = matchThreshold.toString();
+    request.fields['margin_threshold'] = marginThreshold.toString();
+    request.fields['blur_threshold'] = blurThreshold.toString();
+    if (departmentCode != null && departmentCode.isNotEmpty && departmentCode != 'ALL') {
+      request.fields['department_code'] = departmentCode;
+    }
+    if (academicYear != null && academicYear.isNotEmpty && academicYear != 'ALL') {
+      request.fields['academic_year'] = academicYear;
+    }
+    if (cohortMode != null && cohortMode.isNotEmpty && cohortMode != 'ALL') {
+      request.fields['cohort_mode'] = cohortMode.toLowerCase();
+    }
+    if (modelId != null && modelId.isNotEmpty) {
+      request.fields['model_id'] = modelId;
+    }
+    request.files.add(
+      http.MultipartFile.fromBytes('file', imageBytes, filename: filename),
+    );
+
+    final streamed = await _client.send(request).timeout(const Duration(seconds: 95));
+    if (streamed.statusCode >= 400) {
+      final errBody = await streamed.stream.bytesToString();
+      throw Exception('Stream analysis rejected (HTTP ${streamed.statusCode}): $errBody');
+    }
+
+    DemoAnalysisResponse? completed;
+    await for (final line in streamed.stream.transform(utf8.decoder).transform(const LineSplitter())) {
+      if (!line.startsWith('data:')) continue;
+      final jsonStr = line.substring(5).trim();
+      if (jsonStr.isEmpty) continue;
+      final evt = jsonDecode(jsonStr);
+      if (evt is! Map<String, dynamic>) continue;
+      final stage = evt['stage']?.toString();
+      if (stage == 'detecting') {
+        onStatus?.call(evt['message']?.toString() ?? 'Detecting faces...');
+      } else if (stage == 'complete' && evt['data'] is Map<String, dynamic>) {
+        completed = DemoAnalysisResponse.fromJson(evt['data'] as Map<String, dynamic>);
+      } else if (stage == 'error') {
+        throw Exception(evt['detail']?.toString() ?? 'Remote analysis failed');
+      }
+    }
+    if (completed != null) return completed;
+    throw Exception('Analysis stream ended without a completed result.');
+  }
+
+  /// Issues a short-lived SSE ticket and opens an authenticated event stream.
+  Future<http.StreamedResponse> openEventsSseStream(List<String> channels) async {
+    final ticketData = await _requestJson(
+      'POST',
+      '/events/ticket',
+      body: {'channels': channels},
+      errorPrefix: 'Failed to request live event ticket',
+    );
+    final ticket = (ticketData as Map<String, dynamic>)['ticket']?.toString() ?? '';
+    final chQuery = Uri.encodeQueryComponent(channels.join(','));
+    final uri = Uri.parse('$baseUrl/events/stream?channels=$chQuery&ticket=${Uri.encodeQueryComponent(ticket)}');
+    final req = http.Request('GET', uri)..headers['Accept'] = 'text/event-stream';
+    return _client.send(req);
+  }
+
   /// GET /demo/enrolled-students
   Future<List<Map<String, dynamic>>> getDemoEnrolledStudents({
     String? departmentCode,
@@ -910,21 +1027,22 @@ class FrsApiService {
     String path, {
     Map<String, dynamic>? body,
     String errorPrefix = 'Request failed',
+    Duration timeout = const Duration(seconds: 10),
   }) async {
     final uri = Uri.parse('$baseUrl$path');
     late http.Response res;
     switch (method) {
       case 'GET':
-        res = await _client.get(uri, headers: _headers()).timeout(const Duration(seconds: 10));
+        res = await _client.get(uri, headers: _headers()).timeout(timeout);
         break;
       case 'POST':
-        res = await _client.post(uri, headers: _headers(), body: jsonEncode(body ?? {})).timeout(const Duration(seconds: 10));
+        res = await _client.post(uri, headers: _headers(), body: jsonEncode(body ?? {})).timeout(timeout);
         break;
       case 'PATCH':
-        res = await _client.patch(uri, headers: _headers(), body: jsonEncode(body ?? {})).timeout(const Duration(seconds: 10));
+        res = await _client.patch(uri, headers: _headers(), body: jsonEncode(body ?? {})).timeout(timeout);
         break;
       case 'DELETE':
-        res = await _client.delete(uri, headers: _headers()).timeout(const Duration(seconds: 10));
+        res = await _client.delete(uri, headers: _headers()).timeout(timeout);
         break;
       default:
         throw UnsupportedError('Unsupported method $method');
@@ -933,7 +1051,7 @@ class FrsApiService {
     if (res.statusCode >= 200 && res.statusCode < 300) {
       return _unwrap(res);
     }
-    throw Exception('$errorPrefix (HTTP ${res.statusCode}): ${res.body}');
+    throw ApiHttpException(res.statusCode, '$errorPrefix (HTTP ${res.statusCode}): ${res.body}');
   }
 
   // --- Clerk Staff Directory & Account Provisioning ---
@@ -1036,5 +1154,48 @@ class FrsApiService {
 
   Future<void> submitStudentAppeal({required String sessionId, required String reason}) async =>
       await _requestJson('POST', '/student/me/appeals', body: {'session_id': sessionId, 'reason': reason}, errorPrefix: 'Failed to submit attendance appeal');
+
+  // --- End-to-End Encrypted Bidirectional Sync Endpoints ---
+  Future<Map<String, dynamic>> getSyncPublicKey() async =>
+      Map<String, dynamic>.from(await _requestJson('GET', '/sync/key', errorPrefix: 'Failed to fetch sync encryption key'));
+
+  Future<Map<String, dynamic>> getStudentSyncStatus({String? sinceCursor}) async {
+    final qs = (sinceCursor != null && sinceCursor.isNotEmpty)
+        ? '?since_cursor=${Uri.encodeQueryComponent(sinceCursor)}'
+        : '';
+    return Map<String, dynamic>.from(
+      await _requestJson('GET', '/sync/students/status$qs', errorPrefix: 'Failed to check sync status'),
+    );
+  }
+
+  Future<Map<String, dynamic>> pushEncryptedSyncEnvelope(Map<String, String> envelope) async =>
+      Map<String, dynamic>.from(
+        await _requestJson(
+          'POST',
+          '/sync/students/push',
+          body: envelope,
+          errorPrefix: 'Failed to push encrypted sync changes',
+          timeout: const Duration(seconds: 30),
+        ),
+      );
+
+  Future<Map<String, dynamic>> pullEncryptedSyncEnvelope({
+    required String clientPointB64,
+    String? sinceCursor,
+    bool metadataOnly = false,
+  }) async =>
+      Map<String, dynamic>.from(
+        await _requestJson(
+          'POST',
+          '/sync/students/pull',
+          body: {
+            'client_point_b64': clientPointB64,
+            if (sinceCursor != null && sinceCursor.isNotEmpty) 'since_cursor': sinceCursor,
+            if (metadataOnly) 'metadata_only': true,
+          },
+          errorPrefix: 'Failed to pull encrypted sync updates',
+          timeout: const Duration(seconds: 60),
+        ),
+      );
 }
 

@@ -23,29 +23,36 @@ class _RoleMockAuthNotifier extends AuthNotifier {
 }
 
 void main() {
-  testWidgets('App launches to Clerk & Firebase Student unified mobile login screen', (WidgetTester tester) async {
+  testWidgets('App launches to unified Faculty & Student login screen', (WidgetTester tester) async {
     await tester.pumpWidget(const ProviderScope(child: FrsTeacherApp()));
 
-    expect(find.text('K² FRS Mobile Portal'), findsOneWidget);
-    expect(find.text('Staff / Dev (Clerk)'), findsOneWidget);
-    expect(find.text('Student (Firebase)'), findsOneWidget);
-    expect(find.text('Continue with Clerk'), findsOneWidget);
+    expect(find.text('K² Attendance'), findsOneWidget);
+    expect(find.text('Faculty & Staff'), findsOneWidget);
+    expect(find.text('Student'), findsOneWidget);
+    expect(find.text('Continue with Google'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('toggle_manual_login')));
+    await tester.pump();
+    expect(find.text('Send Verification Code'), findsOneWidget);
   });
 
-  testWidgets('Student Firebase login tab toggles Student Sign Up with roll number', (WidgetTester tester) async {
+  testWidgets('Student login tab toggles Student Registration with roll number', (WidgetTester tester) async {
     await tester.pumpWidget(const ProviderScope(child: FrsTeacherApp()));
 
-    await tester.tap(find.text('Student (Firebase)'));
+    await tester.tap(find.text('Student'));
     await tester.pump();
-    expect(find.text('Student Firebase Sign In'), findsOneWidget);
+    expect(find.text('Student Sign In'), findsOneWidget);
+    expect(find.text('Continue with Google'), findsOneWidget);
 
-    await tester.tap(find.text('First time? Sign Up'));
+    await tester.tap(find.byKey(const ValueKey('toggle_manual_login')));
     await tester.pump();
-    expect(find.text('Student Firebase Sign Up'), findsOneWidget);
-    expect(find.text('Create Student Firebase Account'), findsOneWidget);
+    await tester.tap(find.text('New student? Register'));
+    await tester.pump();
+    expect(find.text('Email Registration'), findsOneWidget);
+    expect(find.text('Create Account'), findsOneWidget);
   });
 
-  testWidgets('FACULTY routes to KUCET Faculty Portal', (WidgetTester tester) async {
+  testWidgets('FACULTY routes to Faculty Workspace', (WidgetTester tester) async {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
@@ -66,15 +73,15 @@ void main() {
       ),
     );
 
-    expect(find.text('KUCET Faculty Portal'), findsOneWidget);
+    expect(find.text('Faculty Workspace'), findsOneWidget);
   });
 
   testWidgets('STUDENT, ADMIN, SUPER_ADMIN, DEVELOPER route to distinct mobile portals', (WidgetTester tester) async {
     for (final spec in [
-      ('STUDENT', 'stu@kucet.ac.in', 'KUCET Student Portal'),
-      ('ADMIN', 'hod@kucet.ac.in', 'KUCET Dept Admin Portal'),
-      ('SUPER_ADMIN', 'principal@kucet.ac.in', 'K² Super Admin Console'),
-      ('DEVELOPER', 'dev@kucet.ac.in', 'K² Developer Console'),
+      ('STUDENT', 'stu@kucet.ac.in', 'Student Portal'),
+      ('ADMIN', 'hod@kucet.ac.in', 'Department Admin'),
+      ('SUPER_ADMIN', 'principal@kucet.ac.in', 'Campus Administration'),
+      ('DEVELOPER', 'dev@kucet.ac.in', 'System Diagnostics'),
     ]) {
       await tester.pumpWidget(
         ProviderScope(

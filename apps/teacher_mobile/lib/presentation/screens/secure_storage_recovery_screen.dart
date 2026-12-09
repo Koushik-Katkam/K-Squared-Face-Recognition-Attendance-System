@@ -125,7 +125,7 @@ class _SecureStorageRecoveryScreenState extends ConsumerState<SecureStorageRecov
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'Hardware Encryption Key Mismatch',
+                            'Device Storage Reset Needed',
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
                               color: Colors.red.shade900,
@@ -135,8 +135,8 @@ class _SecureStorageRecoveryScreenState extends ConsumerState<SecureStorageRecov
                           const SizedBox(height: 4),
                           Text(
                             widget.initialReason != null && widget.initialReason!.trim().isNotEmpty
-                                ? 'The Android Keystore key required to decrypt local caches or the offline sync journal is unavailable (${widget.initialReason}). Plaintext fallback is prohibited.'
-                                : 'The Android Keystore key required to decrypt cached SQLCipher student embeddings or the offline sync journal is unavailable. Plaintext fallback is prohibited.',
+                                ? 'Saved offline attendance files on this phone cannot be unlocked (${widget.initialReason}).'
+                                : 'Saved offline student photos and attendance records on this phone cannot be unlocked with the current security key.',
                             style: TextStyle(color: Colors.red.shade800, fontSize: 12.5),
                           ),
                         ],

@@ -5,6 +5,7 @@ import '../../../logic/auth_provider.dart';
 import '../../../logic/session_provider.dart';
 import '../demo_visualizer_screen.dart';
 import '../home_screen.dart';
+import '../../widgets/ui_formatters.dart';
 import 'clerk_directory_widget.dart';
 
 /// Department Admin (HOD) Mobile Portal: Dept KPIs, Biometric Queue, Appeals, and Faculty Clerk Invite Management.
@@ -87,7 +88,7 @@ class _AdminPortalScreenState extends ConsumerState<AdminPortalScreen> {
           padding: const EdgeInsets.all(16),
           children: [
             Text(
-              'Department Admin Workspace',
+              'Department Overview',
               style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
             ),
             Text(auth.email ?? '', style: const TextStyle(fontSize: 12, color: AppTheme.textMutedLight)),
@@ -101,8 +102,8 @@ class _AdminPortalScreenState extends ConsumerState<AdminPortalScreen> {
               mainAxisSpacing: 10,
               children: [
                 _KpiTile('Total Students', '${_stats['total_students'] ?? 0}', Icons.people_outline),
-                _KpiTile('Approved Biometrics', '${_stats['approved_biometrics'] ?? 0}', Icons.verified_outlined),
-                _KpiTile('Pending Biometrics', '${_stats['pending_approvals'] ?? _submissions.length}', Icons.pending_actions),
+                _KpiTile('Approved Photos', '${_stats['approved_biometrics'] ?? 0}', Icons.verified_outlined),
+                _KpiTile('Pending Approvals', '${_stats['pending_approvals'] ?? _submissions.length}', Icons.pending_actions),
                 _KpiTile('Total Sessions', '${_stats['total_sessions'] ?? 0}', Icons.fact_check_outlined),
               ],
             ),
@@ -110,14 +111,14 @@ class _AdminPortalScreenState extends ConsumerState<AdminPortalScreen> {
             ElevatedButton.icon(
               onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const HomeScreen())),
               icon: const Icon(Icons.camera_alt_outlined),
-              label: const Text('Open Classroom Attendance & Sweep'),
+              label: const Text('Take Attendance'),
               style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryNavy, foregroundColor: Colors.white, padding: const EdgeInsets.all(14)),
             ),
             const SizedBox(height: 8),
             OutlinedButton.icon(
               onPressed: () => Navigator.push(context, MaterialPageRoute(builder: (_) => const DemoVisualizerScreen())),
               icon: const Icon(Icons.biotech_outlined),
-              label: const Text('Open Vision Model Visualizer'),
+              label: const Text('Face Recognition Preview'),
             ),
           ],
         ),
@@ -127,13 +128,13 @@ class _AdminPortalScreenState extends ConsumerState<AdminPortalScreen> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            Text('Pending Biometric Enrollments (${_submissions.length})', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: AppTheme.primaryNavy)),
+            Text('Enrollment Queue (${_submissions.length})', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: AppTheme.primaryNavy)),
             const SizedBox(height: 8),
-            if (_submissions.isEmpty) const Card(child: Padding(padding: EdgeInsets.all(14), child: Text('No pending biometric submissions.'))),
+            if (_submissions.isEmpty) const Card(child: Padding(padding: EdgeInsets.all(14), child: Text('No pending enrollment photos.'))),
             ..._submissions.map((s) => Card(
                   child: ListTile(
                     title: Text('${s['full_name']} (${s['roll_number']})'),
-                    subtitle: Text('Status: ${s['status']}'),
+                    subtitle: Text(formatStatusLabel(s['status']?.toString())),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -146,21 +147,40 @@ class _AdminPortalScreenState extends ConsumerState<AdminPortalScreen> {
             const SizedBox(height: 16),
             Text('Appeals (${_appeals.length})', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: AppTheme.primaryNavy)),
             const SizedBox(height: 8),
-            ..._appeals.map((a) => Card(
-                  child: ListTile(
-                    title: Text('Appeal ${a['id'].toString().substring(0, 8)} • ${a['status']}'),
-                    subtitle: Text(a['reason']?.toString() ?? ''),
-                    trailing: a['status'] == 'PENDING'
-                        ? Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(icon: const Icon(Icons.check, color: AppTheme.statusMatched), onPressed: () => _decideAppeal(a['id'].toString(), true)),
-                              IconButton(icon: const Icon(Icons.close, color: AppTheme.errorRed), onPressed: () => _decideAppeal(a['id'].toString(), false)),
-                            ],
-                          )
-                        : null,
-                  ),
-                )),
+            if (_appeals.isEmpty) const Card(child: Padding(padding: EdgeInsets.all(14), child: Text('No attendance appeals.'))),
+            ..._appeals.asMap().entries.map((entry) {
+                  final a = entry.value;
+                  final status = a['status']?.toString() ?? 'PENDING';
+                  final student = a['student_name']?.toString() ?? a['roll_number']?.toString() ?? 'Appeal #${entry.key + 1}';
+                  return Card(
+                    child: ListTile(
+                      title: Text(student, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if ((a['reason']?.toString() ?? '').isNotEmpty)
+                            Text(a['reason'].toString(), style: const TextStyle(fontSize: 12)),
+                          const SizedBox(height: 4),
+                          StatusPill(
+                            label: formatStatusLabel(status),
+                            color: status == 'APPROVED'
+                                ? AppTheme.statusMatched
+                                : (status == 'REJECTED' ? AppTheme.errorRed : Colors.amber.shade800),
+                          ),
+                        ],
+                      ),
+                      trailing: status == 'PENDING'
+                          ? Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                IconButton(icon: const Icon(Icons.check, color: AppTheme.statusMatched), onPressed: () => _decideAppeal(a['id'].toString(), true)),
+                                IconButton(icon: const Icon(Icons.close, color: AppTheme.errorRed), onPressed: () => _decideAppeal(a['id'].toString(), false)),
+                              ],
+                            )
+                          : null,
+                    ),
+                  );
+                }),
           ],
         ),
       ),
@@ -172,7 +192,7 @@ class _AdminPortalScreenState extends ConsumerState<AdminPortalScreen> {
       appBar: AppBar(
         backgroundColor: AppTheme.primaryNavy,
         foregroundColor: Colors.white,
-        title: const Text('KUCET Dept Admin Portal', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+        title: const Text('Department Admin', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
         actions: [
           if (_loading) const Padding(padding: EdgeInsets.all(14), child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2))),
           IconButton(icon: const Icon(Icons.logout), onPressed: () => ref.read(authProvider.notifier).logout()),
@@ -184,9 +204,9 @@ class _AdminPortalScreenState extends ConsumerState<AdminPortalScreen> {
         selectedItemColor: AppTheme.primaryNavy,
         onTap: (i) => setState(() => _tabIndex = i),
         items: const [
-          BottomNavigationBarItem(icon: Icon(Icons.dashboard_outlined), label: 'Dept Home'),
-          BottomNavigationBarItem(icon: Icon(Icons.fact_check_outlined), label: 'Approvals'),
-          BottomNavigationBarItem(icon: Icon(Icons.manage_accounts_outlined), label: 'Clerk Faculty'),
+          BottomNavigationBarItem(icon: Icon(Icons.dashboard_outlined), label: 'Overview'),
+          BottomNavigationBarItem(icon: Icon(Icons.fact_check_outlined), label: 'Queue'),
+          BottomNavigationBarItem(icon: Icon(Icons.manage_accounts_outlined), label: 'Staff Access'),
         ],
       ),
     );

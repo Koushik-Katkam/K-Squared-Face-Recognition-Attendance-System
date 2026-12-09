@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../logic/session_provider.dart';
+import '../../widgets/ui_formatters.dart';
 
 /// Shared Clerk Email & Role Directory Manager used by both Super Admin (campus-wide)
 /// and Department Admin (department-scoped Faculty / Sub-Admin) portals.
@@ -89,7 +90,7 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
           return AlertDialog(
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
             title: Text(
-              existing == null ? 'Add / Invite Email to Clerk' : 'Assign Role for Clerk User',
+              existing == null ? 'Invite Staff Member' : 'Update Staff Role',
               style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
             ),
             content: SingleChildScrollView(
@@ -114,7 +115,7 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
                       border: OutlineInputBorder(),
                     ),
                     items: roles
-                        .map((r) => DropdownMenuItem(value: r, child: Text(r)))
+                        .map((r) => DropdownMenuItem(value: r, child: Text(formatRoleLabel(r))))
                         .toList(),
                     onChanged: (val) {
                       if (val != null) setDlgState(() => selectedRole = val);
@@ -165,9 +166,9 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
                   const SizedBox(height: 8),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
-                    title: const Text('Send / Sync Clerk Invitation', style: TextStyle(fontSize: 13)),
+                    title: const Text('Send Email Invite', style: TextStyle(fontSize: 13)),
                     subtitle: const Text(
-                      'Creates invite or updates metadata in Clerk',
+                      'Emails a sign-in link to this staff member',
                       style: TextStyle(fontSize: 11),
                     ),
                     value: sendInvite,
@@ -201,7 +202,7 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
                           if (ctx.mounted) Navigator.pop(ctx);
                           await _loadData();
                           messenger.showSnackBar(
-                            SnackBar(content: Text('Clerk access saved for $email ($selectedRole)')),
+                            SnackBar(content: Text('Updated access for $email (${formatRoleLabel(selectedRole)})')),
                           );
                         } catch (e) {
                           if (ctx.mounted) setDlgState(() => submitting = false);
@@ -233,7 +234,7 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
       await ref.read(apiProvider).updateUserActiveStatus(
         userId: userId,
         isActive: nextActive,
-        reason: nextActive ? 'Re-activated via Clerk Manager' : 'Suspended via Clerk Manager',
+        reason: nextActive ? 'Re-activated by administrator' : 'Suspended by administrator',
       );
       await _loadData();
     } catch (e) {
@@ -285,7 +286,7 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
               ElevatedButton.icon(
                 onPressed: () => _openProvisionDialog(),
                 icon: const Icon(Icons.person_add_alt_1, size: 16),
-                label: const Text('Add Email'),
+                label: const Text('Invite Staff'),
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppTheme.primaryNavy,
                   foregroundColor: Colors.white,
@@ -305,7 +306,7 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
               border: Border.all(color: Colors.amber.shade300),
             ),
             child: const Text(
-              'Clerk API secret not configured on server; showing PostgreSQL directory only.',
+              'Email invites are unavailable on this server; showing local staff accounts.',
               style: TextStyle(fontSize: 12, color: Colors.black87),
             ),
           ),
@@ -359,22 +360,20 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
                                   spacing: 6,
                                   runSpacing: 4,
                                   children: [
-                                    Chip(
-                                      label: Text(role, style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
-                                      visualDensity: VisualDensity.compact,
-                                      backgroundColor: needsRole ? Colors.orange.shade100 : Colors.blue.shade50,
+                                    StatusPill(
+                                      label: formatRoleLabel(role),
+                                      color: needsRole ? Colors.orange.shade800 : AppTheme.primaryNavy,
                                     ),
-                                    Chip(
-                                      label: Text(clerkStatus, style: const TextStyle(fontSize: 10)),
-                                      visualDensity: VisualDensity.compact,
-                                      backgroundColor: clerkStatus == 'CLERK_ACTIVE'
-                                          ? Colors.green.shade50
-                                          : Colors.grey.shade100,
+                                    StatusPill(
+                                      label: formatStatusLabel(clerkStatus),
+                                      color: clerkStatus == 'CLERK_ACTIVE'
+                                          ? AppTheme.statusMatched
+                                          : AppTheme.textMutedLight,
                                     ),
                                     if (deptName != null)
-                                      Chip(
-                                        label: Text(deptName, style: const TextStyle(fontSize: 10)),
-                                        visualDensity: VisualDensity.compact,
+                                      StatusPill(
+                                        label: deptName,
+                                        color: AppTheme.secondaryBlue,
                                       ),
                                   ],
                                 ),
@@ -392,7 +391,7 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
                                 itemBuilder: (_) => [
                                   PopupMenuItem(
                                     value: 'assign',
-                                    child: Text(needsRole ? 'Assign K² Role & Activate' : 'Edit Role / Re-sync Clerk'),
+                                    child: Text(needsRole ? 'Assign Role' : 'Edit Role'),
                                   ),
                                   if (item['local_user_id'] != null)
                                     PopupMenuItem(
@@ -402,7 +401,7 @@ class _ClerkDirectoryWidgetState extends ConsumerState<ClerkDirectoryWidget> {
                                   if (invId != null)
                                     const PopupMenuItem(
                                       value: 'revoke',
-                                      child: Text('Revoke Clerk Invitation'),
+                                      child: Text('Cancel Invitation'),
                                     ),
                                 ],
                               ),

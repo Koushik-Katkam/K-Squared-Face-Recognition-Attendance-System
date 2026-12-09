@@ -36,6 +36,8 @@ pdf.pdf
 *firebase*.json
 *serviceAccount*.json
 serviceAccountKey.json
+google-services.json
+offline_gallery_sync.json
 
 # ==============================================================================
 # Node.js / Next.js (apps/admin_console)
@@ -72,6 +74,7 @@ apps/admin_console/dist/
 **/build/
 *.dill
 *.sfiles
+*.mp4
 
 # Android specific (Flutter)
 **/android/**/gradle-wrapper.jar

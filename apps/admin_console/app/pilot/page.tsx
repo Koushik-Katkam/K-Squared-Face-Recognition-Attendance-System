@@ -20,20 +20,29 @@ import {
 } from "lucide-react";
 import {
   getAdminDashboardMetrics,
-  getStudents,
+  getCohorts,
+  getDepartments,
   getGovernanceSummary,
+  getOfferings,
+  getStudents,
   getSystemReadiness,
   AdminDashboardMetrics,
-  StudentListItem,
+  CohortItem,
+  DashboardRecentSessionItem,
+  DepartmentItem,
   GovernanceSummary,
   ReadinessTelemetry,
-  DashboardRecentSessionItem,
+  StudentListItem,
+  SubjectOfferingItem,
 } from "@/lib/api";
 
 export default function PilotDashboardPage() {
   const [filterText, setFilterText] = useState("");
   const [metrics, setMetrics] = useState<AdminDashboardMetrics | null>(null);
   const [students, setStudents] = useState<StudentListItem[]>([]);
+  const [departments, setDepartments] = useState<DepartmentItem[]>([]);
+  const [cohorts, setCohorts] = useState<CohortItem[]>([]);
+  const [offerings, setOfferings] = useState<SubjectOfferingItem[]>([]);
   const [governance, setGovernance] = useState<GovernanceSummary | null>(null);
   const [readiness, setReadiness] = useState<ReadinessTelemetry | null>(null);
   const [loading, setLoading] = useState(true);
@@ -42,16 +51,22 @@ export default function PilotDashboardPage() {
   const loadLiveData = async () => {
     setLoading(true);
     try {
-      const [m, s, g, r] = await Promise.all([
+      const [m, s, g, r, depts, cohs, offs] = await Promise.all([
         getAdminDashboardMetrics(),
         getStudents(),
         getGovernanceSummary(),
         getSystemReadiness(),
+        getDepartments(),
+        getCohorts(),
+        getOfferings(),
       ]);
       setMetrics(m);
       setStudents(s ?? []);
       setGovernance(g);
       setReadiness(r);
+      setDepartments(depts ?? []);
+      setCohorts(cohs ?? []);
+      setOfferings(offs ?? []);
       setLastSynced(new Date());
     } catch (err) {
       console.warn("Failed to load live pilot data:", err);
@@ -62,6 +77,10 @@ export default function PilotDashboardPage() {
 
   useEffect(() => {
     void loadLiveData();
+    const interval = setInterval(() => {
+      void loadLiveData();
+    }, 10000);
+    return () => clearInterval(interval);
   }, []);
 
   const filteredStudents = students.filter(
@@ -114,26 +133,38 @@ export default function PilotDashboardPage() {
         </div>
       </div>
 
-      {/* Pilot Cohort Information Card */}
+      {/* Live Institutional Topology Card */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-6">
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6 text-sm">
           <div>
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Department & Program
+              Departments & Cohorts
             </span>
             <div className="font-semibold text-slate-900 mt-1">
-              Dept. of Computer Science & Engineering
+              {departments.length > 0
+                ? departments.map((d) => d.code).join(", ")
+                : "No active departments"}
             </div>
-            <div className="text-xs text-slate-600">B.Tech CSE Class of 2026 (Section A)</div>
+            <div className="text-xs text-slate-600">
+              {cohorts.length > 0
+                ? `${cohorts.length} active cohort${cohorts.length === 1 ? "" : "s"}`
+                : "No cohorts configured"}
+            </div>
           </div>
           <div>
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Subject Offering
+              Subject Offerings
             </span>
             <div className="font-semibold text-slate-900 mt-1">
-              CS401: Distributed Systems
+              {offerings.length > 0
+                ? `${offerings[0].subject_code ?? "Offering"}${offerings[0].subject_name ? `: ${offerings[0].subject_name}` : ""}`
+                : "No active subject offerings"}
             </div>
-            <div className="text-xs text-slate-600">Academic Year 2026-27 • Semester 7</div>
+            <div className="text-xs text-slate-600">
+              {offerings.length > 0
+                ? `${offerings.length} total offering${offerings.length === 1 ? "" : "s"} in PostgreSQL`
+                : "Create offerings under Academic Structure"}
+            </div>
           </div>
           <div>
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
@@ -146,12 +177,16 @@ export default function PilotDashboardPage() {
           </div>
           <div>
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Venue & Protocol
+              Database & Pipeline Status
             </span>
             <div className="font-semibold text-slate-900 mt-1">
-              Kakatiya Hall (CS-LH-102)
+              {readiness?.status ?? "Checking..."}
             </div>
-            <div className="text-xs text-slate-600">Dual-Ledger Paper & Biometric Protocol</div>
+            <div className="text-xs text-slate-600">
+              {lastSynced
+                ? `Last live sync ${lastSynced.toLocaleTimeString()}`
+                : "Awaiting live readiness telemetry"}
+            </div>
           </div>
         </div>
       </div>

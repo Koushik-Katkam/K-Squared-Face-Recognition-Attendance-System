@@ -43,8 +43,7 @@ class _CommitReceiptScreenState extends ConsumerState<CommitReceiptScreen> {
       builder: (dialogCtx) => AlertDialog(
         title: const Text('Commit Final Attendance?'),
         content: const Text(
-          'This action will permanently commit attendance records to the PostgreSQL ledger. '
-          'An immutable audit event and cryptographic receipt will be generated.',
+          'This will submit and lock attendance for this class. A confirmation receipt will be saved.',
         ),
         actions: [
           TextButton(
