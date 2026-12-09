@@ -166,6 +166,7 @@ research/**/checkpoints/
 # Kaggle Workspaces & Notebooks (Stored locally / untracked per user direction)
 # ==============================================================================
 kaggle/
+research/kaggle_model_lab/
 
 # ==============================================================================
 # Local Private Galleries & Readonly Research Notes
