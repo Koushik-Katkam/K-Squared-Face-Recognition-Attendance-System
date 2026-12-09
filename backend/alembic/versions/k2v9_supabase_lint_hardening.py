@@ -662,18 +662,19 @@ def upgrade() -> None:
 
     teacher_assign = f"""EXISTS (
         SELECT 1 FROM public.faculty_assignments fa JOIN public.faculty f ON f.id = fa.faculty_id
-        WHERE fa.offering_id = enrollments.offering_id AND fa.is_active AND f.user_id = {UID_RAW}
+        WHERE fa.offering_id = enrollments.offering_id AND fa.is_active AND f.user_id = {UID}
           AND fa.start_date <= CURRENT_DATE AND (fa.end_date IS NULL OR fa.end_date >= CURRENT_DATE)
     )"""
-    self_c = f"({ROLE} = 'STUDENT' AND EXISTS (SELECT 1 FROM public.users u WHERE u.id = {UID_RAW} AND u.student_id = biometric_consent_revisions.student_id))"
+    teacher_assign_e = teacher_assign.replace("enrollments.offering_id", "e.offering_id")
+    self_c = f"({ROLE} = 'STUDENT' AND student_id = (SELECT u.student_id FROM public.users u WHERE u.id = {UID} AND u.role = 'STUDENT'))"
     admin_c = f"""({ROLE} = 'ADMIN' AND EXISTS (
         SELECT 1 FROM public.students s JOIN public.cohorts c ON c.id = s.cohort_id
-        WHERE s.id = biometric_consent_revisions.student_id AND c.department_id = {DEPT_RAW}
+        WHERE s.id = biometric_consent_revisions.student_id AND c.department_id = {DEPT}
     ))"""
     faculty_c = f"""({teacher} AND EXISTS (
         SELECT 1 FROM public.enrollments e WHERE e.student_id = biometric_consent_revisions.student_id
           AND e.status = 'ACTIVE' AND e.effective_start <= CURRENT_DATE
-          AND (e.effective_end IS NULL OR e.effective_end >= CURRENT_DATE) AND {teacher_assign}
+          AND (e.effective_end IS NULL OR e.effective_end >= CURRENT_DATE) AND {teacher_assign_e}
     ))"""
     teaches = f"({teacher} AND {teacher_assign})"
     admin_off = f"""({ROLE} = 'SUPER_ADMIN' OR ({ROLE} = 'ADMIN' AND EXISTS (
