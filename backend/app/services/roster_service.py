@@ -7,6 +7,7 @@ from datetime import date
 from typing import List, Dict
 from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import Session
+from app.core.config import settings
 from app.core.errors import StateTransitionError
 from app.domain.enums import EnrollmentStatus
 from app.domain.models.academic import AuthorizedClassGroup, ClassGroupMemberCohort
@@ -40,7 +41,7 @@ class RosterService:
                 reason_code="ROSTER_SNAPSHOT_ALREADY_EXISTS",
             )
 
-        target_date = effective_date or date.today()
+        target_date = effective_date or settings.campus_today()
         eligible_students: Dict[str, Student] = {}
 
         if class_group_id:

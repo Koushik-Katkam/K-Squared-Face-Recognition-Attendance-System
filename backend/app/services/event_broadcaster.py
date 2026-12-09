@@ -32,6 +32,7 @@ class EventBroadcaster:
         self._seen_order: deque[str] = deque(maxlen=buffer_size * 4)
         self._seen_ids: Set[str] = set()
         self._lock = asyncio.Lock()
+        self._last_written_ts: Optional[datetime] = None
 
     @property
     def subscriber_count(self) -> int:
@@ -62,12 +63,19 @@ class EventBroadcaster:
         Recorded with is_published=False so the outbox relay guarantees at-least-once delivery.
         """
         try:
+            raw_ts = event.timestamp
+            if raw_ts.tzinfo is None:
+                raw_ts = raw_ts.replace(tzinfo=timezone.utc)
+            if self._last_written_ts is not None and raw_ts <= self._last_written_ts:
+                raw_ts = self._last_written_ts + timedelta(microseconds=1)
+            self._last_written_ts = raw_ts
+
             outbox_entry = OutboxEvent(
                 id=event.event_id,
                 event_type=event.event_type.value if hasattr(event.event_type, "value") else str(event.event_type),
                 channel=event.channel,
                 payload=event.payload,
-                created_at=event.timestamp,
+                created_at=raw_ts,
                 is_published=False,
                 published_at=None,
             )

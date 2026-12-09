@@ -772,7 +772,7 @@ class EnrollmentService:
                     AttendanceSession.offering_id.in_(dept_offerings_sub),
                 )
             ).scalar() or 0
-            today = date.today()
+            today = settings.campus_today()
             units_today = db.execute(
                 select(func.count(AttendanceUnit.id))
                 .join(AttendanceSession, AttendanceUnit.session_id == AttendanceSession.id)
@@ -808,7 +808,7 @@ class EnrollmentService:
                 )
             ).scalar() or 0
 
-            today = date.today()
+            today = settings.campus_today()
             units_today = db.execute(
                 select(func.count(AttendanceUnit.id))
                 .join(AttendanceSession, AttendanceUnit.session_id == AttendanceSession.id)

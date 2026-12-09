@@ -23,6 +23,9 @@
 
     # 2. API Control Plane Ingress Route (flush_interval -1 disables buffering for SSE)
     handle /api/* {
+        request_body {
+            max_size 55MB
+        }
         reverse_proxy backend-api:8000 {
             flush_interval -1
             header_up Host {host}
