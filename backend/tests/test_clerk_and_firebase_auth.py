@@ -301,6 +301,7 @@ def test_demo_service_preserves_pixel_limit_error_message(monkeypatch):
 
     buf = io.BytesIO()
     Image.new("RGB", (64, 64), color=(10, 20, 30)).save(buf, format="JPEG")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS)
     monkeypatch.setattr(ds_mod, "_MAX_DEMO_IMAGE_PIXELS", 1000)
     with pytest.raises(ValueError, match=r"exceeds? safe pixel limit; please resize"):
         ds_mod.DemoService.analyze_demo_photo(image_bytes=buf.getvalue())

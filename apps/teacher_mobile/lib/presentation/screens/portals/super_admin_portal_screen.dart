@@ -78,6 +78,7 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
                 if (ctx.mounted) Navigator.pop(ctx);
                 await _loadCampusData();
               } catch (e) {
+                if (!mounted) return;
                 messenger.showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.errorRed));
               }
             },
@@ -176,6 +177,7 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
                           await ref.read(apiProvider).reviewEnrollmentSubmission(submissionId: s['id'].toString(), decision: 'approve');
                           await _loadCampusData();
                         } catch (e) {
+                          if (!mounted) return;
                           messenger.showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.errorRed));
                         }
                       },
@@ -188,6 +190,7 @@ class _SuperAdminPortalScreenState extends ConsumerState<SuperAdminPortalScreen>
                           await ref.read(apiProvider).reviewEnrollmentSubmission(submissionId: s['id'].toString(), decision: 'reject', reason: 'Rejected by Super Admin');
                           await _loadCampusData();
                         } catch (e) {
+                          if (!mounted) return;
                           messenger.showSnackBar(SnackBar(content: Text('$e'), backgroundColor: AppTheme.errorRed));
                         }
                       },
