@@ -97,10 +97,20 @@ class Settings(BaseSettings):
         description="Supabase Service Role Secret Key (configured via environment, never hardcoded in source)",
     )
 
-    # Firebase Authentication Integration
+    # Firebase Authentication Integration (Students)
     FIREBASE_PROJECT_ID: Optional[str] = "frs-project-9801a"
     FIREBASE_CREDENTIALS_PATH: Optional[str] = None
+    FIREBASE_WEB_API_KEY: Optional[str] = None
     USE_FIREBASE_AUTH: bool = True
+
+    # Clerk Authentication Integration (Faculty, Admins, Super Admins, Developers)
+    CLERK_SECRET_KEY: Optional[str] = None
+    CLERK_PUBLISHABLE_KEY: Optional[str] = None
+    NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: Optional[str] = None
+    CLERK_FRONTEND_API_URL: Optional[str] = None
+    CLERK_JWKS_URL: Optional[str] = None
+    CLERK_ISSUER: Optional[str] = None
+    USE_CLERK_AUTH: bool = True
 
     # Cloudinary Object Storage for Images & Biometrics
     CLOUDINARY_CLOUD_NAME: Optional[str] = Field(default=None, description="Cloudinary cloud name / product environment")
@@ -150,6 +160,48 @@ class Settings(BaseSettings):
     def campus_today(self) -> date:
         """Returns the current calendar date in the configured campus timezone."""
         return datetime.now(self.campus_zoneinfo).date()
+
+    def resolved_clerk_publishable_key(self) -> Optional[str]:
+        """Returns configured Clerk publishable key across backend/Next.js env aliases."""
+        pk = (
+            self.CLERK_PUBLISHABLE_KEY
+            or self.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY
+            or os.getenv("CLERK_PUBLISHABLE_KEY")
+            or os.getenv("NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY")
+        )
+        return pk.strip() if pk and pk.strip() else None
+
+    def resolved_clerk_frontend_api_url(self) -> Optional[str]:
+        """Resolves https://<clerk-domain> from CLERK_FRONTEND_API_URL or publishable key base64 payload."""
+        if self.CLERK_FRONTEND_API_URL and self.CLERK_FRONTEND_API_URL.strip():
+            return self.CLERK_FRONTEND_API_URL.strip().rstrip("/")
+        pk = self.resolved_clerk_publishable_key()
+        if not pk:
+            return None
+        parts = pk.split("_", 2)
+        if len(parts) != 3:
+            return None
+        import base64
+        encoded = parts[2]
+        padded = encoded + "=" * (-len(encoded) % 4)
+        try:
+            host = base64.b64decode(padded).decode("utf-8").rstrip("$").strip()
+            if host:
+                return host if host.startswith("http") else f"https://{host}"
+        except Exception:
+            return None
+        return None
+
+    def resolved_clerk_issuer(self) -> Optional[str]:
+        if self.CLERK_ISSUER and self.CLERK_ISSUER.strip():
+            return self.CLERK_ISSUER.strip().rstrip("/")
+        return self.resolved_clerk_frontend_api_url()
+
+    def resolved_clerk_jwks_url(self) -> Optional[str]:
+        if self.CLERK_JWKS_URL and self.CLERK_JWKS_URL.strip():
+            return self.CLERK_JWKS_URL.strip()
+        issuer = self.resolved_clerk_issuer()
+        return f"{issuer}/.well-known/jwks.json" if issuer else None
 
     def resolved_cloudinary_credentials(self) -> Optional[Tuple[str, str, str]]:
         """Resolves (cloud_name, api_key, api_secret) from explicit settings/env or CLOUDINARY_URL."""

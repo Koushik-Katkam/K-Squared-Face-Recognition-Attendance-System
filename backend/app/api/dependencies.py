@@ -41,10 +41,10 @@ def get_current_account(
 
     payload = decode_access_token(raw_token)
 
-    # Session revocation hardening: raw Firebase ID tokens must be exchanged for an institutional session token
-    if payload.get("firebase") is not None or payload.get("token_type") == "firebase_id_token":
+    # Session revocation hardening: raw Firebase/Clerk tokens must be exchanged for an institutional session token
+    if payload.get("firebase") is not None or payload.get("clerk") is not None or payload.get("token_type") in ("firebase_id_token", "clerk_session_jwt"):
         raise AuthenticationError(
-            "Direct Firebase ID tokens are not permitted for institutional API requests. Please exchange your token via POST /api/v1/auth/firebase.",
+            "Direct external identity tokens are not permitted for institutional API requests. Please exchange your token via /api/v1/auth/firebase or /api/v1/auth/clerk.",
             reason_code="SESSION_TOKEN_REQUIRED",
         )
 

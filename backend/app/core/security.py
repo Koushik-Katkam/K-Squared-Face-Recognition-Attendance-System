@@ -143,3 +143,49 @@ def verify_firebase_id_token(token: str) -> Dict[str, Any]:
         }
     except Exception as exc:
         raise AuthenticationError("Firebase identity could not be verified.", reason_code="FIREBASE_TOKEN_INVALID") from exc
+
+
+_CLERK_JWK_CLIENTS: Dict[str, jwt.PyJWKClient] = {}
+
+
+def _get_clerk_jwk_client(jwks_url: str) -> jwt.PyJWKClient:
+    client = _CLERK_JWK_CLIENTS.get(jwks_url)
+    if client is None:
+        client = jwt.PyJWKClient(jwks_url, cache_jwk_set=True, lifespan=300)
+        _CLERK_JWK_CLIENTS[jwks_url] = client
+    return client
+
+
+def verify_clerk_session_token(token: str) -> Dict[str, Any]:
+    """
+    Verifies a Clerk RS256 session JWT against the configured Clerk JWKS endpoint
+    and issuer. Returns decoded claims containing at least Clerk `sub`.
+    """
+    jwks_url = settings.resolved_clerk_jwks_url()
+    issuer = settings.resolved_clerk_issuer()
+    if not jwks_url or not issuer:
+        raise AuthenticationError(
+            "Clerk authentication is not configured on this server.",
+            reason_code="CLERK_NOT_CONFIGURED",
+        )
+    try:
+        jwk_client = _get_clerk_jwk_client(jwks_url)
+        signing_key = jwk_client.get_signing_key_from_jwt(token)
+        decoded = jwt.decode(
+            token,
+            signing_key.key,
+            algorithms=["RS256"],
+            issuer=issuer,
+            options={"verify_aud": False, "require": ["sub", "exp"]},
+        )
+        return {
+            "sub": decoded.get("sub"),
+            "email": decoded.get("email"),
+            "email_verified": decoded.get("email_verified", False),
+            "token_type": "clerk_session_jwt",
+            "clerk": decoded,
+        }
+    except jwt.ExpiredSignatureError as exc:
+        raise AuthenticationError("Clerk session token has expired.", reason_code="CLERK_TOKEN_EXPIRED") from exc
+    except Exception as exc:
+        raise AuthenticationError("Clerk identity could not be verified.", reason_code="CLERK_TOKEN_INVALID") from exc

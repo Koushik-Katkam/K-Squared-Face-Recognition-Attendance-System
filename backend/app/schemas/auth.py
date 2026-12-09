@@ -20,8 +20,24 @@ class LoginRequest(BaseModel):
 
 class FirebaseLoginRequest(BaseModel):
     id_token: str
+    roll_number: Optional[str] = None
     one_time_code: Optional[OneTimeCode] = None
     remember: bool = True
+
+
+class ClerkLoginRequest(BaseModel):
+    session_token: str
+    one_time_code: Optional[OneTimeCode] = None
+    remember: bool = True
+
+
+class AuthProvidersConfigResponse(BaseModel):
+    clerk_enabled: bool
+    clerk_publishable_key: Optional[str] = None
+    clerk_frontend_api_url: Optional[str] = None
+    firebase_enabled: bool
+    firebase_project_id: Optional[str] = None
+    firebase_api_key: Optional[str] = None
 
 
 class TokenResponse(BaseModel):
@@ -134,3 +150,47 @@ class MfaRecoveryReplacementRequest(MfaSetupRequest, MfaConfirmationRequest):
 
 class MfaRecoveryCodesResponse(BaseModel):
     recovery_codes: list[str]
+
+
+class ClerkDirectoryEntry(BaseModel):
+    email: str
+    local_user_id: Optional[str] = None
+    role: Optional[UserRole] = None
+    department_id: Optional[str] = None
+    department_name: Optional[str] = None
+    is_active: bool = False
+    clerk_user_id: Optional[str] = None
+    clerk_status: str
+    invitation_id: Optional[str] = None
+    full_name: Optional[str] = None
+
+
+class ClerkDirectoryResponse(BaseModel):
+    clerk_configured: bool
+    entries: list[ClerkDirectoryEntry]
+
+
+class ClerkProvisionRequest(BaseModel):
+    email: EmailStr
+    role: Literal[
+        UserRole.FACULTY,
+        UserRole.SUB_ADMIN,
+        UserRole.ADMIN,
+        UserRole.SUPER_ADMIN,
+        UserRole.DEVELOPER,
+    ]
+    department_id: Optional[Annotated[str, StringConstraints(min_length=1, max_length=36)]] = None
+    full_name: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=100)]] = None
+    employee_id: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=50)]] = None
+    send_clerk_invite: bool = True
+
+
+class ClerkProvisionResponse(BaseModel):
+    user_id: str
+    email: str
+    role: UserRole
+    department_id: Optional[str] = None
+    is_active: bool
+    clerk_status: str
+    clerk_user_id: Optional[str] = None
+    invitation_id: Optional[str] = None

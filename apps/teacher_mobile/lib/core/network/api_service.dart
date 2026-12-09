@@ -175,22 +175,49 @@ class FrsApiService {
     throw _signInError(res);
   }
 
-  /// POST /auth/firebase
+  /// POST /auth/firebase (or /auth/firebase/signup when rollNumber provided)
   /// Exchanges a verified Firebase ID token for an institutional JWT access token.
   Future<Map<String, dynamic>?> loginWithFirebase({
     required String firebaseIdToken,
+    String? rollNumber,
+    String? oneTimeCode,
+  }) async {
+    final code = oneTimeCode?.trim();
+    final roll = rollNumber?.trim();
+    final endpoint = (roll != null && roll.isNotEmpty) ? '$baseUrl/auth/firebase/signup' : '$baseUrl/auth/firebase';
+    final res = await _client.post(
+      Uri.parse(endpoint),
+      headers: _headers(),
+      body: jsonEncode({
+        'id_token': firebaseIdToken,
+        if (roll != null && roll.isNotEmpty) 'roll_number': roll,
+        if (code != null && code.isNotEmpty) 'one_time_code': code,
+      }),
+    ).timeout(const Duration(seconds: 10));
+
+    return _handleAuthExchangeResponse(res);
+  }
+
+  /// POST /auth/clerk
+  /// Exchanges a verified Clerk session JWT for a scoped institutional JWT.
+  Future<Map<String, dynamic>?> loginWithClerk({
+    required String clerkSessionToken,
     String? oneTimeCode,
   }) async {
     final code = oneTimeCode?.trim();
     final res = await _client.post(
-      Uri.parse('$baseUrl/auth/firebase'),
+      Uri.parse('$baseUrl/auth/clerk'),
       headers: _headers(),
       body: jsonEncode({
-        'id_token': firebaseIdToken,
+        'session_token': clerkSessionToken,
         if (code != null && code.isNotEmpty) 'one_time_code': code,
       }),
-    ).timeout(const Duration(seconds: 8));
+    ).timeout(const Duration(seconds: 10));
 
+    return _handleAuthExchangeResponse(res);
+  }
+
+  Map<String, dynamic>? _handleAuthExchangeResponse(http.Response res) {
     if (res.statusCode == 200) {
       final payload = _unwrap(res);
       if (payload is Map<String, dynamic>) {
@@ -201,8 +228,17 @@ class FrsApiService {
         return payload;
       }
     }
-
     throw _signInError(res);
+  }
+
+  /// GET /auth/providers — Non-secret Clerk + Firebase client config.
+  Future<Map<String, dynamic>> getAuthProviders() async {
+    final res = await _client.get(Uri.parse('$baseUrl/auth/providers'), headers: {'Accept': 'application/json'}).timeout(const Duration(seconds: 6));
+    if (res.statusCode == 200) {
+      final payload = _unwrap(res);
+      if (payload is Map<String, dynamic>) return payload;
+    }
+    return {};
   }
 
   SignInRejectedException _signInError(http.Response response) {
@@ -868,5 +904,137 @@ class FrsApiService {
     }
     throw Exception('Failed to delete student (HTTP ${res.statusCode}): ${res.body}');
   }
+
+  Future<dynamic> _requestJson(
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    String errorPrefix = 'Request failed',
+  }) async {
+    final uri = Uri.parse('$baseUrl$path');
+    late http.Response res;
+    switch (method) {
+      case 'GET':
+        res = await _client.get(uri, headers: _headers()).timeout(const Duration(seconds: 10));
+        break;
+      case 'POST':
+        res = await _client.post(uri, headers: _headers(), body: jsonEncode(body ?? {})).timeout(const Duration(seconds: 10));
+        break;
+      case 'PATCH':
+        res = await _client.patch(uri, headers: _headers(), body: jsonEncode(body ?? {})).timeout(const Duration(seconds: 10));
+        break;
+      case 'DELETE':
+        res = await _client.delete(uri, headers: _headers()).timeout(const Duration(seconds: 10));
+        break;
+      default:
+        throw UnsupportedError('Unsupported method $method');
+    }
+    _checkAuthError(res);
+    if (res.statusCode >= 200 && res.statusCode < 300) {
+      return _unwrap(res);
+    }
+    throw Exception('$errorPrefix (HTTP ${res.statusCode}): ${res.body}');
+  }
+
+  // --- Clerk Staff Directory & Account Provisioning ---
+  Future<Map<String, dynamic>> getClerkDirectory() async =>
+      Map<String, dynamic>.from(await _requestJson('GET', '/auth/clerk/directory', errorPrefix: 'Failed to load Clerk directory'));
+
+  Future<Map<String, dynamic>> provisionClerkAccount({
+    required String email,
+    required String role,
+    String? departmentId,
+    String? fullName,
+    String? employeeId,
+    bool sendClerkInvite = true,
+  }) async =>
+      Map<String, dynamic>.from(await _requestJson('POST', '/auth/clerk/provision', body: {
+        'email': email.trim().toLowerCase(),
+        'role': role,
+        if (departmentId != null && departmentId.isNotEmpty) 'department_id': departmentId,
+        if (fullName != null && fullName.trim().isNotEmpty) 'full_name': fullName.trim(),
+        if (employeeId != null && employeeId.trim().isNotEmpty) 'employee_id': employeeId.trim(),
+        'send_clerk_invite': sendClerkInvite,
+      }, errorPrefix: 'Failed to provision Clerk user'));
+
+  Future<void> revokeClerkInvitation(String invitationId) async =>
+      await _requestJson('DELETE', '/auth/clerk/invitations/$invitationId', errorPrefix: 'Failed to revoke Clerk invitation');
+
+  Future<void> updateUserActiveStatus({required String userId, required bool isActive, String? reason}) async =>
+      await _requestJson('PATCH', '/auth/users/$userId/status', body: {
+        'is_active': isActive,
+        if (reason != null && reason.isNotEmpty) 'reason': reason,
+      }, errorPrefix: 'Failed to update user status');
+
+  // --- Institutional Admin & Super Admin Portal Endpoints ---
+  Future<List<Map<String, dynamic>>> getDepartments() async =>
+      List<Map<String, dynamic>>.from((await _requestJson('GET', '/academic/departments', errorPrefix: 'Failed to load departments')) as List);
+
+  Future<Map<String, dynamic>> createDepartment({required String code, required String name}) async =>
+      Map<String, dynamic>.from(await _requestJson('POST', '/academic/departments', body: {'code': code.trim().toUpperCase(), 'name': name.trim()}, errorPrefix: 'Failed to create department'));
+
+  Future<List<Map<String, dynamic>>> getAcademicOfferings() async =>
+      List<Map<String, dynamic>>.from((await _requestJson('GET', '/academic/offerings', errorPrefix: 'Failed to load offerings')) as List);
+
+  Future<Map<String, dynamic>> getAdminDashboardStats() async =>
+      Map<String, dynamic>.from(await _requestJson('GET', '/enrollment/dashboard/stats', errorPrefix: 'Failed to load admin stats'));
+
+  Future<List<Map<String, dynamic>>> getEnrollmentSubmissions({String? statusFilter}) async {
+    final qs = (statusFilter != null && statusFilter.isNotEmpty) ? '?status_filter=$statusFilter' : '';
+    return List<Map<String, dynamic>>.from((await _requestJson('GET', '/enrollment/submissions$qs', errorPrefix: 'Failed to load biometric submissions')) as List);
+  }
+
+  Future<void> reviewEnrollmentSubmission({required String submissionId, required String decision, String? reason}) async {
+    await _requestJson('POST', '/enrollment/submissions/$submissionId/$decision', body: {
+      if (reason != null && reason.trim().isNotEmpty) 'reason': reason.trim(),
+      if (reason != null && reason.trim().isNotEmpty) 'notes': reason.trim(),
+    }, errorPrefix: 'Failed to $decision enrollment submission');
+  }
+
+  Future<List<Map<String, dynamic>>> getAllAppeals() async =>
+      List<Map<String, dynamic>>.from((await _requestJson('GET', '/student/appeals/all', errorPrefix: 'Failed to load appeals')) as List);
+
+  Future<void> reviewAppeal({required String appealId, required bool approved, required String reviewNotes}) async =>
+      await _requestJson('POST', '/student/appeals/$appealId/review', body: {'approved': approved, 'review_notes': reviewNotes}, errorPrefix: 'Failed to review appeal');
+
+  Future<Map<String, dynamic>> getGovernanceStatus() async =>
+      Map<String, dynamic>.from(await _requestJson('GET', '/governance/status', errorPrefix: 'Failed to load governance status'));
+
+  Future<List<Map<String, dynamic>>> getAuditEvents() async =>
+      List<Map<String, dynamic>>.from((await _requestJson('GET', '/audit/events', errorPrefix: 'Failed to load audit events')) as List);
+
+  // --- Developer Technical Console Endpoints ---
+  Future<Map<String, dynamic>> getReadinessDetails() async {
+    final res = await _client.get(Uri.parse('$baseUrl/health/readiness'), headers: _headers()).timeout(const Duration(seconds: 8));
+    if (res.body.isNotEmpty) {
+      final decoded = jsonDecode(res.body);
+      if (decoded is Map<String, dynamic> && decoded['data'] is Map<String, dynamic>) {
+        return decoded['data'] as Map<String, dynamic>;
+      }
+    }
+    throw Exception('Readiness probe failed (HTTP ${res.statusCode})');
+  }
+
+  Future<Map<String, dynamic>> getSloMetrics() async =>
+      Map<String, dynamic>.from(await _requestJson('GET', '/health/slos', errorPrefix: 'Failed to load SLO metrics'));
+
+  Future<Map<String, dynamic>> getCircuitBreakers() async =>
+      Map<String, dynamic>.from(await _requestJson('GET', '/health/circuit-breakers', errorPrefix: 'Failed to load circuit breakers'));
+
+  // --- Student Self-Service Portal Endpoints ---
+  Future<Map<String, dynamic>> getStudentMe() async =>
+      Map<String, dynamic>.from(await _requestJson('GET', '/student/me', errorPrefix: 'Failed to load student profile'));
+
+  Future<List<Map<String, dynamic>>> getStudentAttendance() async =>
+      List<Map<String, dynamic>>.from((await _requestJson('GET', '/student/me/attendance', errorPrefix: 'Failed to load attendance summary')) as List);
+
+  Future<Map<String, dynamic>> getStudentConsent() async =>
+      Map<String, dynamic>.from(await _requestJson('GET', '/student/me/consent', errorPrefix: 'Failed to load consent status'));
+
+  Future<List<Map<String, dynamic>>> getStudentAppeals() async =>
+      List<Map<String, dynamic>>.from((await _requestJson('GET', '/student/me/appeals', errorPrefix: 'Failed to load student appeals')) as List);
+
+  Future<void> submitStudentAppeal({required String sessionId, required String reason}) async =>
+      await _requestJson('POST', '/student/me/appeals', body: {'session_id': sessionId, 'reason': reason}, errorPrefix: 'Failed to submit attendance appeal');
 }
 

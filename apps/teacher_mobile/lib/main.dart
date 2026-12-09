@@ -10,6 +10,10 @@ import 'logic/auth_provider.dart';
 import 'logic/session_provider.dart';
 import 'presentation/screens/home_screen.dart';
 import 'presentation/screens/login_screen.dart';
+import 'presentation/screens/portals/admin_portal_screen.dart';
+import 'presentation/screens/portals/developer_portal_screen.dart';
+import 'presentation/screens/portals/student_portal_screen.dart';
+import 'presentation/screens/portals/super_admin_portal_screen.dart';
 import 'presentation/screens/secure_storage_recovery_screen.dart';
 
 void main() async {
@@ -119,11 +123,30 @@ class _FrsTeacherAppState extends ConsumerState<FrsTeacherApp> {
         },
       );
     } else {
-      home = authState.isAuthenticated ? const HomeScreen() : const LoginScreen();
+      if (!authState.isAuthenticated) {
+        home = const LoginScreen();
+      } else {
+        switch (authState.role?.toUpperCase()) {
+          case 'STUDENT':
+            home = const StudentPortalScreen();
+            break;
+          case 'SUPER_ADMIN':
+            home = const SuperAdminPortalScreen();
+            break;
+          case 'ADMIN':
+            home = const AdminPortalScreen();
+            break;
+          case 'DEVELOPER':
+            home = const DeveloperPortalScreen();
+            break;
+          default:
+            home = const HomeScreen();
+        }
+      }
     }
 
     return MaterialApp(
-      title: 'FRS KUCET Faculty Attendance',
+      title: 'K² FRS Institutional Mobile',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.lightTheme,
       home: home,

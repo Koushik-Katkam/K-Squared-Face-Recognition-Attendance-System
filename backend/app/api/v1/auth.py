@@ -16,6 +16,7 @@ from app.core.database import get_db
 from app.domain.enums import UserRole
 from app.domain.models.academic import User
 from app.schemas.auth import (
+    AuthProvidersConfigResponse,
     LoginRequest,
     MfaConfirmationRequest,
     MfaRecoveryCodesResponse,
@@ -26,6 +27,10 @@ from app.schemas.auth import (
     TokenResponse,
     UserResponse,
     FirebaseLoginRequest,
+    ClerkDirectoryResponse,
+    ClerkLoginRequest,
+    ClerkProvisionRequest,
+    ClerkProvisionResponse,
     UserStatusUpdateRequest,
     AccountGrantResponse,
     AccountInvitationRequest,
@@ -38,6 +43,7 @@ from app.schemas.auth import (
 from app.schemas.common import ResponseEnvelope
 from app.services import account_grant_service, auth_session_service, mfa_service
 from app.services.auth_service import AuthService
+from app.services.clerk_service import ClerkService
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -64,15 +70,91 @@ def login(
     return ResponseEnvelope(data=token, correlation_id=correlation_id)
 
 
+@router.get("/providers", response_model=ResponseEnvelope[AuthProvidersConfigResponse])
+def get_auth_providers(correlation_id: str = Depends(get_correlation_id)):
+    """Returns non-secret client configuration for Clerk (staff) and Firebase (students)."""
+    pk = settings.resolved_clerk_publishable_key()
+    fapi = settings.resolved_clerk_frontend_api_url()
+    return ResponseEnvelope(
+        data=AuthProvidersConfigResponse(
+            clerk_enabled=bool(settings.USE_CLERK_AUTH and fapi),
+            clerk_publishable_key=pk if settings.USE_CLERK_AUTH else None,
+            clerk_frontend_api_url=fapi if settings.USE_CLERK_AUTH else None,
+            firebase_enabled=bool(settings.USE_FIREBASE_AUTH and settings.FIREBASE_PROJECT_ID),
+            firebase_project_id=settings.FIREBASE_PROJECT_ID if settings.USE_FIREBASE_AUTH else None,
+            firebase_api_key=settings.FIREBASE_WEB_API_KEY if settings.USE_FIREBASE_AUTH else None,
+        ),
+        correlation_id=correlation_id,
+    )
+
+
 @router.post("/firebase", response_model=ResponseEnvelope[TokenResponse])
 def firebase_login(
     creds: FirebaseLoginRequest,
     db: Session = Depends(get_db),
     correlation_id: str = Depends(get_correlation_id),
 ):
-    """Exchanges a verified Firebase ID token for a scoped institutional JWT token."""
+    """Exchanges a verified Firebase ID token for a scoped institutional JWT token (supports Student login & signup)."""
     token = AuthService.authenticate_firebase_token(db, creds, correlation_id)
     return ResponseEnvelope(data=token, correlation_id=correlation_id)
+
+
+@router.post("/firebase/signup", response_model=ResponseEnvelope[TokenResponse])
+def firebase_student_signup(
+    creds: FirebaseLoginRequest,
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Completes Firebase student signup by matching verified Firebase identity against active student directory."""
+    token = AuthService.authenticate_firebase_token(db, creds, correlation_id)
+    return ResponseEnvelope(data=token, correlation_id=correlation_id)
+
+
+@router.post("/clerk", response_model=ResponseEnvelope[TokenResponse])
+def clerk_login(
+    creds: ClerkLoginRequest,
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Exchanges a verified Clerk session JWT for a scoped K² institutional session JWT (staff/admins/developers)."""
+    token = AuthService.authenticate_clerk_token(db, creds, correlation_id)
+    return ResponseEnvelope(data=token, correlation_id=correlation_id)
+
+
+@router.get("/clerk/directory", response_model=ResponseEnvelope[ClerkDirectoryResponse])
+def list_clerk_directory(
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Lists Clerk staff/developer/admin users & pending invitations mapped against PostgreSQL roles."""
+    return ResponseEnvelope(
+        data=AuthService.list_clerk_directory(db, current_user),
+        correlation_id=correlation_id,
+    )
+
+
+@router.post("/clerk/provision", response_model=ResponseEnvelope[ClerkProvisionResponse], status_code=201)
+def provision_clerk_user(
+    req: ClerkProvisionRequest,
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
+    db: Session = Depends(get_db),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Authorizes/updates a staff/admin/developer email in PostgreSQL and sends a Clerk invitation or metadata sync."""
+    res = AuthService.provision_clerk_account(db, current_user, req, correlation_id)
+    return ResponseEnvelope(data=res, correlation_id=correlation_id)
+
+
+@router.delete("/clerk/invitations/{invitation_id}", response_model=ResponseEnvelope[dict])
+def revoke_clerk_invitation(
+    invitation_id: str,
+    current_user: User = Depends(require_roles([UserRole.SUPER_ADMIN, UserRole.ADMIN])),
+    correlation_id: str = Depends(get_correlation_id),
+):
+    """Revokes a pending Clerk email invitation."""
+    ClerkService.revoke_invitation(invitation_id)
+    return ResponseEnvelope(data={"invitation_id": invitation_id, "revoked": True}, correlation_id=correlation_id)
 
 
 @router.get("/me", response_model=ResponseEnvelope[UserResponse])

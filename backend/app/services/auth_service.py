@@ -4,22 +4,35 @@ K² FRS — Authentication & User Management Service.
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import secrets
 from typing import Optional
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.orm import Session
 from app.core.errors import AuthenticationError, PermissionDeniedError, ResourceNotFoundError, BusinessRuleViolationError
 from app.core.config import settings
 from app.core.database import set_rls_session_context
 from app.core.security import (
     DUMMY_PASSWORD_HASH, create_access_token, hash_password, password_hash_needs_upgrade,
-    verify_firebase_id_token, verify_password,
+    verify_clerk_session_token, verify_firebase_id_token, verify_password,
 )
 from app.domain.enums import AuditAction, UserRole
 from app.domain.models.audit import AuditEvent
-from app.domain.models.academic import User, Faculty
+from app.domain.models.academic import Cohort, Department, Faculty, User
+from app.domain.models.student import Student
 from app.domain.models.auth_session import AuthSession
 from app.services import auth_session_service, mfa_service
-from app.schemas.auth import LoginRequest, TokenResponse, UserCreate, FirebaseLoginRequest
+from app.services.clerk_service import ClerkService
+from app.schemas.auth import (
+    ClerkDirectoryEntry,
+    ClerkDirectoryResponse,
+    ClerkLoginRequest,
+    ClerkProvisionRequest,
+    ClerkProvisionResponse,
+    FirebaseLoginRequest,
+    LoginRequest,
+    TokenResponse,
+    UserCreate,
+)
 
 
 @contextmanager
@@ -122,7 +135,7 @@ class AuthService:
                 )
 
             with _login_lookup(db, email=email):
-                user = db.scalar(select(User).where(User.email == email))
+                user = db.scalar(select(User).where(func.lower(User.email) == email.strip().lower()))
             if user and (not user.is_active or user.firebase_uid):
                 raise AuthenticationError("Firebase identity could not be linked", reason_code="FIREBASE_LINK_DENIED")
             if user:
@@ -144,12 +157,313 @@ class AuthService:
                 db.flush()
 
         if not user:
+            # Self-service student signup: match verified Firebase email or supplied roll number
+            # against an authorized, unclaimed active Student record in the database.
+            if not email or not email_verified:
+                raise AuthenticationError(
+                    "Verified Firebase email is required for student enrollment signup.",
+                    reason_code="EMAIL_NOT_VERIFIED",
+                )
+            normalized_email = email.strip().lower()
+            student = db.scalar(
+                select(Student).where(
+                    func.lower(Student.institutional_email) == normalized_email,
+                    Student.is_active.is_(True),
+                )
+            )
+            if not student and creds.roll_number and creds.roll_number.strip():
+                roll_norm = creds.roll_number.strip().upper()
+                student = db.scalar(
+                    select(Student).where(
+                        func.upper(Student.roll_number) == roll_norm,
+                        Student.is_active.is_(True),
+                    )
+                )
+                if student and student.institutional_email and student.institutional_email.strip().lower() != normalized_email:
+                    raise PermissionDeniedError(
+                        "This roll number is bound to a different institutional email address.",
+                        reason_code="STUDENT_EMAIL_MISMATCH",
+                    )
+
+            if not student:
+                raise AuthenticationError(
+                    "Firebase identity is not matched to an active student record in the institutional directory.",
+                    reason_code="USER_NOT_REGISTERED",
+                )
+
+            existing_claim = db.scalar(select(User.id).where(User.student_id == student.id))
+            if existing_claim:
+                raise PermissionDeniedError(
+                    "This student profile is already linked to an active login account.",
+                    reason_code="STUDENT_ALREADY_REGISTERED",
+                )
+
+            dept_id = db.scalar(select(Cohort.department_id).where(Cohort.id == student.cohort_id))
+            if not student.institutional_email:
+                student.institutional_email = normalized_email
+            user = User(
+                email=normalized_email,
+                hashed_password=hash_password(secrets.token_urlsafe(32)),
+                role=UserRole.STUDENT,
+                department_id=dept_id,
+                student_id=student.id,
+                firebase_uid=firebase_uid,
+                is_active=True,
+            )
+            db.add(user)
+            db.flush()
+            set_rls_session_context(db, user_id=user.id, role=UserRole.STUDENT.value, department_id=dept_id)
+            db.add(AuditEvent(
+                actor_id=user.id,
+                action=AuditAction.FIREBASE_IDENTITY_LINKED,
+                reason="Student self-registered via verified Firebase identity.",
+                before_state={"firebase_linked": False},
+                after_state={"firebase_linked": True, "student_id": student.id},
+                correlation_id=f"fb-signup-{user.id[:8]}",
+            ))
+            db.flush()
+
+        return AuthService._complete_sign_in(db, user, creds.one_time_code, correlation_id)
+
+    @staticmethod
+    def authenticate_clerk_token(
+        db: Session, creds: ClerkLoginRequest, correlation_id: str = "clerk-sign-in",
+    ) -> TokenResponse:
+        if not settings.USE_CLERK_AUTH:
+            raise AuthenticationError("Clerk authentication is disabled.", reason_code="CLERK_DISABLED")
+
+        decoded = verify_clerk_session_token(creds.session_token)
+        clerk_sub = decoded.get("sub")
+        if not clerk_sub:
+            raise AuthenticationError("Clerk subject missing from session token.", reason_code="CLERK_SUB_MISSING")
+
+        candidate_emails: list[str] = []
+        claim_email = decoded.get("email")
+        if claim_email and decoded.get("email_verified"):
+            candidate_emails.append(str(claim_email).strip().lower())
+
+        if not candidate_emails:
+            clerk_user = ClerkService.get_clerk_user(clerk_sub)
+            if clerk_user.get("banned") or clerk_user.get("locked"):
+                raise AuthenticationError("Clerk account is suspended.", reason_code="USER_INACTIVE")
+            candidate_emails = ClerkService.extract_verified_emails(clerk_user)
+
+        if not candidate_emails:
             raise AuthenticationError(
-                "Firebase identity is not registered in the institutional directory.",
+                "Clerk account does not have a verified email address.",
+                reason_code="EMAIL_NOT_VERIFIED",
+            )
+
+        user: Optional[User] = None
+        for cand in candidate_emails:
+            with _login_lookup(db, email=cand):
+                user = db.scalar(select(User).where(func.lower(User.email) == cand))
+            if user:
+                break
+
+        if not user:
+            raise AuthenticationError(
+                f"Clerk email '{candidate_emails[0]}' is verified, but not yet authorized in the K² institutional directory.",
                 reason_code="USER_NOT_REGISTERED",
             )
 
+        role_enum = user.role if isinstance(user.role, UserRole) else UserRole(str(user.role))
+        if role_enum == UserRole.STUDENT:
+            raise PermissionDeniedError(
+                "Student accounts must sign in or sign up using Firebase Authentication.",
+                reason_code="CLERK_STAFF_ONLY",
+            )
+        if not user.is_active:
+            raise AuthenticationError("Institutional account is inactive.", reason_code="USER_INACTIVE")
+
         return AuthService._complete_sign_in(db, user, creds.one_time_code, correlation_id)
+
+    @staticmethod
+    def list_clerk_directory(db: Session, actor: User) -> ClerkDirectoryResponse:
+        if actor.role not in (UserRole.ADMIN, UserRole.SUPER_ADMIN):
+            raise PermissionDeniedError(message="Administrator privileges are required.")
+
+        departments = {d.id: d.name for d in db.scalars(select(Department)).all()}
+        stmt = select(User).where(User.role != UserRole.STUDENT).order_by(User.email)
+        if actor.role == UserRole.ADMIN:
+            stmt = stmt.where(
+                User.department_id == actor.department_id,
+                User.role.notin_([UserRole.SUPER_ADMIN.value, UserRole.DEVELOPER.value]),
+            )
+        local_users = {u.email.strip().lower(): u for u in db.scalars(stmt).all()}
+        fac_names = {f.user_id: f.full_name for f in db.scalars(select(Faculty)).all()}
+
+        clerk_configured = ClerkService.is_configured()
+        clerk_users_by_email: dict[str, dict] = {}
+        invitations_by_email: dict[str, dict] = {}
+        if clerk_configured:
+            for cu in ClerkService.list_users():
+                for addr in ClerkService.extract_verified_emails(cu):
+                    clerk_users_by_email.setdefault(addr, cu)
+                for raw in cu.get("email_addresses") or []:
+                    addr = (raw.get("email_address") or "").strip().lower()
+                    if addr:
+                        clerk_users_by_email.setdefault(addr, cu)
+            for inv in ClerkService.list_invitations():
+                addr = (inv.get("email_address") or "").strip().lower()
+                if addr:
+                    invitations_by_email.setdefault(addr, inv)
+
+        all_emails = sorted(set(local_users) | (set(clerk_users_by_email) | set(invitations_by_email) if actor.role == UserRole.SUPER_ADMIN else set()))
+        entries: list[ClerkDirectoryEntry] = []
+        for email in all_emails:
+            lu = local_users.get(email)
+            cu = clerk_users_by_email.get(email)
+            inv = invitations_by_email.get(email)
+            if cu:
+                status_str = "BANNED" if cu.get("banned") else "CLERK_ACTIVE"
+            elif inv:
+                status_str = "INVITED"
+            else:
+                status_str = "DIRECTORY_ONLY"
+            role_val = None
+            if lu:
+                role_val = lu.role if isinstance(lu.role, UserRole) else UserRole(str(lu.role))
+            clerk_name = None
+            if cu:
+                parts = [cu.get("first_name") or "", cu.get("last_name") or ""]
+                joined = " ".join(p for p in parts if p).strip()
+                clerk_name = joined or None
+            entries.append(
+                ClerkDirectoryEntry(
+                    email=email,
+                    local_user_id=lu.id if lu else None,
+                    role=role_val,
+                    department_id=lu.department_id if lu else None,
+                    department_name=departments.get(lu.department_id) if (lu and lu.department_id) else None,
+                    is_active=bool(lu.is_active) if lu else False,
+                    clerk_user_id=cu.get("id") if cu else None,
+                    clerk_status=status_str,
+                    invitation_id=inv.get("id") if inv else None,
+                    full_name=(fac_names.get(lu.id) if lu else None) or clerk_name,
+                )
+            )
+        return ClerkDirectoryResponse(clerk_configured=clerk_configured, entries=entries)
+
+    @staticmethod
+    def provision_clerk_account(
+        db: Session,
+        actor: User,
+        req: ClerkProvisionRequest,
+        correlation_id: str,
+    ) -> ClerkProvisionResponse:
+        if actor.role not in (UserRole.ADMIN, UserRole.SUPER_ADMIN):
+            raise PermissionDeniedError(message="Administrator privileges are required.")
+
+        target_role = req.role if isinstance(req.role, UserRole) else UserRole(str(req.role))
+        department_id = req.department_id
+        if actor.role == UserRole.ADMIN:
+            if target_role in (UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER):
+                raise PermissionDeniedError(
+                    message="Department administrators may only provision FACULTY or SUB_ADMIN Clerk accounts.",
+                    reason_code="ROLE_NOT_AUTHORIZED",
+                )
+            if not actor.department_id or (department_id and department_id != actor.department_id):
+                raise PermissionDeniedError(
+                    message="Department administrators may only provision accounts within their assigned department.",
+                    reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+                )
+            department_id = actor.department_id
+
+        if target_role in (UserRole.FACULTY, UserRole.SUB_ADMIN, UserRole.ADMIN):
+            if not department_id:
+                raise BusinessRuleViolationError(
+                    "Department selection is required for FACULTY, SUB_ADMIN, and ADMIN roles.",
+                    reason_code="DEPARTMENT_REQUIRED",
+                )
+            dept = db.get(Department, department_id)
+            if not dept:
+                raise ResourceNotFoundError("Department", department_id)
+        else:
+            department_id = None
+
+        normalized_email = str(req.email).strip().lower()
+        existing = db.scalar(select(User).where(func.lower(User.email) == normalized_email))
+        if existing:
+            existing_role = existing.role if isinstance(existing.role, UserRole) else UserRole(str(existing.role))
+            if existing_role == UserRole.STUDENT:
+                raise BusinessRuleViolationError(
+                    "Student accounts must remain on Firebase Authentication and cannot be reassigned to Clerk staff roles.",
+                    reason_code="STUDENT_CLERK_CONFLICT",
+                )
+            if actor.role == UserRole.ADMIN and (
+                existing_role in (UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.DEVELOPER)
+                or existing.department_id != actor.department_id
+            ):
+                raise PermissionDeniedError(
+                    message="Department administrator cannot modify this institutional account.",
+                    reason_code="DEPARTMENT_ACCESS_RESTRICTED",
+                )
+            existing.role = target_role
+            existing.department_id = department_id
+            existing.is_active = True
+            existing.token_version += 1
+            user = existing
+        else:
+            user = User(
+                email=normalized_email,
+                hashed_password=hash_password(secrets.token_urlsafe(32)),
+                role=target_role,
+                department_id=department_id,
+                is_active=True,
+            )
+            db.add(user)
+            db.flush()
+
+        if target_role in (UserRole.FACULTY, UserRole.SUB_ADMIN):
+            fac = db.scalar(select(Faculty).where(Faculty.user_id == user.id))
+            if not fac:
+                local_prefix = normalized_email.split("@", 1)[0][:18].upper()
+                emp_id = (req.employee_id or f"FAC-{local_prefix}-{user.id[:6].upper()}").strip()
+                db.add(
+                    Faculty(
+                        user_id=user.id,
+                        department_id=department_id,
+                        employee_id=emp_id,
+                        full_name=(req.full_name or local_prefix.replace(".", " ").title())[:100],
+                    )
+                )
+            elif req.full_name:
+                fac.full_name = req.full_name.strip()[:100]
+                fac.department_id = department_id
+
+        clerk_result = ClerkService.invite_or_sync_user(
+            email=normalized_email,
+            role=target_role.value,
+            department_id=department_id,
+            send_invite=req.send_clerk_invite,
+        )
+        db.add(
+            AuditEvent(
+                actor_id=actor.id,
+                action=AuditAction.USER_STATUS_CHANGED,
+                reason=f"Provisioned/updated Clerk access ({target_role.value}).",
+                after_state={
+                    "user_id": user.id,
+                    "role": target_role.value,
+                    "department_id": department_id,
+                    "clerk_status": clerk_result["status"],
+                },
+                correlation_id=correlation_id,
+            )
+        )
+        db.commit()
+        db.refresh(user)
+        return ClerkProvisionResponse(
+            user_id=user.id,
+            email=user.email,
+            role=target_role,
+            department_id=user.department_id,
+            is_active=user.is_active,
+            clerk_status=clerk_result["status"],
+            clerk_user_id=clerk_result.get("clerk_user_id"),
+            invitation_id=clerk_result.get("invitation_id"),
+        )
 
     @staticmethod
     def authenticate_user(

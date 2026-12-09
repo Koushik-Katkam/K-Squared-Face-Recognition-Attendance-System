@@ -16,6 +16,9 @@ from app.schemas.common import ErrorEnvelope, ErrorDetail
 AUTHENTICATION_RATE_LIMITED_PATHS = (
     "/auth/login",
     "/auth/firebase",
+    "/auth/firebase/signup",
+    "/auth/clerk",
+    "/auth/clerk/provision",
     "/auth/change-password",
     "/auth/account-code/redeem",
     "/auth/invitations",
