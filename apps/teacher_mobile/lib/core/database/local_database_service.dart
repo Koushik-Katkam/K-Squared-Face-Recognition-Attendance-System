@@ -83,7 +83,8 @@ class LocalDatabaseService {
   factory LocalDatabaseService() => _instance;
   LocalDatabaseService._internal();
 
-  static const int _schemaVersion = 7;
+  static const int _schemaVersion = 10;
+  static const String globalStrangerScope = '__GLOBAL_STRANGER__';
   static const String _dbFileName = 'kucet_frs_offline.db';
   static final List<int> _sqlitePlaintextMagic = utf8.encode('SQLite format 3\x00');
 
@@ -91,6 +92,9 @@ class LocalDatabaseService {
   Database? _db;
   bool _isInitialized = false;
   String? _activeAccountId;
+  int _standaloneRevision = 0;
+
+  int get standaloneRevision => _standaloneRevision;
 
   @visibleForTesting
   void configureKeyProviderForTest(BiometricDbKeyProvider provider) {
@@ -282,6 +286,7 @@ class LocalDatabaseService {
 
     _isInitialized = true;
     debugPrint('[LocalDatabaseService] SQLCipher encrypted database initialized.');
+    await syncBootstrapBundleIfPresent(databaseOverride: _db);
   }
 
   Future<void> _createTables(Database db) async {
@@ -341,6 +346,64 @@ class LocalDatabaseService {
 
     await db.execute('CREATE INDEX IF NOT EXISTS idx_emb_ns ON student_embeddings (namespace)');
     await db.execute('CREATE INDEX IF NOT EXISTS idx_emb_student ON student_embeddings (student_id)');
+
+    // Standalone on-device gallery tables (for zero-server local enrollment & single-photo testing)
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS standalone_students (
+        student_id TEXT PRIMARY KEY,
+        roll_number TEXT NOT NULL UNIQUE,
+        full_name TEXT NOT NULL,
+        department TEXT NOT NULL DEFAULT 'ALL',
+        academic_year TEXT NOT NULL DEFAULT '1',
+        portrait_base64 TEXT,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS standalone_embeddings (
+        student_id TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        dimension INTEGER NOT NULL,
+        vector_json TEXT NOT NULL,
+        PRIMARY KEY (student_id, namespace),
+        FOREIGN KEY (student_id) REFERENCES standalone_students (student_id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_standalone_emb_ns ON standalone_embeddings (namespace)');
+
+    // Multi-template continual prototype bank for on-device adaptive learning
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS standalone_template_bank (
+        template_id TEXT PRIMARY KEY,
+        student_id TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        dimension INTEGER NOT NULL,
+        vector_json TEXT NOT NULL,
+        source_kind TEXT NOT NULL DEFAULT 'ADAPTIVE',
+        quality_score REAL NOT NULL DEFAULT 0.0,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (student_id) REFERENCES standalone_students (student_id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_tpl_ns ON standalone_template_bank (namespace, student_id)');
+
+    // Hard-negative exclusions for non-DB strangers and rejected false student matches
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS standalone_negative_exclusions (
+        exclusion_id TEXT PRIMARY KEY,
+        student_id TEXT NOT NULL,
+        namespace TEXT NOT NULL,
+        dimension INTEGER NOT NULL,
+        vector_json TEXT NOT NULL,
+        label TEXT,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_neg_excl_ns ON standalone_negative_exclusions (namespace, student_id)');
   }
 
   /// Clears cached student portraits and templates on logout / consent purge / account switch.
@@ -723,5 +786,540 @@ class LocalDatabaseService {
 
     if (normA == 0.0 || normB == 0.0) return 0.0;
     return dot / (sqrt(normA) * sqrt(normB));
+  }
+
+  static const List<String> _bootstrapSyncPaths = [
+    '/data/user/0/com.kucet.frs.frs_teacher_app/files/offline_gallery_sync.json',
+    '/data/user/0/com.kucet.frs.frs_teacher_app/app_flutter/offline_gallery_sync.json',
+    '/sdcard/Android/data/com.kucet.frs.frs_teacher_app/files/offline_gallery_sync.json',
+    '/storage/emulated/0/Android/data/com.kucet.frs.frs_teacher_app/files/offline_gallery_sync.json',
+  ];
+
+  bool _isSyncingBootstrap = false;
+
+  /// Ensures encrypted SQLCipher DB is open for standalone offline gallery operations,
+  /// and automatically ingests + deletes any staged `offline_gallery_sync.json` bundle.
+  Future<Database?> _ensureStandaloneDb() async {
+    try {
+      if (!_isInitialized) {
+        await init();
+      }
+      if (_db != null && !_isSyncingBootstrap) {
+        await syncBootstrapBundleIfPresent(databaseOverride: _db);
+      }
+      return _db;
+    } catch (e) {
+      debugPrint('[LocalDatabaseService] Standalone DB unavailable: $e');
+      return null;
+    }
+  }
+
+  /// Imports a serialized offline gallery bundle into encrypted SQLCipher tables
+  /// and removes plaintext staging files immediately after commit.
+  Future<int> syncBootstrapBundleIfPresent({
+    Database? databaseOverride,
+    List<String>? candidatePaths,
+  }) async {
+    if (_isSyncingBootstrap) return 0;
+    _isSyncingBootstrap = true;
+    try {
+      final paths = candidatePaths ?? _bootstrapSyncPaths;
+      for (final filePath in paths) {
+        final file = File(filePath);
+        if (!file.existsSync()) continue;
+        final raw = await file.readAsString();
+        if (raw.trim().isEmpty) continue;
+        final decoded = jsonDecode(raw) as Map<String, dynamic>;
+        final importedCount = await importStandaloneGalleryBundle(
+          decoded,
+          databaseOverride: databaseOverride,
+        );
+        try {
+          if (file.existsSync()) await file.delete();
+        } catch (delErr) {
+          debugPrint('[LocalDatabaseService] Could not remove staging file $filePath: $delErr');
+        }
+        debugPrint('[LocalDatabaseService] Imported $importedCount PostgreSQL students into SQLCipher from $filePath.');
+        return importedCount;
+      }
+    } catch (e) {
+      debugPrint('[LocalDatabaseService] Bootstrap gallery sync error: $e');
+    } finally {
+      _isSyncingBootstrap = false;
+    }
+    return 0;
+  }
+
+  /// Bulk-inserts students and their multi-model embeddings into encrypted SQLCipher storage.
+  Future<int> importStandaloneGalleryBundle(
+    Map<String, dynamic> bundle, {
+    Database? databaseOverride,
+  }) async {
+    final students = bundle['students'] as List<dynamic>? ?? const [];
+    if (students.isEmpty) return 0;
+
+    final database = databaseOverride ?? await _ensureStandaloneDb();
+    if (database == null) {
+      throw StateError('Encrypted local storage is unavailable on this platform.');
+    }
+
+    int count = 0;
+    final nowIso = DateTime.now().toIso8601String();
+    await database.transaction((txn) async {
+      for (final rawStudent in students) {
+        if (rawStudent is! Map<String, dynamic>) continue;
+        final roll = (rawStudent['roll_number'] as String? ?? '').trim();
+        final fullName = (rawStudent['full_name'] as String? ?? '').trim();
+        if (roll.isEmpty || fullName.isEmpty) continue;
+
+        final sid = (rawStudent['student_id'] as String? ?? '').trim().isNotEmpty
+            ? (rawStudent['student_id'] as String).trim()
+            : 'pg_$roll';
+        final dept = (rawStudent['department'] as String? ?? 'ALL').trim();
+        final year = (rawStudent['academic_year']?.toString() ?? 'ALL').trim();
+        final portrait = rawStudent['portrait_base64'] as String?;
+
+        await txn.insert(
+          'standalone_students',
+          {
+            'student_id': sid,
+            'roll_number': roll,
+            'full_name': fullName,
+            'department': dept.isEmpty ? 'ALL' : dept,
+            'academic_year': year.isEmpty ? 'ALL' : year,
+            'portrait_base64': portrait,
+            'created_at': nowIso,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+
+        final embMap = rawStudent['embeddings'] as Map<String, dynamic>? ?? const {};
+        for (final entry in embMap.entries) {
+          final rawVec = entry.value;
+          if (rawVec is! List || rawVec.isEmpty) continue;
+          final vec = rawVec.map((v) => (v as num).toDouble()).toList();
+          await txn.insert(
+            'standalone_embeddings',
+            {
+              'student_id': sid,
+              'namespace': entry.key,
+              'dimension': vec.length,
+              'vector_json': jsonEncode(vec),
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+        count++;
+      }
+    });
+    if (count > 0) _standaloneRevision++;
+    return count;
+  }
+
+  /// Saves or updates a locally enrolled student and their multi-model embeddings in SQLCipher.
+  Future<String> saveStandaloneIdentity({
+    required String rollNumber,
+    required String fullName,
+    String department = 'ALL',
+    String academicYear = '1',
+    String? portraitBase64,
+    required Map<String, List<double>> embeddingsByNamespace,
+  }) async {
+    final cleanRoll = rollNumber.trim();
+    final cleanName = fullName.trim();
+    if (cleanRoll.isEmpty || cleanName.isEmpty) {
+      throw ArgumentError('Roll number and full name are required.');
+    }
+    if (embeddingsByNamespace.isEmpty) {
+      throw ArgumentError('At least one embedding vector is required.');
+    }
+
+    final database = await _ensureStandaloneDb();
+    if (database == null) {
+      throw StateError('Encrypted local storage is unavailable on this platform.');
+    }
+
+    final existing = await database.query(
+      'standalone_students',
+      columns: ['student_id'],
+      where: 'roll_number = ?',
+      whereArgs: [cleanRoll],
+      limit: 1,
+    );
+    final studentId = existing.isNotEmpty
+        ? existing.first['student_id'] as String
+        : 'local_${DateTime.now().microsecondsSinceEpoch}';
+
+    await database.transaction((txn) async {
+      await txn.insert(
+        'standalone_students',
+        {
+          'student_id': studentId,
+          'roll_number': cleanRoll,
+          'full_name': cleanName,
+          'department': department.trim().isEmpty ? 'ALL' : department.trim(),
+          'academic_year': academicYear.trim().isEmpty ? '1' : academicYear.trim(),
+          'portrait_base64': portraitBase64,
+          'created_at': DateTime.now().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+
+      for (final entry in embeddingsByNamespace.entries) {
+        if (existing.isEmpty) {
+          await txn.insert(
+            'standalone_embeddings',
+            {
+              'student_id': studentId,
+              'namespace': entry.key,
+              'dimension': entry.value.length,
+              'vector_json': jsonEncode(entry.value),
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        } else {
+          // Preserve existing primary template and append new angle/lighting pose
+          await txn.insert(
+            'standalone_template_bank',
+            {
+              'template_id': '${studentId}_${entry.key}_${DateTime.now().microsecondsSinceEpoch}',
+              'student_id': studentId,
+              'namespace': entry.key,
+              'dimension': entry.value.length,
+              'vector_json': jsonEncode(entry.value),
+              'source_kind': 'ENROLLED_POSE',
+              'quality_score': 90.0,
+              'created_at': DateTime.now().toIso8601String(),
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      }
+    });
+
+    _standaloneRevision++;
+    return studentId;
+  }
+
+  /// Returns locally enrolled standalone identities for offline recognition.
+  Future<List<Map<String, dynamic>>> listStandaloneEnrolledStudents({
+    String? department,
+    String? academicYear,
+  }) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null) return const [];
+
+    final whereClauses = <String>[];
+    final args = <dynamic>[];
+    if (department != null && department.isNotEmpty && department != 'ALL') {
+      whereClauses.add("(department = ? OR department = 'ALL')");
+      args.add(department);
+    }
+    if (academicYear != null && academicYear.isNotEmpty && academicYear != 'ALL') {
+      whereClauses.add("(academic_year = ? OR academic_year = 'ALL')");
+      args.add(academicYear);
+    }
+
+    return database.query(
+      'standalone_students',
+      where: whereClauses.isEmpty ? null : whereClauses.join(' AND '),
+      whereArgs: args.isEmpty ? null : args,
+      orderBy: 'roll_number ASC',
+    );
+  }
+
+  /// Loads standalone student embeddings for the requested model namespace.
+  Future<List<Map<String, dynamic>>> loadStandaloneEmbeddings({
+    required String namespace,
+    String? department,
+    String? academicYear,
+  }) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null) return const [];
+
+    final whereClauses = <String>['se.namespace = ?'];
+    final args = <dynamic>[namespace];
+    if (department != null && department.isNotEmpty && department != 'ALL') {
+      whereClauses.add("(ss.department = ? OR ss.department = 'ALL')");
+      args.add(department);
+    }
+    if (academicYear != null && academicYear.isNotEmpty && academicYear != 'ALL') {
+      whereClauses.add("(ss.academic_year = ? OR ss.academic_year = 'ALL')");
+      args.add(academicYear);
+    }
+
+    return database.rawQuery(
+      '''
+      SELECT ss.student_id, ss.roll_number, ss.full_name, ss.department, ss.academic_year,
+             ss.portrait_base64, se.namespace, se.dimension, se.vector_json
+      FROM standalone_students ss
+      JOIN standalone_embeddings se ON se.student_id = ss.student_id
+      WHERE ${whereClauses.join(' AND ')}
+      ORDER BY ss.roll_number ASC
+      ''',
+      args,
+    );
+  }
+
+  /// Counts locally enrolled identities having an embedding in the given namespace.
+  Future<int> countStandaloneEnrolledStudents({required String namespace}) async {
+    final rows = await loadStandaloneEmbeddings(namespace: namespace);
+    return rows.length;
+  }
+
+  /// Loads all learned multi-template prototypes for the given namespace.
+  Future<List<Map<String, dynamic>>> loadStandaloneAdaptiveTemplates({
+    required String namespace,
+  }) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null) return const [];
+    return database.query(
+      'standalone_template_bank',
+      where: 'namespace = ?',
+      whereArgs: [namespace],
+      orderBy: 'quality_score DESC, created_at DESC',
+    );
+  }
+
+  /// Evaluates whether a candidate vector adds genuine pose/lighting diversity (not a duplicate frame).
+  static bool shouldAddAdaptiveTemplate(
+    List<double> candidate,
+    List<List<double>> existingVectors, {
+    double maxRedundancyCosine = 0.94,
+  }) {
+    if (candidate.isEmpty) return false;
+    for (final existing in existingVectors) {
+      if (existing.length != candidate.length) continue;
+      if (computeCosineSimilarity(candidate, existing) >= maxRedundancyCosine) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Stores a newly verified high-confidence pose/lighting template into encrypted SQLCipher memory,
+  /// ignoring redundant duplicates (`cos >= 0.94`) and capping at [maxTemplatesPerStudent].
+  Future<bool> recordAdaptiveTemplate({
+    required String studentId,
+    required String namespace,
+    required List<double> vector,
+    required double qualityScore,
+    String sourceKind = 'ADAPTIVE',
+    int maxTemplatesPerStudent = 5,
+    double maxRedundancyCosine = 0.94,
+  }) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null || vector.isEmpty) return false;
+
+    final primaryRows = await database.query(
+      'standalone_embeddings',
+      columns: ['vector_json'],
+      where: 'student_id = ? AND namespace = ?',
+      whereArgs: [studentId, namespace],
+    );
+    final bankRows = await database.query(
+      'standalone_template_bank',
+      columns: ['template_id', 'vector_json', 'quality_score', 'created_at'],
+      where: 'student_id = ? AND namespace = ?',
+      whereArgs: [studentId, namespace],
+      orderBy: 'quality_score ASC, created_at ASC',
+    );
+
+    final existingVecs = <List<double>>[];
+    for (final r in [...primaryRows, ...bankRows]) {
+      try {
+        existingVecs.add(
+          (jsonDecode(r['vector_json'] as String) as List).map((v) => (v as num).toDouble()).toList(),
+        );
+      } catch (_) {}
+    }
+
+    if (!shouldAddAdaptiveTemplate(vector, existingVecs, maxRedundancyCosine: maxRedundancyCosine)) {
+      return false;
+    }
+
+    await database.transaction((txn) async {
+      if (bankRows.length >= maxTemplatesPerStudent) {
+        final evictId = bankRows.first['template_id'] as String;
+        await txn.delete('standalone_template_bank', where: 'template_id = ?', whereArgs: [evictId]);
+      }
+      await txn.insert(
+        'standalone_template_bank',
+        {
+          'template_id': '${studentId}_${namespace}_${DateTime.now().microsecondsSinceEpoch}',
+          'student_id': studentId,
+          'namespace': namespace,
+          'dimension': vector.length,
+          'vector_json': jsonEncode(vector),
+          'source_kind': sourceKind,
+          'quality_score': qualityScore,
+          'created_at': DateTime.now().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
+
+    _standaloneRevision++;
+    return true;
+  }
+
+  /// Returns counts of enrolled students and adaptively learned pose templates on device.
+  Future<Map<String, int>> getStandaloneLearningStats({String? namespace}) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null) {
+      return const {'students': 0, 'learned_templates': 0};
+    }
+    final sCount = Sqflite.firstIntValue(
+          await database.rawQuery('SELECT COUNT(*) FROM standalone_students'),
+        ) ??
+        0;
+    final tCount = namespace == null
+        ? (Sqflite.firstIntValue(
+              await database.rawQuery('SELECT COUNT(*) FROM standalone_template_bank'),
+            ) ??
+            0)
+        : (Sqflite.firstIntValue(
+              await database.rawQuery(
+                'SELECT COUNT(*) FROM standalone_template_bank WHERE namespace = ?',
+                [namespace],
+              ),
+            ) ??
+            0);
+    final negCount = Sqflite.firstIntValue(
+          await database.rawQuery('SELECT COUNT(*) FROM standalone_negative_exclusions'),
+        ) ??
+        0;
+    return {'students': sCount, 'learned_templates': tCount, 'negative_exclusions': negCount};
+  }
+
+  /// Records a teacher-verified false match or non-DB stranger exclusion vector in SQLCipher.
+  /// Prunes any colliding adaptive pose templates if correcting a specific student mismatch.
+  Future<bool> recordNegativeExclusion({
+    required String scopeStudentId,
+    required String namespace,
+    required List<double> vector,
+    String? label,
+  }) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null || vector.isEmpty) return false;
+
+    final existingRows = await database.query(
+      'standalone_negative_exclusions',
+      columns: ['vector_json'],
+      where: 'student_id = ? AND namespace = ?',
+      whereArgs: [scopeStudentId, namespace],
+    );
+    final existingVecs = <List<double>>[];
+    for (final r in existingRows) {
+      try {
+        existingVecs.add(
+          (jsonDecode(r['vector_json'] as String) as List).map((v) => (v as num).toDouble()).toList(),
+        );
+      } catch (_) {}
+    }
+
+    // Avoid saving duplicate near-identical negative clones (cos >= 0.96)
+    final shouldInsert = shouldAddAdaptiveTemplate(vector, existingVecs, maxRedundancyCosine: 0.96);
+
+    await database.transaction((txn) async {
+      // Prune colliding adaptive templates on that mis-matched student so positive memory won't fight exclusion
+      if (scopeStudentId != globalStrangerScope) {
+        final bankRows = await txn.query(
+          'standalone_template_bank',
+          columns: ['template_id', 'vector_json', 'source_kind'],
+          where: 'student_id = ? AND namespace = ?',
+          whereArgs: [scopeStudentId, namespace],
+        );
+        for (final row in bankRows) {
+          if (row['source_kind'] == 'ADAPTIVE') {
+            try {
+              final v = (jsonDecode(row['vector_json'] as String) as List).map((x) => (x as num).toDouble()).toList();
+              if (computeCosineSimilarity(vector, v) >= 0.85) {
+                await txn.delete('standalone_template_bank', where: 'template_id = ?', whereArgs: [row['template_id']]);
+              }
+            } catch (_) {}
+          }
+        }
+      }
+
+      if (shouldInsert) {
+        await txn.insert(
+          'standalone_negative_exclusions',
+          {
+            'exclusion_id': 'neg_${scopeStudentId}_${namespace}_${DateTime.now().microsecondsSinceEpoch}',
+            'student_id': scopeStudentId,
+            'namespace': namespace,
+            'dimension': vector.length,
+            'vector_json': jsonEncode(vector),
+            'label': label,
+            'created_at': DateTime.now().toIso8601String(),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+
+    _standaloneRevision++;
+    return shouldInsert;
+  }
+
+  /// Loads negative exclusion vectors partitioned into global non-DB strangers and per-student rejections.
+  Future<({List<List<double>> global, Map<String, List<List<double>>> perStudent})> loadNegativeExclusions({
+    required String namespace,
+  }) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null) {
+      return (global: <List<double>>[], perStudent: <String, List<List<double>>>{});
+    }
+
+    final rows = await database.query(
+      'standalone_negative_exclusions',
+      columns: ['student_id', 'vector_json'],
+      where: 'namespace = ?',
+      whereArgs: [namespace],
+    );
+
+    final global = <List<double>>[];
+    final perStudent = <String, List<List<double>>>{};
+    for (final row in rows) {
+      try {
+        final sid = row['student_id'] as String;
+        final vec = (jsonDecode(row['vector_json'] as String) as List).map((v) => (v as num).toDouble()).toList();
+        if (sid == globalStrangerScope) {
+          global.add(vec);
+        } else {
+          perStudent.putIfAbsent(sid, () => []).add(vec);
+        }
+      } catch (_) {}
+    }
+    return (global: global, perStudent: perStudent);
+  }
+
+  /// Clears stored negative exclusion rules.
+  Future<void> clearNegativeExclusions() async {
+    final database = await _ensureStandaloneDb();
+    if (database == null) return;
+    await database.delete('standalone_negative_exclusions');
+    _standaloneRevision++;
+  }
+
+  /// Clears adaptively learned templates while keeping enrolled primary portraits intact.
+  Future<void> clearAdaptiveTemplates() async {
+    final database = await _ensureStandaloneDb();
+    if (database == null) return;
+    await database.delete('standalone_template_bank');
+    _standaloneRevision++;
+  }
+
+  /// Removes a standalone local student identity and its cached embeddings.
+  Future<void> deleteStandaloneIdentity(String studentId) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null) return;
+    await database.transaction((txn) async {
+      await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [studentId]);
+      await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [studentId]);
+      await txn.delete('standalone_students', where: 'student_id = ?', whereArgs: [studentId]);
+    });
+    _standaloneRevision++;
   }
 }

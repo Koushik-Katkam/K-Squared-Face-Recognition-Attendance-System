@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
+import 'dart:ui' show Rect;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
@@ -9,6 +11,97 @@ import 'package:onnxruntime/onnxruntime.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../data/models/domain_contracts.dart';
 import '../database/local_database_service.dart';
+
+class _PreprocessedFrame {
+  final Uint8List jpegBytes;
+  final img.Image decoded;
+
+  const _PreprocessedFrame({required this.jpegBytes, required this.decoded});
+}
+
+class PreEmbeddedProbe {
+  final int faceIndex;
+  final List<double> box;
+  final int widthPx;
+  final int heightPx;
+  final double sharpnessScore;
+  final String faceCropBase64;
+  final List<double>? embedding;
+  final List<double>? secondaryEmbedding;
+  final double? headYawDeg;
+  final bool lowLightEnhanced;
+  final bool skippedLowQuality;
+  final String? skipReason;
+  final img.Image? fallbackCrop;
+
+  const PreEmbeddedProbe({
+    required this.faceIndex,
+    required this.box,
+    required this.widthPx,
+    required this.heightPx,
+    required this.sharpnessScore,
+    required this.faceCropBase64,
+    this.embedding,
+    this.secondaryEmbedding,
+    this.headYawDeg,
+    this.lowLightEnhanced = false,
+    this.skippedLowQuality = false,
+    this.skipReason,
+    this.fallbackCrop,
+  });
+}
+
+class OptimalFaceAssignment {
+  final String studentId;
+  final String rollNumber;
+  final String fullName;
+  final String? portraitBase64;
+  final String? department;
+  final double similarityScore;
+  final double margin;
+  final bool isGranted;
+  final bool isAmbiguous;
+  final bool blockedAsStranger;
+
+  const OptimalFaceAssignment({
+    required this.studentId,
+    required this.rollNumber,
+    required this.fullName,
+    this.portraitBase64,
+    this.department,
+    required this.similarityScore,
+    required this.margin,
+    required this.isGranted,
+    required this.isAmbiguous,
+    this.blockedAsStranger = false,
+  });
+}
+
+class ReferenceVerificationResult {
+  final String? matchedStudentId;
+  final String? rollNumber;
+  final String? fullName;
+  final String? portraitBase64;
+  final double similarity;
+  final double margin;
+  final bool isConfidentMatch;
+  final String faceCropBase64;
+  final Map<String, List<double>> embeddingsByNamespace;
+  final double sharpnessScore;
+
+  const ReferenceVerificationResult({
+    this.matchedStudentId,
+    this.rollNumber,
+    this.fullName,
+    this.portraitBase64,
+    required this.similarity,
+    required this.margin,
+    required this.isConfidentMatch,
+    required this.faceCropBase64,
+    required this.embeddingsByNamespace,
+    required this.sharpnessScore,
+  });
+}
 
 /// On-Device Vision & Vector Search Engine for K² FRS Mobile.
 /// Executes genuine ONNXRuntime neural inference on ARM64 CPUs against
@@ -21,13 +114,41 @@ class OnDeviceVisionService {
   final LocalDatabaseService _localDb = LocalDatabaseService();
 
   bool _ortInitialized = false;
-  OrtSession? _cachedSession;
-  String? _cachedModelId;
+  final Map<String, OrtSession> _sessionCache = {};
+  final List<String> _sessionOrder = [];
+  final Map<String, ({int revision, List<Map<String, dynamic>> gallery})> _galleryCache = {};
+  final Map<String, ({int revision, List<List<double>> global, Map<String, List<List<double>>> perStudent})>
+      _negExclusionCache = {};
+  FaceDetector? _faceDetector;
+  Future<void>? _analysisLock;
+
+  FaceDetector _getFaceDetector() {
+    return _faceDetector ??= FaceDetector(
+      options: FaceDetectorOptions(
+        enableContours: false,
+        enableLandmarks: true,
+        performanceMode: FaceDetectorMode.accurate,
+        minFaceSize: 0.06,
+      ),
+    );
+  }
+
+  /// Pre-loads ONNX sessions and ML Kit detector so the first photo runs immediately.
+  Future<void> warmupModel(String modelId) async {
+    _getFaceDetector();
+    if (modelId == 'fusion_dual') {
+      await _getSession('option_1');
+      await _getSession('option_3');
+    } else {
+      await _getSession(modelId);
+    }
+  }
 
   static String _resolveModelAsset(String modelId) {
     switch (modelId) {
       case 'option_1':
       case 'ml_kit_v1':
+      case 'fusion_dual':
         return 'assets/models/mobilefacenet_w600k.onnx';
       case 'option_3':
         return 'assets/models/face_recognition_sface_2021dec.onnx';
@@ -38,8 +159,9 @@ class OnDeviceVisionService {
   }
 
   Future<OrtSession?> _getSession(String modelId) async {
-    if (_cachedSession != null && _cachedModelId == modelId) {
-      return _cachedSession;
+    final assetPath = _resolveModelAsset(modelId);
+    if (_sessionCache.containsKey(assetPath)) {
+      return _sessionCache[assetPath];
     }
 
     try {
@@ -47,19 +169,21 @@ class OnDeviceVisionService {
         OrtEnv.instance.init();
         _ortInitialized = true;
       }
-      _cachedSession?.release();
-      _cachedSession = null;
-      _cachedModelId = null;
 
-      final assetPath = _resolveModelAsset(modelId);
+      // Keep at most 2 sessions hot in RAM so Dual Fusion never swaps on disk
+      while (_sessionOrder.length >= 2) {
+        final oldest = _sessionOrder.removeAt(0);
+        _sessionCache.remove(oldest)?.release();
+      }
+
       final rawBytes = await rootBundle.load(assetPath);
       final opts = OrtSessionOptions();
       final session = OrtSession.fromBuffer(rawBytes.buffer.asUint8List(), opts);
       opts.release();
 
-      _cachedSession = session;
-      _cachedModelId = modelId;
-      debugPrint('[OnDeviceVisionService] Loaded ONNXRuntime session: $assetPath (inputs=${session.inputNames}, outputs=${session.outputNames})');
+      _sessionCache[assetPath] = session;
+      _sessionOrder.add(assetPath);
+      debugPrint('[OnDeviceVisionService] Loaded ONNXRuntime session: $assetPath (cached=${_sessionCache.length})');
       return session;
     } catch (e) {
       debugPrint('[OnDeviceVisionService] ONNXRuntime load error for $modelId: $e');
@@ -67,11 +191,12 @@ class OnDeviceVisionService {
     }
   }
 
-  /// Resolves the model namespace for a given model ID.
+  /// Resolves the primary model namespace for a given model ID.
   static String resolveNamespace(String modelId) {
     switch (modelId) {
       case 'option_1':
       case 'ml_kit_v1':
+      case 'fusion_dual':
         return 'mobilefacenet_512d_v1';
       case 'option_3':
         return 'sface_128d_v1';
@@ -84,12 +209,14 @@ class OnDeviceVisionService {
   /// Resolves display name for model ID.
   static String resolveModelName(String modelId) {
     switch (modelId) {
+      case 'fusion_dual':
+        return 'ArcFace + SFace Fusion (Dual AI)';
       case 'option_1':
         return 'ArcFace MobileNet (512-D High Speed)';
       case 'option_3':
         return 'OpenCV Zoo SFace (128-D Standard)';
       case 'finetuned_v2':
-        return 'KUCET Calibrated SFace (128-D Indian-Face Tuned)';
+        return 'KUCET Calibrated SFace (Experimental 128-D)';
       case 'ml_kit_v1':
       default:
         return 'Google ML Kit + MobileFaceNet (512-D High Accuracy)';
@@ -144,7 +271,506 @@ class OnDeviceVisionService {
     return result;
   }
 
-  /// Real-time on-device ML Kit Face Detection + ONNXRuntime Recognition.
+  /// Builds or returns cached multi-template gallery entries from SQLCipher without repeated JSON decoding.
+  Future<List<Map<String, dynamic>>> _getStandaloneGalleryCached({
+    required String namespace,
+    String? departmentCode,
+    String? academicYear,
+  }) async {
+    final cacheKey = '$namespace|${departmentCode ?? "ALL"}|${academicYear ?? "ALL"}';
+    final rev = _localDb.standaloneRevision;
+    final hit = _galleryCache[cacheKey];
+    if (hit != null && hit.revision == rev) {
+      return hit.gallery;
+    }
+
+    final primaryRows = await _localDb.loadStandaloneEmbeddings(
+      namespace: namespace,
+      department: departmentCode,
+      academicYear: academicYear,
+    );
+    final adaptiveRows = await _localDb.loadStandaloneAdaptiveTemplates(namespace: namespace);
+
+    final adaptiveByStudent = <String, List<List<double>>>{};
+    for (final ar in adaptiveRows) {
+      try {
+        final sid = ar['student_id'] as String;
+        final vec = l2Normalize(
+          (json.decode(ar['vector_json'] as String) as List).map((v) => (v as num).toDouble()).toList(),
+        );
+        adaptiveByStudent.putIfAbsent(sid, () => []).add(vec);
+      } catch (_) {}
+    }
+
+    final gallery = <Map<String, dynamic>>[];
+    for (final row in primaryRows) {
+      try {
+        final sid = row['student_id'] as String;
+        final primaryVec = l2Normalize(
+          (json.decode(row['vector_json'] as String) as List).map((v) => (v as num).toDouble()).toList(),
+        );
+        final templates = <List<double>>[
+          primaryVec,
+          ...?adaptiveByStudent[sid],
+        ];
+        gallery.add({
+          'student_id': sid,
+          'roll_number': row['roll_number'],
+          'full_name': row['full_name'],
+          'portrait_base64': row['portrait_base64'],
+          'department': row['department'],
+          'vec': primaryVec,
+          'templates': templates,
+        });
+      } catch (_) {}
+    }
+
+    _galleryCache[cacheKey] = (revision: rev, gallery: gallery);
+    return gallery;
+  }
+
+  /// Standalone offline analyzer using multi-template SQLCipher memory and optional Dual Fusion,
+  /// requiring zero laptop backend and persisting high-confidence pose diversity across sessions.
+  Future<DemoAnalysisResponse> analyzeStandalonePhoto({
+    required Uint8List imageBytes,
+    required String filename,
+    required String modelId,
+    double matchThreshold = 0.380,
+    double marginThreshold = 0.080,
+    String? departmentCode,
+    String? academicYear,
+    String? packId,
+    bool enableAdaptiveLearning = true,
+  }) async {
+    final owner = _localDb.activeAccountId;
+    if (owner != null && owner.isNotEmpty && packId != null && packId.isNotEmpty) {
+      return analyzeFrameLocally(
+        imageBytes: imageBytes,
+        filename: filename,
+        packId: packId,
+        modelId: modelId == 'fusion_dual' ? 'option_1' : modelId,
+        matchThreshold: matchThreshold,
+        marginThreshold: marginThreshold,
+        departmentCode: departmentCode,
+      );
+    }
+
+    final namespace = resolveNamespace(modelId);
+    final enrolledList = await _localDb.listStandaloneEnrolledStudents(
+      department: departmentCode,
+      academicYear: academicYear,
+    );
+    final primaryGallery = await _getStandaloneGalleryCached(
+      namespace: namespace,
+      departmentCode: departmentCode,
+      academicYear: academicYear,
+    );
+    final secondaryGallery = (modelId == 'fusion_dual')
+        ? await _getStandaloneGalleryCached(
+            namespace: 'sface_128d_v1',
+            departmentCode: departmentCode,
+            academicYear: academicYear,
+          )
+        : null;
+    final negExcl = await _getNegativeExclusionsCached(namespace: namespace);
+
+    return _runRealtimePipeline(
+      imageBytes: imageBytes,
+      filename: filename,
+      enrolledList: enrolledList,
+      preloadedGallery: primaryGallery,
+      secondaryGallery: secondaryGallery,
+      globalNegativeVectors: negExcl.global,
+      perStudentNegativeVectors: negExcl.perStudent,
+      modelId: modelId,
+      matchThreshold: matchThreshold,
+      marginThreshold: marginThreshold,
+      enableAdaptiveLearning: enableAdaptiveLearning,
+    );
+  }
+
+  Future<({List<List<double>> global, Map<String, List<List<double>>> perStudent})> _getNegativeExclusionsCached({
+    required String namespace,
+  }) async {
+    final rev = _localDb.standaloneRevision;
+    final hit = _negExclusionCache[namespace];
+    if (hit != null && hit.revision == rev) {
+      return (global: hit.global, perStudent: hit.perStudent);
+    }
+    final loaded = await _localDb.loadNegativeExclusions(namespace: namespace);
+    _negExclusionCache[namespace] = (
+      revision: rev,
+      global: loaded.global,
+      perStudent: loaded.perStudent,
+    );
+    return loaded;
+  }
+
+  /// Enrolls a single person (from camera portrait, gallery image, or cropped Stranger tile)
+  /// across ALL bundled ONNX models into encrypted on-device SQLCipher storage.
+  Future<String> enrollStandaloneFace({
+    required Uint8List imageBytes,
+    required String rollNumber,
+    required String fullName,
+    String department = 'ALL',
+    String academicYear = '1',
+    String activeModelId = 'option_1',
+    bool isAlreadyFaceCrop = false,
+  }) async {
+    final totalSw = Stopwatch()..start();
+    final extracted = await _extractDualEmbeddingsForSingleFace(
+      imageBytes,
+      activeModelId: activeModelId,
+      isAlreadyFaceCrop: isAlreadyFaceCrop,
+    );
+
+    final studentId = await _localDb.saveStandaloneIdentity(
+      rollNumber: rollNumber,
+      fullName: fullName,
+      department: department,
+      academicYear: academicYear,
+      portraitBase64: extracted.faceCropBase64,
+      embeddingsByNamespace: extracted.embeddings,
+    );
+    debugPrint('[OnDeviceVisionService] Enrolled $rollNumber across ${extracted.embeddings.length} models in ${totalSw.elapsedMilliseconds}ms.');
+    return studentId;
+  }
+
+  /// Extracts aligned 512-D ArcFace + 128-D SFace embeddings for a single portrait or face crop.
+  Future<({String faceCropBase64, double sharpnessScore, Map<String, List<double>> embeddings})>
+      _extractDualEmbeddingsForSingleFace(
+    Uint8List imageBytes, {
+    required String activeModelId,
+    bool isAlreadyFaceCrop = false,
+  }) async {
+    final frame = await _preprocessInIsolate(imageBytes, maxDimension: isAlreadyFaceCrop ? 640 : 1600);
+    final decoded = frame.decoded;
+
+    List<Face> mlFaces = [];
+    try {
+      mlFaces = await _detectFacesOnPreprocessed(frame.jpegBytes);
+    } catch (e) {
+      debugPrint('[OnDeviceVisionService] Single-face detect note: $e');
+    }
+
+    Face? targetFace;
+    if (mlFaces.isNotEmpty) {
+      mlFaces.sort((a, b) => (b.boundingBox.width * b.boundingBox.height)
+          .compareTo(a.boundingBox.width * a.boundingBox.height));
+      targetFace = mlFaces.first;
+    }
+
+    img.Image portraitCrop;
+    if (targetFace != null) {
+      final rect = targetFace.boundingBox;
+      final cropX = rect.left.clamp(0, decoded.width - 1).toInt();
+      final cropY = rect.top.clamp(0, decoded.height - 1).toInt();
+      final cropW = rect.width.clamp(1, decoded.width - cropX).toInt();
+      final cropH = rect.height.clamp(1, decoded.height - cropY).toInt();
+      portraitCrop = img.copyCrop(decoded, x: cropX, y: cropY, width: cropW, height: cropH);
+    } else if (isAlreadyFaceCrop) {
+      portraitCrop = decoded;
+    } else {
+      throw StateError('No clear face detected in the reference image.');
+    }
+
+    final isDark = computeMeanLuminance(portraitCrop) < 80.0;
+    final sharpness = computeLaplacianSharpness(portraitCrop);
+    final portraitB64 = _encodeCompactCropBase64(portraitCrop);
+
+    const models = ['option_1', 'option_3'];
+    final embeddingsByNamespace = <String, List<double>>{};
+    for (final mId in models) {
+      final session = await _getSession(mId);
+      if (session == null) continue;
+      final vec = _extractEmbeddingOnnx(
+        session: session,
+        modelId: mId,
+        fullImage: decoded,
+        bboxCrop: portraitCrop,
+        face: targetFace,
+        applyGammaBoost: isDark,
+      );
+      if (vec != null && vec.isNotEmpty) {
+        embeddingsByNamespace[resolveNamespace(mId)] = vec;
+      }
+    }
+
+    await warmupModel(activeModelId);
+    if (embeddingsByNamespace.isEmpty) {
+      throw StateError('Could not extract neural embeddings from the provided face image.');
+    }
+    return (
+      faceCropBase64: portraitB64,
+      sharpnessScore: sharpness,
+      embeddings: embeddingsByNamespace,
+    );
+  }
+
+  /// Verifies a single reference image against all SQLCipher students, identifying roll number & full name
+  /// and returning extracted multi-model templates ready for teacher-confirmed training.
+  Future<ReferenceVerificationResult> inspectReferencePhoto({
+    required Uint8List referenceImageBytes,
+    String activeModelId = 'fusion_dual',
+  }) async {
+    final extracted = await _extractDualEmbeddingsForSingleFace(
+      referenceImageBytes,
+      activeModelId: activeModelId,
+      isAlreadyFaceCrop: false,
+    );
+
+    final primaryVec = extracted.embeddings['mobilefacenet_512d_v1'];
+    final secondaryVec = extracted.embeddings['sface_128d_v1'];
+    final primaryGallery = await _getStandaloneGalleryCached(namespace: 'mobilefacenet_512d_v1');
+    final secondaryGallery = await _getStandaloneGalleryCached(namespace: 'sface_128d_v1');
+
+    if (primaryGallery.isEmpty && secondaryGallery.isEmpty) {
+      return ReferenceVerificationResult(
+        similarity: 0.0,
+        margin: 0.0,
+        isConfidentMatch: false,
+        faceCropBase64: extracted.faceCropBase64,
+        embeddingsByNamespace: extracted.embeddings,
+        sharpnessScore: extracted.sharpnessScore,
+      );
+    }
+
+    final usePrimary = primaryVec != null && primaryGallery.isNotEmpty;
+    final probe = PreEmbeddedProbe(
+      faceIndex: 1,
+      box: const [0.0, 0.0, 1.0, 1.0],
+      widthPx: 112,
+      heightPx: 112,
+      sharpnessScore: extracted.sharpnessScore,
+      faceCropBase64: extracted.faceCropBase64,
+      embedding: usePrimary ? primaryVec : secondaryVec,
+      secondaryEmbedding: usePrimary ? secondaryVec : null,
+    );
+
+    final assignments = assignFacesOptimal(
+      probes: [probe],
+      gallery: usePrimary ? primaryGallery : secondaryGallery,
+      secondaryGallery: usePrimary ? secondaryGallery : null,
+      matchThreshold: 0.34,
+      marginThreshold: 0.04,
+    );
+
+    final match = assignments[0];
+    if (match == null) {
+      return ReferenceVerificationResult(
+        similarity: 0.0,
+        margin: 0.0,
+        isConfidentMatch: false,
+        faceCropBase64: extracted.faceCropBase64,
+        embeddingsByNamespace: extracted.embeddings,
+        sharpnessScore: extracted.sharpnessScore,
+      );
+    }
+
+    return ReferenceVerificationResult(
+      matchedStudentId: match.isGranted || match.similarityScore >= 0.30 ? match.studentId : null,
+      rollNumber: match.isGranted || match.similarityScore >= 0.30 ? match.rollNumber : null,
+      fullName: match.isGranted || match.similarityScore >= 0.30 ? match.fullName : null,
+      portraitBase64: match.portraitBase64,
+      similarity: match.similarityScore,
+      margin: match.margin,
+      isConfidentMatch: match.isGranted,
+      faceCropBase64: extracted.faceCropBase64,
+      embeddingsByNamespace: extracted.embeddings,
+      sharpnessScore: extracted.sharpnessScore,
+    );
+  }
+
+  /// Trains an enrolled student's encrypted SQLCipher template memory using both the verified
+  /// reference image and (when correcting a group-photo mismatch/stranger) the classroom face crop.
+  Future<int> applyTeacherRecorrection({
+    required String targetStudentId,
+    Uint8List? classroomCropBytes,
+    Map<String, List<double>>? verifiedReferenceEmbeddings,
+    double referenceSharpness = 90.0,
+    String activeModelId = 'fusion_dual',
+  }) async {
+    int storedCount = 0;
+
+    if (verifiedReferenceEmbeddings != null && verifiedReferenceEmbeddings.isNotEmpty) {
+      for (final entry in verifiedReferenceEmbeddings.entries) {
+        final added = await _localDb.recordAdaptiveTemplate(
+          studentId: targetStudentId,
+          namespace: entry.key,
+          vector: entry.value,
+          qualityScore: max(85.0, referenceSharpness),
+          sourceKind: 'REFERENCE_CORRECTION',
+          maxTemplatesPerStudent: 6,
+          maxRedundancyCosine: 0.985,
+        );
+        if (added) storedCount++;
+      }
+    }
+
+    if (classroomCropBytes != null && classroomCropBytes.isNotEmpty) {
+      final cropExtracted = await _extractDualEmbeddingsForSingleFace(
+        classroomCropBytes,
+        activeModelId: activeModelId,
+        isAlreadyFaceCrop: true,
+      );
+      for (final entry in cropExtracted.embeddings.entries) {
+        final added = await _localDb.recordAdaptiveTemplate(
+          studentId: targetStudentId,
+          namespace: entry.key,
+          vector: entry.value,
+          qualityScore: 98.0,
+          sourceKind: 'TEACHER_RECORRECT',
+          maxTemplatesPerStudent: 6,
+          maxRedundancyCosine: 0.985,
+        );
+        if (added) storedCount++;
+      }
+    }
+
+    debugPrint('[OnDeviceVisionService] Teacher recorrection trained +$storedCount templates for $targetStudentId.');
+    return storedCount;
+  }
+
+  /// Persists a teacher rejection rule when a detected face either does NOT belong in the database
+  /// (`LocalDatabaseService.globalStrangerScope`) or must never match a specific falsely matched student.
+  Future<int> markFaceAsNegativeExclusion({
+    required Uint8List classroomCropBytes,
+    required String scopeStudentId,
+    String? label,
+    String activeModelId = 'fusion_dual',
+  }) async {
+    final extracted = await _extractDualEmbeddingsForSingleFace(
+      classroomCropBytes,
+      activeModelId: activeModelId,
+      isAlreadyFaceCrop: true,
+    );
+    int saved = 0;
+    for (final entry in extracted.embeddings.entries) {
+      final ok = await _localDb.recordNegativeExclusion(
+        scopeStudentId: scopeStudentId,
+        namespace: entry.key,
+        vector: entry.value,
+        label: label,
+      );
+      if (ok) saved++;
+    }
+    debugPrint('[OnDeviceVisionService] Recorded negative exclusion ($scopeStudentId): $saved vector(s).');
+    return saved;
+  }
+
+  /// Shared Isolate image decode + EXIF bake + max-dimension shrink for speed & 1:1 bbox coords.
+  static Future<_PreprocessedFrame> _preprocessInIsolate(
+    Uint8List rawBytes, {
+    int maxDimension = 1600,
+  }) async {
+    final result = await Isolate.run(() {
+      final decodedRaw = img.decodeImage(rawBytes);
+      if (decodedRaw == null) {
+        throw StateError('Unsupported or corrupt image bytes.');
+      }
+      var upright = img.bakeOrientation(decodedRaw);
+      final int maxSide = max(upright.width, upright.height);
+      if (maxSide > maxDimension) {
+        final double scale = maxDimension / maxSide;
+        final int targetW = max(1, (upright.width * scale).round());
+        final int targetH = max(1, (upright.height * scale).round());
+        upright = img.copyResize(
+          upright,
+          width: targetW,
+          height: targetH,
+          interpolation: img.Interpolation.linear,
+        );
+      }
+      // Encode crisp upright JPEG once so ML Kit & cropper share exact pixel geometry
+      final normalizedJpeg = Uint8List.fromList(img.encodeJpg(upright, quality: 92));
+      return (normalizedJpeg, upright);
+    });
+    return _PreprocessedFrame(jpegBytes: result.$1, decoded: result.$2);
+  }
+
+  /// Deduplicates overlapping/nested face detector boxes for the same physical face.
+  /// - Drops tiny false-positive sub-boxes (< 25% of larger overlapping box area)
+  /// - When two comparable boxes (ratio >= 0.25) overlap strongly (IoU >= 0.40 or containment >= 0.65),
+  ///   keeps the one with more facial landmarks, preferring the tighter crop on tie.
+  static List<int> deduplicateFaceIndices(List<({Rect rect, int landmarksCount})> candidates) {
+    if (candidates.length <= 1) {
+      return List<int>.generate(candidates.length, (i) => i);
+    }
+
+    final kept = <int>[];
+    final dropped = List<bool>.filled(candidates.length, false);
+
+    for (int i = 0; i < candidates.length; i++) {
+      if (dropped[i]) continue;
+      for (int j = i + 1; j < candidates.length; j++) {
+        if (dropped[j]) continue;
+        final a = candidates[i];
+        final b = candidates[j];
+
+        final interLeft = max(a.rect.left, b.rect.left);
+        final interTop = max(a.rect.top, b.rect.top);
+        final interRight = min(a.rect.right, b.rect.right);
+        final interBottom = min(a.rect.bottom, b.rect.bottom);
+        if (interRight <= interLeft || interBottom <= interTop) continue;
+
+        final interArea = (interRight - interLeft) * (interBottom - interTop);
+        final areaA = max(1.0, a.rect.width * a.rect.height);
+        final areaB = max(1.0, b.rect.width * b.rect.height);
+        final minArea = min(areaA, areaB);
+        final maxArea = max(areaA, areaB);
+        final unionArea = areaA + areaB - interArea;
+
+        final iou = interArea / max(1.0, unionArea);
+        final containment = interArea / minArea;
+        if (iou < 0.40 && containment < 0.65) continue;
+
+        final sizeRatio = minArea / maxArea;
+        bool dropI;
+        if (sizeRatio < 0.25) {
+          // Tiny phantom box inside a much larger face -> drop smaller box
+          dropI = areaA < areaB;
+        } else if (a.landmarksCount != b.landmarksCount) {
+          dropI = a.landmarksCount < b.landmarksCount;
+        } else {
+          // Competing duplicate boxes on the same tilted face -> keep tighter crop (less collar/bg)
+          dropI = areaA > areaB;
+        }
+
+        if (dropI) {
+          dropped[i] = true;
+          break;
+        } else {
+          dropped[j] = true;
+        }
+      }
+      if (!dropped[i]) kept.add(i);
+    }
+    return kept;
+  }
+
+  Future<List<Face>> _detectFacesOnPreprocessed(Uint8List jpegBytes) async {
+    final tempDir = await getTemporaryDirectory();
+    final tempFile = File('${tempDir.path}/k2_mlkit_${DateTime.now().microsecondsSinceEpoch}.jpg');
+    await tempFile.writeAsBytes(jpegBytes, flush: false);
+    try {
+      final inputImage = InputImage.fromFilePath(tempFile.path);
+      final rawFaces = await _getFaceDetector().processImage(inputImage);
+      final keepIdx = deduplicateFaceIndices([
+        for (final f in rawFaces)
+          (rect: f.boundingBox, landmarksCount: f.landmarks.values.where((v) => v != null).length),
+      ]);
+      final faces = [for (final idx in keepIdx) rawFaces[idx]];
+      // Consistent left-to-right ordering inside group photos
+      faces.sort((a, b) => a.boundingBox.left.compareTo(b.boundingBox.left));
+      return faces;
+    } finally {
+      try {
+        if (await tempFile.exists()) await tempFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  /// Real-time on-device ML Kit Face Detection + ONNXRuntime Recognition for signed class pack.
   Future<DemoAnalysisResponse> _processRealtimeUploadedImage({
     required Uint8List imageBytes,
     required String filename,
@@ -157,274 +783,705 @@ class OnDeviceVisionService {
     required double marginThreshold,
     String? departmentCode,
   }) async {
-    final List<DemoFaceBox> detectedFaces = [];
-    final List<DemoStudentResult> grantedStudents = [];
-    final Set<String> matchedRolls = {};
-
-    // 1. Run Google ML Kit Face Detector on device
-    List<Face> mlFaces = [];
-    try {
-      final tempDir = await getTemporaryDirectory();
-      final tempFile = File('${tempDir.path}/sweep_${DateTime.now().millisecondsSinceEpoch}.jpg');
-      await tempFile.writeAsBytes(imageBytes);
-
-      final inputImage = InputImage.fromFilePath(tempFile.path);
-      final faceDetector = FaceDetector(
-        options: FaceDetectorOptions(
-          enableContours: false,
-          enableLandmarks: true,
-          performanceMode: FaceDetectorMode.accurate,
-        ),
-      );
-      mlFaces = await faceDetector.processImage(inputImage);
-      await faceDetector.close();
-      try {
-        await tempFile.delete();
-      } catch (_) {}
-    } catch (e) {
-      debugPrint('[OnDeviceVisionService] ML Kit Face Detection note: $e');
-    }
-
-    // 2. Decode image and bake EXIF orientation so ML Kit coordinates align 1:1
-    img.Image? decoded;
-    try {
-      final rawDecoded = img.decodeImage(imageBytes);
-      if (rawDecoded != null) {
-        decoded = img.bakeOrientation(rawDecoded);
-      }
-    } catch (e) {
-      debugPrint('[OnDeviceVisionService] Image decode note: $e');
-    }
-
-    final int imgWidth = decoded?.width ?? 1;
-    final int imgHeight = decoded?.height ?? 1;
-
-    // 3. If no faces detected by ML Kit
-    if (mlFaces.isEmpty) {
-      debugPrint('[OnDeviceVisionService] No faces detected by detector.');
-      return DemoAnalysisResponse(
-        totalDetectedFaces: 0,
-        totalEnrolledStudents: totalEnrolled,
-        presentCount: 0,
-        absentCount: totalEnrolled,
-        unknownCount: 0,
-        detectedFaces: [],
-        attendanceGranted: [],
-        attendanceNotGranted: enrolledList.map((s) => DemoStudentResult(
-          studentId: s['student_id'] as String,
-          rollNumber: s['roll_number'] as String,
-          fullName: s['full_name'] as String,
-          attendanceGranted: false,
-          status: 'ABSENT',
-          departmentCode: s['department'] as String?,
-          referencePhotoBase64: s['portrait_base64'] as String?,
-        )).toList(),
-        unidentifiedFaces: [],
-        modelId: modelId,
-        modelName: resolveModelName(modelId),
-        embeddingDimension: (modelId == 'option_1' || modelId == 'ml_kit_v1') ? 512 : 128,
-      );
-    }
-
-    // 4. Query enrolled student embeddings from SQLite
     final rawRows = await _localDb.loadMatchingGallery(namespace: namespace, packId: packId);
+    final filteredRows = rawRows.where((row) {
+      if (departmentCode != null && departmentCode != 'ALL' && row['department'] != departmentCode) {
+        return false;
+      }
+      return true;
+    }).toList();
 
-    // Pre-parse normalized gallery vectors once for sub-millisecond matching
-    final List<Map<String, dynamic>> gallery = [];
-    for (final row in rawRows) {
-      if (departmentCode != null && departmentCode != 'ALL' && row['department'] != departmentCode) continue;
-      try {
-        final decodedVec = (json.decode(row['vector_json'] as String) as List)
-            .map((v) => (v as num).toDouble())
-            .toList();
-        final normVec = _l2Normalize(decodedVec);
-        gallery.add({
-          'student_id': row['student_id'],
-          'roll_number': row['roll_number'],
-          'full_name': row['full_name'],
-          'portrait_base64': row['portrait_base64'],
-          'department': row['department'],
-          'vec': normVec,
-        });
-      } catch (_) {}
+    return _runRealtimePipeline(
+      imageBytes: imageBytes,
+      filename: filename,
+      enrolledList: enrolledList,
+      galleryRows: filteredRows,
+      modelId: modelId,
+      matchThreshold: matchThreshold,
+      marginThreshold: marginThreshold,
+    );
+  }
+
+  /// Unified fast + accurate single-photo recognition pipeline with DSE-FRS pose gate,
+  /// cached multi-template lookup, optional Dual-Model Fusion, and adaptive template memory.
+  Future<DemoAnalysisResponse> _runRealtimePipeline({
+    required Uint8List imageBytes,
+    required String filename,
+    required List<Map<String, dynamic>> enrolledList,
+    List<Map<String, dynamic>> galleryRows = const [],
+    List<Map<String, dynamic>>? preloadedGallery,
+    List<Map<String, dynamic>>? secondaryGallery,
+    List<List<double>>? globalNegativeVectors,
+    Map<String, List<List<double>>>? perStudentNegativeVectors,
+    required String modelId,
+    required double matchThreshold,
+    required double marginThreshold,
+    bool enableAdaptiveLearning = false,
+  }) async {
+    while (_analysisLock != null) {
+      await _analysisLock;
     }
+    final lockCompleter = Future<void>(() async {});
+    _analysisLock = lockCompleter;
 
-    // Load ONNX neural inference session for active pipeline
-    final ortSession = await _getSession(modelId);
+    final sw = Stopwatch()..start();
+    try {
+      final frame = await _preprocessInIsolate(imageBytes, maxDimension: 1600);
+      final decoded = frame.decoded;
+      final int imgWidth = decoded.width;
+      final int imgHeight = decoded.height;
 
-    int faceIdx = 1;
+      List<Face> mlFaces = [];
+      try {
+        mlFaces = await _detectFacesOnPreprocessed(frame.jpegBytes);
+      } catch (e) {
+        debugPrint('[OnDeviceVisionService] ML Kit Face Detection note: $e');
+      }
 
-    for (final mlFace in mlFaces) {
-      final rect = mlFace.boundingBox;
-      final x1 = (rect.left / imgWidth).clamp(0.0, 1.0);
-      final y1 = (rect.top / imgHeight).clamp(0.0, 1.0);
-      final x2 = (rect.right / imgWidth).clamp(0.0, 1.0);
-      final y2 = (rect.bottom / imgHeight).clamp(0.0, 1.0);
+      if (mlFaces.isEmpty) {
+        return DemoAnalysisResponse(
+          totalDetectedFaces: 0,
+          totalEnrolledStudents: enrolledList.length,
+          presentCount: 0,
+          absentCount: enrolledList.length,
+          unknownCount: 0,
+          imageWidth: imgWidth,
+          imageHeight: imgHeight,
+          detectedFaces: const [],
+          attendanceGranted: const [],
+          attendanceNotGranted: enrolledList
+              .map((s) => DemoStudentResult(
+                    studentId: s['student_id'] as String,
+                    rollNumber: s['roll_number'] as String,
+                    fullName: s['full_name'] as String,
+                    attendanceGranted: false,
+                    status: 'ABSENT',
+                    departmentCode: s['department'] as String?,
+                    referencePhotoBase64: s['portrait_base64'] as String?,
+                  ))
+              .toList(),
+          unidentifiedFaces: const [],
+          modelId: modelId,
+          modelName: resolveModelName(modelId),
+          embeddingDimension: (modelId == 'option_3' || modelId == 'finetuned_v2') ? 128 : 512,
+          inferenceMs: sw.elapsedMilliseconds,
+          learnedTemplatesCount: 0,
+          engineSummary: '${sw.elapsedMilliseconds}ms • 0 faces',
+        );
+      }
 
-      // Crop raw face for UI display card
-      String faceCropBase64 = '';
-      img.Image? cropImage;
-      if (decoded != null) {
+      final List<Map<String, dynamic>> gallery = preloadedGallery ??
+          [
+            for (final row in galleryRows)
+              {
+                'student_id': row['student_id'],
+                'roll_number': row['roll_number'],
+                'full_name': row['full_name'],
+                'portrait_base64': row['portrait_base64'],
+                'department': row['department'],
+                'vec': l2Normalize(
+                  (json.decode(row['vector_json'] as String) as List).map((v) => (v as num).toDouble()).toList(),
+                ),
+              }
+          ];
+
+      final primaryModelKey = (modelId == 'fusion_dual') ? 'option_1' : modelId;
+      final ortSession = await _getSession(primaryModelKey);
+      final OrtSession? sfaceSession = (modelId == 'fusion_dual') ? await _getSession('option_3') : null;
+
+      final List<PreEmbeddedProbe> probes = [];
+      final List<img.Image> tightCrops = [];
+      int lowLightCount = 0;
+
+      int faceIdx = 1;
+      for (final mlFace in mlFaces) {
+        final rect = mlFace.boundingBox;
+        final x1 = (rect.left / imgWidth).clamp(0.0, 1.0);
+        final y1 = (rect.top / imgHeight).clamp(0.0, 1.0);
+        final x2 = (rect.right / imgWidth).clamp(0.0, 1.0);
+        final y2 = (rect.bottom / imgHeight).clamp(0.0, 1.0);
+
         final cropX = rect.left.clamp(0, imgWidth - 1).toInt();
         final cropY = rect.top.clamp(0, imgHeight - 1).toInt();
         final cropW = rect.width.clamp(1, imgWidth - cropX).toInt();
         final cropH = rect.height.clamp(1, imgHeight - cropY).toInt();
-        cropImage = img.copyCrop(decoded, x: cropX, y: cropY, width: cropW, height: cropH);
-        final cropBytes = img.encodeJpg(cropImage, quality: 85);
-        faceCropBase64 = 'data:image/jpeg;base64,${base64Encode(cropBytes)}';
+        final tightCrop = img.copyCrop(decoded, x: cropX, y: cropY, width: cropW, height: cropH);
+        tightCrops.add(tightCrop);
+
+        final paddedCrop = (primaryModelKey == 'finetuned_v2')
+            ? _cropWithMargin(decoded, rect, marginRatio: 0.10)
+            : tightCrop;
+
+        final sharpness = computeLaplacianSharpness(tightCrop);
+        final meanLuma = computeMeanLuminance(tightCrop);
+        final bool isLowLight = meanLuma < 80.0;
+        final faceCropBase64 = _encodeCompactCropBase64(tightCrop);
+        final yaw = mlFace.headEulerAngleY;
+
+        // Quality-is-routing pre-filter: reject unreadable extreme profiles, tiny (<16px), or tiny+blurry blobs
+        final bool extremeYaw = (yaw != null && yaw.abs() > 62.0);
+        final bool tooTiny = (rect.width < 16 || rect.height < 16);
+        final bool blurryTiny = (sharpness < 12.0 && min(rect.width, rect.height) < 24);
+        final bool skipLowQuality = extremeYaw || tooTiny || blurryTiny;
+        String? skipReason;
+        if (skipLowQuality) {
+          if (extremeYaw) {
+            skipReason = 'Extreme side profile (${yaw.toStringAsFixed(0)} deg) skipped';
+          } else if (blurryTiny) {
+            skipReason = 'Blurry & small face (${rect.width.toInt()}x${rect.height.toInt()}px) skipped';
+          } else {
+            skipReason = 'Face too small (${rect.width.toInt()}x${rect.height.toInt()}px) skipped';
+          }
+        }
+
+        List<double>? probeVec;
+        if (!skipLowQuality) {
+          if (isLowLight) lowLightCount++;
+          if (ortSession != null) {
+            probeVec = _extractEmbeddingOnnx(
+              session: ortSession,
+              modelId: primaryModelKey,
+              fullImage: decoded,
+              bboxCrop: paddedCrop,
+              face: mlFace,
+              applyGammaBoost: isLowLight,
+            );
+          } else if (gallery.isNotEmpty) {
+            if (kReleaseMode) {
+              throw StateError(
+                'ONNXRuntime neural session unavailable for $modelId; pixel fallback is disabled in production builds.',
+              );
+            }
+            probeVec = _computeLuminanceVector(tightCrop, 16);
+          }
+        }
+
+        probes.add(PreEmbeddedProbe(
+          faceIndex: faceIdx++,
+          box: [x1, y1, x2, y2],
+          widthPx: rect.width.toInt(),
+          heightPx: rect.height.toInt(),
+          sharpnessScore: sharpness,
+          faceCropBase64: faceCropBase64,
+          embedding: probeVec,
+          headYawDeg: yaw,
+          lowLightEnhanced: isLowLight && !skipLowQuality,
+          skippedLowQuality: skipLowQuality,
+          skipReason: skipReason,
+          fallbackCrop: tightCrop,
+        ));
       }
 
-      // Match face against enrolled students using real ONNXRuntime inference
-      Map<String, dynamic>? bestStudent;
-      double bestScore = -1.0;
-      double secondScore = -1.0;
-
-      if (decoded != null && ortSession != null && gallery.isNotEmpty) {
-        final List<double>? probeVec = _extractEmbeddingOnnx(
-          session: ortSession,
-          modelId: modelId,
-          fullImage: decoded,
-          bboxCrop: cropImage,
-          face: mlFace,
-        );
-
-        if (probeVec != null) {
-          for (final g in gallery) {
-            final sim = _dotNormalized(probeVec, g['vec'] as List<double>);
-            if (sim > bestScore) {
-              secondScore = bestScore;
-              bestScore = sim;
-              bestStudent = g;
-            } else if (sim > secondScore) {
-              secondScore = sim;
+      // Dual-Model Ensemble: cross-verify borderline or blurry ArcFace candidates with OpenCV SFace 128-D
+      int dualCheckedCount = 0;
+      if (modelId == 'fusion_dual' &&
+          sfaceSession != null &&
+          secondaryGallery != null &&
+          secondaryGallery.isNotEmpty &&
+          gallery.isNotEmpty) {
+        final quickScores = scoreProbesAgainstGallery(probes: probes, gallery: gallery);
+        for (int i = 0; i < probes.length; i++) {
+          final p = probes[i];
+          if (p.skippedLowQuality || p.embedding == null) continue;
+          final sList = quickScores[i];
+          if (sList.isEmpty) continue;
+          final top1 = sList[0].sim;
+          final top2 = sList.length > 1 ? sList[1].sim : 0.0;
+          final quickMargin = top1 - top2;
+          final bool needsEscalation = (top1 < 0.46 || quickMargin < 0.12 || p.sharpnessScore < 26.0);
+          if (top1 >= 0.18 && needsEscalation) {
+            final secVec = _extractEmbeddingOnnx(
+              session: sfaceSession,
+              modelId: 'option_3',
+              fullImage: decoded,
+              bboxCrop: tightCrops[i],
+              face: mlFaces[i],
+              applyGammaBoost: p.lowLightEnhanced,
+            );
+            if (secVec != null) {
+              dualCheckedCount++;
+              probes[i] = PreEmbeddedProbe(
+                faceIndex: p.faceIndex,
+                box: p.box,
+                widthPx: p.widthPx,
+                heightPx: p.heightPx,
+                sharpnessScore: p.sharpnessScore,
+                faceCropBase64: p.faceCropBase64,
+                embedding: p.embedding,
+                secondaryEmbedding: secVec,
+                headYawDeg: p.headYawDeg,
+                lowLightEnhanced: p.lowLightEnhanced,
+                fallbackCrop: p.fallbackCrop,
+              );
             }
           }
         }
-      } else if (cropImage != null && gallery.isNotEmpty) {
-        if (kReleaseMode) {
-          throw StateError(
-            'ONNXRuntime neural session unavailable for $modelId; pixel fallback is disabled in production builds.',
+      }
+
+      // Global 1-to-1 optimal descending multi-template assignment
+      final assignments = assignFacesOptimal(
+        probes: probes,
+        gallery: gallery,
+        secondaryGallery: secondaryGallery,
+        globalNegativeVectors: globalNegativeVectors,
+        perStudentNegativeVectors: perStudentNegativeVectors,
+        matchThreshold: matchThreshold,
+        marginThreshold: marginThreshold,
+        useFallbackCosine: ortSession == null,
+      );
+
+      final List<DemoFaceBox> detectedFaces = [];
+      final List<DemoStudentResult> grantedStudents = [];
+      final Set<String> matchedRolls = {};
+      int learnedCount = 0;
+      final primaryNs = resolveNamespace(primaryModelKey);
+
+      for (int i = 0; i < probes.length; i++) {
+        final probe = probes[i];
+        final match = assignments[i];
+        final bool isGranted = match != null && match.isGranted;
+        final bool isAmbiguous = match != null && match.isAmbiguous;
+
+        // Persistent on-device prototype memory: store genuinely new verified pose/lighting diversity
+        if (enableAdaptiveLearning &&
+            ortSession != null &&
+            isGranted &&
+            probe.embedding != null &&
+            match.similarityScore >= max(matchThreshold + 0.16, 0.56) &&
+            match.margin >= max(marginThreshold, 0.14) &&
+            probe.sharpnessScore >= 28.0 &&
+            (probe.headYawDeg == null || probe.headYawDeg!.abs() <= 28.0)) {
+          final added = await _localDb.recordAdaptiveTemplate(
+            studentId: match.studentId,
+            namespace: primaryNs,
+            vector: probe.embedding!,
+            qualityScore: probe.sharpnessScore,
+          );
+          if (added) learnedCount++;
+          if (probe.secondaryEmbedding != null) {
+            await _localDb.recordAdaptiveTemplate(
+              studentId: match.studentId,
+              namespace: 'sface_128d_v1',
+              vector: probe.secondaryEmbedding!,
+              qualityScore: probe.sharpnessScore,
+            );
+          }
+        }
+
+        final String status = probe.skippedLowQuality
+            ? 'QUALITY_REJECTED'
+            : (isGranted ? 'MATCHED' : (isAmbiguous ? 'AMBIGUOUS_LOOKALIKE_CONFLICT' : 'STRANGER'));
+        final String badgeLabel = probe.skippedLowQuality
+            ? 'LOW QUALITY'
+            : (isGranted ? 'MATCHED' : (isAmbiguous ? 'AMBIGUOUS' : 'STRANGER'));
+        final String colorHex = probe.skippedLowQuality
+            ? '#64748B'
+            : (isGranted ? '#10B981' : (isAmbiguous ? '#F59E0B' : '#EF4444'));
+
+        final roll = isGranted ? match.rollNumber : 'UNKNOWN';
+        final name = isGranted ? match.fullName : 'Stranger';
+        final sid = isGranted ? match.studentId : 'stranger_${probe.faceIndex}';
+        final portraitB64 = isGranted ? match.portraitBase64 : null;
+
+        final branchSuffix = probe.lowLightEnhanced ? ' + Low-Light Gamma' : '';
+        final reason = probe.skipReason ??
+            (match?.blockedAsStranger == true
+                ? 'Marked Non-Database Stranger by Teacher'
+                : (ortSession != null
+                    ? (probe.secondaryEmbedding != null
+                        ? 'Dual Fusion (ArcFace + SFace Verified$branchSuffix)'
+                        : 'On-Device Neural Inference$branchSuffix')
+                    : 'On-Device Fallback Detector'));
+
+        detectedFaces.add(DemoFaceBox(
+          faceIndex: probe.faceIndex,
+          box: probe.box,
+          detectionScore: 0.96,
+          qualityScore: probe.sharpnessScore,
+          qualityReason: reason,
+          faceCropBase64: probe.faceCropBase64,
+          status: status,
+          attendanceGranted: isGranted,
+          studentId: sid,
+          rollNumber: roll,
+          fullName: name,
+          similarityScore: match?.similarityScore ?? 0.0,
+          margin: match?.margin ?? 0.0,
+          effectiveThreshold: matchThreshold,
+          referencePhotoBase64: portraitB64,
+          colorHex: colorHex,
+          badgeLabel: badgeLabel,
+          faceWidthPx: probe.widthPx,
+          faceHeightPx: probe.heightPx,
+        ));
+
+        if (isGranted && !matchedRolls.contains(roll)) {
+          matchedRolls.add(roll);
+          grantedStudents.add(
+            DemoStudentResult(
+              studentId: sid,
+              rollNumber: roll,
+              fullName: name,
+              attendanceGranted: true,
+              status: 'PRESENT',
+              similarityScore: match.similarityScore,
+              faceCropBase64: probe.faceCropBase64,
+              referencePhotoBase64: portraitB64,
+              departmentCode: match.department,
+            ),
           );
         }
-        // Headless unit-test fallback only when native FFI ONNXRuntime is absent in debug/test runs
-        final cropThumb = _computeLuminanceVector(cropImage, 16);
-        for (final g in gallery) {
-          final pBase64 = g['portrait_base64'] as String?;
-          if (pBase64 != null && pBase64.isNotEmpty) {
-            try {
-              final rawBytes = base64Decode(pBase64.contains(',') ? pBase64.split(',').last : pBase64);
-              final pImg = img.decodeImage(rawBytes);
-              if (pImg != null) {
-                final pThumb = _computeLuminanceVector(pImg, 16);
-                final sim = _cosineSim(cropThumb, pThumb);
-                if (sim > bestScore) {
-                  secondScore = bestScore;
-                  bestScore = sim;
-                  bestStudent = g;
-                } else if (sim > secondScore) {
-                  secondScore = sim;
-                }
-              }
-            } catch (_) {}
+      }
+
+      final elapsedMs = sw.elapsedMilliseconds;
+      final List<DemoStudentResult> absentStudents = [];
+      for (final s in enrolledList) {
+        final roll = s['roll_number'] as String;
+        if (!matchedRolls.contains(roll)) {
+          absentStudents.add(
+            DemoStudentResult(
+              studentId: s['student_id'] as String,
+              rollNumber: roll,
+              fullName: s['full_name'] as String,
+              attendanceGranted: false,
+              status: 'ABSENT',
+              departmentCode: s['department'] as String?,
+              referencePhotoBase64: s['portrait_base64'] as String?,
+            ),
+          );
+        }
+      }
+
+      final unknownCount = max(0, detectedFaces.length - grantedStudents.length);
+      final summaryParts = <String>[
+        '${elapsedMs}ms',
+        if (lowLightCount > 0) '$lowLightCount Low-Light',
+        if (dualCheckedCount > 0) '$dualCheckedCount Dual-Checked',
+        if (learnedCount > 0) '+$learnedCount Pose${learnedCount > 1 ? "s" : ""} Learned',
+      ];
+      final summary = summaryParts.join(' • ');
+      debugPrint(
+        '[OnDeviceVisionService] On-device inference finished ($summary): '
+        '${detectedFaces.length} faces, ${grantedStudents.length} present, '
+        '$unknownCount unknown (${enrolledList.length} enrolled).',
+      );
+
+      return DemoAnalysisResponse(
+        totalDetectedFaces: detectedFaces.length,
+        totalEnrolledStudents: enrolledList.length,
+        presentCount: grantedStudents.length,
+        absentCount: absentStudents.length,
+        unknownCount: unknownCount,
+        imageWidth: imgWidth,
+        imageHeight: imgHeight,
+        detectedFaces: detectedFaces,
+        attendanceGranted: grantedStudents,
+        attendanceNotGranted: absentStudents,
+        unidentifiedFaces: detectedFaces.where((f) => !f.attendanceGranted).toList(),
+        modelId: modelId,
+        modelName: resolveModelName(modelId),
+        embeddingDimension: (modelId == 'option_3' || modelId == 'finetuned_v2') ? 128 : 512,
+        inferenceMs: elapsedMs,
+        learnedTemplatesCount: learnedCount,
+        engineSummary: summary,
+      );
+    } finally {
+      if (identical(_analysisLock, lockCompleter)) {
+        _analysisLock = null;
+      }
+    }
+  }
+
+  static img.Image _cropWithMargin(img.Image src, Rect rect, {double marginRatio = 0.10}) {
+    final padX = rect.width * marginRatio;
+    final padY = rect.height * marginRatio;
+    final cropX = (rect.left - padX).clamp(0, src.width - 1).toInt();
+    final cropY = (rect.top - padY).clamp(0, src.height - 1).toInt();
+    final cropR = (rect.right + padX).clamp(cropX + 1, src.width).toInt();
+    final cropB = (rect.bottom + padY).clamp(cropY + 1, src.height).toInt();
+    return img.copyCrop(src, x: cropX, y: cropY, width: cropR - cropX, height: cropB - cropY);
+  }
+
+  static String _encodeCompactCropBase64(img.Image crop, {int maxSide = 160}) {
+    final thumb = (max(crop.width, crop.height) > maxSide)
+        ? (crop.width >= crop.height
+            ? img.copyResize(crop, width: maxSide, interpolation: img.Interpolation.linear)
+            : img.copyResize(crop, height: maxSide, interpolation: img.Interpolation.linear))
+        : crop;
+    final jpg = img.encodeJpg(thumb, quality: 82);
+    return 'data:image/jpeg;base64,${base64Encode(jpg)}';
+  }
+
+  /// Estimates focus sharpness (0..100) using fast Laplacian gradient variance on luminance.
+  static double computeLaplacianSharpness(img.Image crop) {
+    final sample = (crop.width > 64 || crop.height > 64)
+        ? img.copyResize(crop, width: 48, height: 48, interpolation: img.Interpolation.nearest)
+        : crop;
+    final w = sample.width;
+    final h = sample.height;
+    if (w < 3 || h < 3) return 50.0;
+
+    final lum = List<double>.filled(w * h, 0.0);
+    for (int y = 0; y < h; y++) {
+      for (int x = 0; x < w; x++) {
+        final p = sample.getPixel(x, y);
+        lum[y * w + x] = 0.299 * p.r + 0.587 * p.g + 0.114 * p.b;
+      }
+    }
+
+    double sum = 0.0;
+    double sumSq = 0.0;
+    int count = 0;
+    for (int y = 1; y < h - 1; y++) {
+      for (int x = 1; x < w - 1; x++) {
+        final idx = y * w + x;
+        final lap = -4.0 * lum[idx] + lum[idx - 1] + lum[idx + 1] + lum[idx - w] + lum[idx + w];
+        sum += lap;
+        sumSq += lap * lap;
+        count++;
+      }
+    }
+    if (count == 0) return 50.0;
+    final mean = sum / count;
+    final variance = max(0.0, (sumSq / count) - (mean * mean));
+    return (sqrt(variance) * 1.4).clamp(5.0, 99.0);
+  }
+
+  /// Computes max cosine score across a student's multi-template list (`templates` or `vec`).
+  static double _maxTemplateSim(
+    List<double> probeVec,
+    Map<String, dynamic> studentRow, {
+    bool useFallbackCosine = false,
+  }) {
+    final templates = studentRow['templates'] as List<List<double>>?;
+    if (templates != null && templates.isNotEmpty) {
+      double best = -1.0;
+      for (final t in templates) {
+        final sim = useFallbackCosine ? _cosineSimStatic(probeVec, t) : _dotNormalizedStatic(probeVec, t);
+        if (sim > best) best = sim;
+      }
+      return best.clamp(0.0, 1.0);
+    }
+    final single = studentRow['vec'] as List<double>;
+    final sim = useFallbackCosine ? _cosineSimStatic(probeVec, single) : _dotNormalizedStatic(probeVec, single);
+    return sim.clamp(0.0, 1.0);
+  }
+
+  /// Scores all probes against a multi-template gallery sorted descending per probe.
+  static List<List<({int galPos, double sim})>> scoreProbesAgainstGallery({
+    required List<PreEmbeddedProbe> probes,
+    required List<Map<String, dynamic>> gallery,
+    bool useFallbackCosine = false,
+  }) {
+    final perFaceScores = List<List<({int galPos, double sim})>>.generate(probes.length, (_) => []);
+    for (int f = 0; f < probes.length; f++) {
+      final probeVec = probes[f].embedding;
+      if (probeVec == null) continue;
+      for (int g = 0; g < gallery.length; g++) {
+        final sim = _maxTemplateSim(probeVec, gallery[g], useFallbackCosine: useFallbackCosine);
+        perFaceScores[f].add((galPos: g, sim: sim));
+      }
+      perFaceScores[f].sort((a, b) => b.sim.compareTo(a.sim));
+    }
+    return perFaceScores;
+  }
+
+  /// Global descending 1-to-1 identity assignment across multi-template student memories,
+  /// with optional Dual-Model score fusion when `secondaryGallery` & `secondaryEmbedding` exist.
+  static Map<int, OptimalFaceAssignment> assignFacesOptimal({
+    required List<PreEmbeddedProbe> probes,
+    required List<Map<String, dynamic>> gallery,
+    List<Map<String, dynamic>>? secondaryGallery,
+    List<List<double>>? globalNegativeVectors,
+    Map<String, List<List<double>>>? perStudentNegativeVectors,
+    double negativeExclusionThreshold = 0.78,
+    required double matchThreshold,
+    required double marginThreshold,
+    bool useFallbackCosine = false,
+  }) {
+    final results = <int, OptimalFaceAssignment>{};
+    if (probes.isEmpty || gallery.isEmpty) return results;
+
+    final Map<String, Map<String, dynamic>> secByStudent = {};
+    if (secondaryGallery != null) {
+      for (final row in secondaryGallery) {
+        secByStudent[row['student_id'] as String] = row;
+      }
+    }
+
+    final candidates = <({int facePos, int galPos, double sim})>[];
+    final perFaceScores = List<List<({int galPos, double sim})>>.generate(probes.length, (_) => []);
+
+    for (int f = 0; f < probes.length; f++) {
+      final probe = probes[f];
+      final probeVec = probe.embedding;
+      if (probeVec == null) continue;
+      final secVec = probe.secondaryEmbedding;
+
+      // Global negative exclusion check: reject known non-DB strangers immediately without matching
+      bool blockedGlobally = false;
+      if (globalNegativeVectors != null && globalNegativeVectors.isNotEmpty) {
+        for (final neg in globalNegativeVectors) {
+          final sim = useFallbackCosine ? _cosineSimStatic(probeVec, neg) : _dotNormalizedStatic(probeVec, neg);
+          if (sim >= negativeExclusionThreshold) {
+            blockedGlobally = true;
+            break;
+          }
+        }
+      }
+      if (blockedGlobally) {
+        results[f] = const OptimalFaceAssignment(
+          studentId: 'stranger_excluded',
+          rollNumber: 'UNKNOWN',
+          fullName: 'Stranger',
+          similarityScore: 0.0,
+          margin: 1.0,
+          isGranted: false,
+          isAmbiguous: false,
+          blockedAsStranger: true,
+        );
+        continue;
+      }
+
+      // First pass per-face across all students to discover independent ArcFace & SFace top-1 choices
+      final pSims = List<double>.filled(gallery.length, 0.0);
+      final sSims = List<double>.filled(gallery.length, -1.0);
+      final isStudentExcluded = List<bool>.filled(gallery.length, false);
+      int primaryTopIdx = -1;
+      double primaryTopVal = -1.0;
+      int secTopIdx = -1;
+      double secTopVal = -1.0;
+
+      for (int g = 0; g < gallery.length; g++) {
+        final row = gallery[g];
+        final sid = row['student_id'] as String;
+        final negList = perStudentNegativeVectors?[sid];
+        if (negList != null && negList.isNotEmpty) {
+          for (final neg in negList) {
+            final sim = useFallbackCosine ? _cosineSimStatic(probeVec, neg) : _dotNormalizedStatic(probeVec, neg);
+            if (sim >= negativeExclusionThreshold) {
+              isStudentExcluded[g] = true;
+              break;
+            }
+          }
+        }
+        if (isStudentExcluded[g]) continue;
+
+        final pSim = _maxTemplateSim(probeVec, row, useFallbackCosine: useFallbackCosine);
+        pSims[g] = pSim;
+        if (pSim > primaryTopVal) {
+          primaryTopVal = pSim;
+          primaryTopIdx = g;
+        }
+        if (secVec != null && secByStudent.isNotEmpty) {
+          final secRow = secByStudent[sid];
+          if (secRow != null) {
+            final sSim = _maxTemplateSim(secVec, secRow, useFallbackCosine: useFallbackCosine);
+            sSims[g] = sSim;
+            if (sSim > secTopVal) {
+              secTopVal = sSim;
+              secTopIdx = g;
+            }
           }
         }
       }
 
-      final double clampedSim = bestScore.clamp(0.0, 1.0);
-      final double margin = (secondScore > -1.0) ? max(0.0, clampedSim - secondScore) : 1.0;
-      final bool isGranted = bestStudent != null &&
-          clampedSim >= matchThreshold &&
-          margin >= (marginThreshold * 0.5);
+      final bool hasDualConsensus = (secVec != null &&
+          gallery.length >= 2 &&
+          primaryTopIdx != -1 &&
+          primaryTopIdx == secTopIdx &&
+          pSims[primaryTopIdx] >= 0.22 &&
+          sSims[primaryTopIdx] >= 0.28);
 
-      final roll = isGranted ? (bestStudent['roll_number'] as String) : 'UNKNOWN';
-      final name = isGranted ? (bestStudent['full_name'] as String) : 'Stranger';
-      final sid = isGranted ? (bestStudent['student_id'] as String) : 'stranger_$faceIdx';
-      final portraitB64 = isGranted ? (bestStudent['portrait_base64'] as String?) : null;
-      final dept = isGranted ? (bestStudent['department'] as String?) : null;
+      for (int g = 0; g < gallery.length; g++) {
+        if (isStudentExcluded[g]) {
+          perFaceScores[f].add((galPos: g, sim: 0.0));
+          continue;
+        }
+        final primarySim = pSims[g];
+        final secSim = sSims[g];
+        double effectiveSim = primarySim;
 
-      final faceBox = DemoFaceBox(
-        faceIndex: faceIdx,
-        box: [x1, y1, x2, y2],
-        detectionScore: 0.95,
-        qualityScore: 88.0,
-        qualityReason: ortSession != null
-            ? 'On-Device ONNXRuntime Neural Inference'
-            : 'On-Device Fallback Detector',
-        faceCropBase64: faceCropBase64,
-        status: isGranted ? 'MATCHED' : 'STRANGER',
-        attendanceGranted: isGranted,
+        if (secSim >= 0.0) {
+          if (hasDualConsensus && g == primaryTopIdx) {
+            final fused = 0.60 * primarySim + 0.40 * secSim;
+            effectiveSim = (fused + 0.11).clamp(0.0, 1.0);
+          } else {
+            final bool modelsAgree =
+                (primarySim >= 0.28 && secSim >= 0.28) || primarySim >= 0.55 || secSim >= 0.55;
+            effectiveSim = modelsAgree
+                ? (0.60 * primarySim + 0.40 * secSim).clamp(0.0, 1.0)
+                : (min(primarySim, secSim) * 0.85).clamp(0.0, 1.0);
+          }
+        }
+
+        perFaceScores[f].add((galPos: g, sim: effectiveSim));
+        candidates.add((facePos: f, galPos: g, sim: effectiveSim));
+      }
+      perFaceScores[f].sort((a, b) => b.sim.compareTo(a.sim));
+    }
+
+    candidates.sort((a, b) => b.sim.compareTo(a.sim));
+
+    final usedFaces = <int>{};
+    final usedStudents = <String>{};
+
+    // First pass: assign highest-confidence non-conflicting 1-to-1 pairs
+    for (final cand in candidates) {
+      if (cand.sim < matchThreshold) break;
+      if (usedFaces.contains(cand.facePos)) continue;
+      final gRow = gallery[cand.galPos];
+      final sid = gRow['student_id'] as String;
+      if (usedStudents.contains(sid)) continue;
+
+      final ranked = perFaceScores[cand.facePos];
+      double runnerUpSim = -1.0;
+      for (final r in ranked) {
+        if (r.galPos != cand.galPos) {
+          runnerUpSim = r.sim;
+          break;
+        }
+      }
+      final margin = (runnerUpSim > -1.0) ? max(0.0, cand.sim - runnerUpSim) : 1.0;
+      final isClearMargin = margin >= (marginThreshold * 0.5);
+
+      usedFaces.add(cand.facePos);
+      if (isClearMargin) {
+        usedStudents.add(sid);
+      }
+      results[cand.facePos] = OptimalFaceAssignment(
         studentId: sid,
-        rollNumber: roll,
-        fullName: name,
-        similarityScore: clampedSim,
+        rollNumber: gRow['roll_number'] as String,
+        fullName: gRow['full_name'] as String,
+        portraitBase64: gRow['portrait_base64'] as String?,
+        department: gRow['department'] as String?,
+        similarityScore: cand.sim,
         margin: margin,
-        referencePhotoBase64: portraitB64,
-        colorHex: isGranted ? '#10B981' : '#EF4444',
-        badgeLabel: isGranted ? 'MATCHED' : 'STRANGER',
-        faceWidthPx: rect.width.toInt(),
-        faceHeightPx: rect.height.toInt(),
+        isGranted: isClearMargin,
+        isAmbiguous: !isClearMargin,
       );
-
-      detectedFaces.add(faceBox);
-
-      if (isGranted && !matchedRolls.contains(roll)) {
-        matchedRolls.add(roll);
-        grantedStudents.add(
-          DemoStudentResult(
-            studentId: sid,
-            rollNumber: roll,
-            fullName: name,
-            attendanceGranted: true,
-            status: 'PRESENT',
-            similarityScore: clampedSim,
-            faceCropBase64: faceCropBase64,
-            referencePhotoBase64: portraitB64,
-            departmentCode: dept,
-          ),
-        );
-      }
-
-      faceIdx++;
     }
 
-    // Add remaining undetected students to Absent list
-    final List<DemoStudentResult> absentStudents = [];
-    for (final s in enrolledList) {
-      final roll = s['roll_number'] as String;
-      if (!matchedRolls.contains(roll)) {
-        absentStudents.add(
-          DemoStudentResult(
-            studentId: s['student_id'] as String,
-            rollNumber: roll,
-            fullName: s['full_name'] as String,
-            attendanceGranted: false,
-            status: 'ABSENT',
-            departmentCode: s['department'] as String?,
-            referencePhotoBase64: s['portrait_base64'] as String?,
-          ),
-        );
-      }
+    // Populate best similarity telemetry for unmatched faces
+    for (int f = 0; f < probes.length; f++) {
+      if (results.containsKey(f) || perFaceScores[f].isEmpty) continue;
+      final top = perFaceScores[f].first;
+      final second = perFaceScores[f].length > 1 ? perFaceScores[f][1].sim : -1.0;
+      final gRow = gallery[top.galPos];
+      results[f] = OptimalFaceAssignment(
+        studentId: gRow['student_id'] as String,
+        rollNumber: gRow['roll_number'] as String,
+        fullName: gRow['full_name'] as String,
+        portraitBase64: gRow['portrait_base64'] as String?,
+        department: gRow['department'] as String?,
+        similarityScore: top.sim,
+        margin: second > -1.0 ? max(0.0, top.sim - second) : 1.0,
+        isGranted: false,
+        isAmbiguous: false,
+      );
     }
 
-    final unknownCount = max(0, detectedFaces.length - grantedStudents.length);
-
-    debugPrint('[OnDeviceVisionService] Real-time detection complete: '
-        '${detectedFaces.length} detected, ${grantedStudents.length} present, ${absentStudents.length} absent.');
-
-    return DemoAnalysisResponse(
-      totalDetectedFaces: detectedFaces.length,
-      totalEnrolledStudents: totalEnrolled,
-      presentCount: grantedStudents.length,
-      absentCount: absentStudents.length,
-      unknownCount: unknownCount,
-      detectedFaces: detectedFaces,
-      attendanceGranted: grantedStudents,
-      attendanceNotGranted: absentStudents,
-      unidentifiedFaces: detectedFaces.where((f) => !f.attendanceGranted).toList(),
-      modelId: modelId,
-      modelName: resolveModelName(modelId),
-      embeddingDimension: (modelId == 'option_1' || modelId == 'ml_kit_v1') ? 512 : 128,
-    );
+    return results;
   }
 
   /// Aligns face to 112x112 and runs ONNXRuntime embedding extraction.
@@ -433,46 +1490,30 @@ class OnDeviceVisionService {
     required String modelId,
     required img.Image fullImage,
     required img.Image? bboxCrop,
-    required Face face,
+    required Face? face,
+    bool applyGammaBoost = false,
   }) {
     try {
       img.Image? face112;
       if (modelId == 'finetuned_v2') {
-        // Fine-tuned SFace expects bounding-box crop resized to 112x112
         if (bboxCrop != null) {
           face112 = img.copyResize(bboxCrop, width: 112, height: 112, interpolation: img.Interpolation.linear);
         }
       } else {
-        // Option 1 (MobileFaceNet) & Option 3 (OpenCV SFace) expect 5-point ArcFace affine alignment
-        face112 = _alignFace5Point(fullImage, face);
+        if (face != null) {
+          face112 = _alignFace5Point(fullImage, face);
+        }
         if (face112 == null && bboxCrop != null) {
           face112 = img.copyResize(bboxCrop, width: 112, height: 112, interpolation: img.Interpolation.linear);
         }
       }
 
       if (face112 == null) return null;
-
-      // Build NCHW [1, 3, 112, 112] float32 buffer
-      const int planeSize = 112 * 112;
-      final Float32List inputFloats = Float32List(3 * planeSize);
-      final bool normalizeZeroCenter = (modelId != 'option_3');
-
-      for (int y = 0; y < 112; y++) {
-        for (int x = 0; x < 112; x++) {
-          final p = face112.getPixel(x, y);
-          final idx = y * 112 + x;
-          if (normalizeZeroCenter) {
-            inputFloats[idx] = (p.r.toDouble() / 127.5) - 1.0;
-            inputFloats[planeSize + idx] = (p.g.toDouble() / 127.5) - 1.0;
-            inputFloats[2 * planeSize + idx] = (p.b.toDouble() / 127.5) - 1.0;
-          } else {
-            inputFloats[idx] = p.r.toDouble();
-            inputFloats[planeSize + idx] = p.g.toDouble();
-            inputFloats[2 * planeSize + idx] = p.b.toDouble();
-          }
-        }
+      if (applyGammaBoost) {
+        face112 = applyConditionalGammaBoost(face112);
       }
 
+      final inputFloats = buildOnnxInputFloats(face112, modelId);
       final inputName = session.inputNames.first;
       final inputTensor = OrtValueTensor.createTensorWithDataList(inputFloats, [1, 3, 112, 112]);
       final runOptions = OrtRunOptions();
@@ -490,13 +1531,79 @@ class OnDeviceVisionService {
         final rawList = outVal[0] is List
             ? (outVal[0] as List).map((v) => (v as num).toDouble()).toList()
             : outVal.map((v) => (v as num).toDouble()).toList();
-        return _l2Normalize(rawList);
+        return l2Normalize(rawList);
       }
       return null;
     } catch (e) {
       debugPrint('[OnDeviceVisionService] ONNX inference error: $e');
       return null;
     }
+  }
+
+  /// Computes fast mean BT.601 luminance (0..255) on a crop to route conditional low-light enhancement.
+  static double computeMeanLuminance(img.Image crop) {
+    final sample = (crop.width > 48 || crop.height > 48)
+        ? img.copyResize(crop, width: 32, height: 32, interpolation: img.Interpolation.nearest)
+        : crop;
+    final total = sample.width * sample.height;
+    if (total == 0) return 128.0;
+    double sum = 0.0;
+    for (int y = 0; y < sample.height; y++) {
+      for (int x = 0; x < sample.width; x++) {
+        final p = sample.getPixel(x, y);
+        sum += 0.299 * p.r + 0.587 * p.g + 0.114 * p.b;
+      }
+    }
+    return sum / total;
+  }
+
+  /// Applies mild gamma lift (gamma=0.65) on an underexposed aligned face crop without mutating the source image.
+  static img.Image applyConditionalGammaBoost(img.Image src, {double gamma = 0.65}) {
+    final lut = List<int>.generate(
+      256,
+      (i) => (pow(i / 255.0, gamma) * 255.0).round().clamp(0, 255),
+      growable: false,
+    );
+    final out = img.Image(width: src.width, height: src.height);
+    for (int y = 0; y < src.height; y++) {
+      for (int x = 0; x < src.width; x++) {
+        final p = src.getPixel(x, y);
+        out.setPixelRgb(
+          x,
+          y,
+          lut[p.r.toInt().clamp(0, 255)],
+          lut[p.g.toInt().clamp(0, 255)],
+          lut[p.b.toInt().clamp(0, 255)],
+        );
+      }
+    }
+    return out;
+  }
+
+  /// Builds NCHW [1, 3, 112, 112] float32 buffer matching exact backend adapter preprocessing:
+  /// - option_1 / ml_kit_v1 / finetuned_v2: RGB normalized to [-1.0, 1.0] via (c / 127.5) - 1.0
+  /// - option_3 (OpenCV SFace): BGR raw [0.0, 255.0] matching cv2.FaceRecognizerSF
+  static Float32List buildOnnxInputFloats(img.Image face112, String modelId) {
+    const int planeSize = 112 * 112;
+    final Float32List inputFloats = Float32List(3 * planeSize);
+    final bool isOpenCvBgrRaw = (modelId == 'option_3');
+
+    for (int y = 0; y < 112; y++) {
+      for (int x = 0; x < 112; x++) {
+        final p = face112.getPixel(x, y);
+        final idx = y * 112 + x;
+        if (isOpenCvBgrRaw) {
+          inputFloats[idx] = p.b.toDouble();
+          inputFloats[planeSize + idx] = p.g.toDouble();
+          inputFloats[2 * planeSize + idx] = p.r.toDouble();
+        } else {
+          inputFloats[idx] = (p.r.toDouble() / 127.5) - 1.0;
+          inputFloats[planeSize + idx] = (p.g.toDouble() / 127.5) - 1.0;
+          inputFloats[2 * planeSize + idx] = (p.b.toDouble() / 127.5) - 1.0;
+        }
+      }
+    }
+    return inputFloats;
   }
 
   /// Computes a 4-DOF 2D Similarity Transform from ML Kit landmarks to standard
@@ -606,7 +1713,7 @@ class OnDeviceVisionService {
     return out;
   }
 
-  List<double> _l2Normalize(List<double> vec) {
+  static List<double> l2Normalize(List<double> vec) {
     double sumSq = 0.0;
     for (final v in vec) {
       sumSq += v * v;
@@ -616,7 +1723,7 @@ class OnDeviceVisionService {
     return vec.map((v) => v / norm).toList();
   }
 
-  double _dotNormalized(List<double> a, List<double> b) {
+  static double _dotNormalizedStatic(List<double> a, List<double> b) {
     if (a.length != b.length) return -1.0;
     double dot = 0.0;
     for (int i = 0; i < a.length; i++) {
@@ -652,7 +1759,7 @@ class OnDeviceVisionService {
     return vec;
   }
 
-  double _cosineSim(List<double> a, List<double> b) {
+  static double _cosineSimStatic(List<double> a, List<double> b) {
     if (a.length != b.length || a.isEmpty) return 0.0;
     double dot = 0.0;
     for (int i = 0; i < a.length; i++) {
