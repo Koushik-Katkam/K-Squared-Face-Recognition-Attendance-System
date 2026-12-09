@@ -8,7 +8,7 @@
 
 * **Status Convention:** `[x]` Verified & Implemented · `[~]` In progress / Planned · `[N/A]` Not Applicable (with rationale)
 * **Overall Readiness Rating:** **Software & CI Verified on `main` (`89d1476`) — Live Campus Rollout & Physical Device Sign-off Pending**
-* **Audit Version:** V9 (`main`, PR #51)
+* **Audit Version:** Canonical Release (`main`, PR #51)
 * **Date of Verification:** December 2026
 
 ```text

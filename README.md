@@ -4,7 +4,7 @@
 [![CD Pipeline](https://img.shields.io/badge/CD%20Deployment-GHCR%20%2B%20Signed%20APK-3b82f6.svg?logo=github-actions&logoColor=white)](.github/workflows/deploy.yml)
 [![Security Audit](https://img.shields.io/badge/Security%20Audit-CI%20%2B%20Weekly-8b5cf6.svg?logo=github&logoColor=white)](.github/workflows/security.yml)
 [![Official Wiki](https://img.shields.io/badge/Official%20Wiki-Documentation%20Mirror-blueviolet.svg?logo=github&logoColor=white)](wiki/Home.md)
-[![Architecture Version](https://img.shields.io/badge/Architecture-K%C2%B2_FRS_V9-0f172a.svg)](docs/CONTRACT_ARCHITECTURE.md)
+[![Architecture Version](https://img.shields.io/badge/Architecture-K%C2%B2_FRS_Canonical-0f172a.svg)](docs/CONTRACT_ARCHITECTURE.md)
 [![ADRs](https://img.shields.io/badge/ADRs-5%20Accepted-0284c7.svg)](docs/adr/)
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)](backend/)
 [![Flutter](https://img.shields.io/badge/Flutter-3.47-02569B?logo=flutter&logoColor=white)](apps/teacher_mobile/)
@@ -32,7 +32,7 @@ Complete institutional architecture specs live in [`wiki/`](wiki/Home.md):
 | **REST API Reference** | OpenAPI 3.1 endpoint catalog (108 routes), envelopes, DTOs. | [API-Reference.md](wiki/API-Reference.md) |
 | **Security, Privacy & Governance** | `RECEIPT_SIGNING_KEY`, RLS, MFA, SQLCipher v10, Cloudinary & DPDP governance. | [Security-Privacy-and-Governance.md](wiki/Security-Privacy-and-Governance.md) |
 | **Operations & Deployment** | Docker Compose production stack, Alembic migrations, backup & restore drills. | [Operations-and-Deployment.md](wiki/Operations-and-Deployment.md) |
-| **Roadmap & Project Status** | Quality gate verification matrix, test coverage, V9 sprint status. | [Roadmap-and-Project-Status.md](wiki/Roadmap-and-Project-Status.md) |
+| **Roadmap & Project Status** | Quality gate verification matrix, test coverage, and institutional milestones. | [Roadmap-and-Project-Status.md](wiki/Roadmap-and-Project-Status.md) |
 
 ---
 
@@ -46,7 +46,7 @@ Complete institutional architecture specs live in [`wiki/`](wiki/Home.md):
 * **[K²-UFIN Model Research](research/k2_ufin/README.md)**: Independent Stage A/B training, open-set calibration, and CPU roster retrieval benchmark tools.
 * **[Production Operations Runbook](docs/OPERATIONS_RUNBOOK.md)**: RPO/RTO targets, encrypted PostgreSQL backup/restore drills, manual overrides, and incident SLA matrix.
 * **[Production Deployment Guide](docs/DEPLOYMENT_GUIDE.md)**: GitHub Actions secrets, `docker-compose.prod.yml` environment variables, and rollout checks.
-* **[Master Engineering Checklist](docs/MASTER_ENGINEERING_CHECKLIST.md)** & **[V9 Sprint Evidence](docs/audit/remediation/V9_FULL_SPRINT_EVIDENCE.md)**: Engineering inventory and verified test/quality-gate ledger.
+* **[Master Engineering Checklist](docs/MASTER_ENGINEERING_CHECKLIST.md)** & **[Release Sprint Evidence](docs/audit/remediation/V9_FULL_SPRINT_EVIDENCE.md)**: Engineering inventory and verified test/quality-gate ledger.
 * **[Architecture Decision Records (ADRs)](docs/adr/)**: Formal ADRs covering denominator arithmetic, roster freezing, ONNX pipelines, human review, and HMAC receipts.
 
 ---

@@ -4,13 +4,13 @@ This document summarizes the verified engineering state of K² FRS on `main` (`8
 
 ---
 
-## Current Operational Status (V9 on `main`)
+## Current Operational Status (`main`)
 
-Software implementation, cross-language contract parity, V9 Dependabot dependency updates, Dual Fusion AI offline inference, SQLCipher v10 storage, and multi-tier CI workflows (including GitHub Actions, SonarCloud, Snyk, Socket, and Vercel) are merged on `main`. External live deployment secrets, physical classroom evaluation (`heldout_kucet` + consented cohort), and physical Android device testing remain outside automated CI:
+Software implementation, cross-language contract parity, dependency upgrades, Dual Fusion AI offline inference, SQLCipher v10 storage, and multi-tier CI workflows (GitHub Actions, SonarCloud, Snyk, Socket, and Vercel) are merged on `main`. External live deployment secrets, physical classroom evaluation (`heldout_kucet` + consented cohort), and physical Android device testing remain outside automated CI:
 
-- **V9 Sprint & Verification Ledger:** [`docs/audit/remediation/V9_FULL_SPRINT_EVIDENCE.md`](../docs/audit/remediation/V9_FULL_SPRINT_EVIDENCE.md)
+- **Sprint & Verification Ledger:** [`docs/audit/remediation/V9_FULL_SPRINT_EVIDENCE.md`](../docs/audit/remediation/V9_FULL_SPRINT_EVIDENCE.md)
 - **Production Acceptance Checklist:** [`docs/audit/16_PRODUCTION_ACCEPTANCE_CHECKLIST.md`](../docs/audit/16_PRODUCTION_ACCEPTANCE_CHECKLIST.md)
-- **V8 Baseline Manifest (Historical Pending Sign-Off):** [`reports/evidence/v8_release_manifest.yaml`](../reports/evidence/v8_release_manifest.yaml)
+- **Baseline Release Manifest (Historical Pending Sign-Off):** [`reports/evidence/v8_release_manifest.yaml`](../reports/evidence/v8_release_manifest.yaml)
 
 ---
 

@@ -10,8 +10,8 @@ Security updates and patches are actively applied to the following release lines
 
 | Version | Supported | Status |
 | :--- | :--- | :--- |
-| **V9 (`main`)** | Yes | Active Primary Support |
-| < V8 | No | End of Life / Superseded |
+| **2.x (`main`)** | Yes | Active Primary Support |
+| < 2.0.0 | No | End of Life / Superseded |
 
 ---
 

@@ -43,13 +43,13 @@ flowchart LR
 | **[REST API Reference](API-Reference)** | OpenAPI 3.1 contract catalog (108 endpoints), envelopes, error codes, and correction/governance routes. |
 | **[Security, Privacy & Governance](Security-Privacy-and-Governance)** | `FORCE ROW LEVEL SECURITY`, privileged MFA, `RECEIPT_SIGNING_KEY`, Cloudinary/local sovereignty, DPDP deletion queue. |
 | **[Operations & Deployment](Operations-and-Deployment)** | Production Compose topology, Alembic migrations, encrypted backup/restore drills, and verification suite. |
-| **[Roadmap & Project Status](Roadmap-and-Project-Status)** | V9 sprint status (`main`), external pilot boundaries, and live operational prerequisites. |
+| **[Roadmap & Project Status](Roadmap-and-Project-Status)** | Release verification status (`main`), external pilot boundaries, and live operational prerequisites. |
 
 ---
 
 ## Project Status At A Glance
 
-* **Current Baseline:** V9 (`main`, including Dependabot dependency upgrades, security/parity hardening, Dual Fusion AI, and CodeRabbit fixes)
+* **Current Baseline:** Canonical `main` release (Dependabot dependency upgrades, security/parity hardening, Dual Fusion AI, and CodeRabbit fixes)
 * **Backend Control Plane & Tests:** FastAPI `0.162.5` (lock) / `0.165.1` (`requirements.txt`), sync SQLAlchemy `2.0.55`; `276 passed, 41 skipped` locally (`-m "not playwright"` without external Postgres), `16` Playwright E2E tests in `tests/test_playwright_admin_console.py`, and `97 passed` in `scripts/tests/`.
 * **Database Schema:** PostgreSQL 16 (with `FORCE ROW LEVEL SECURITY` in production Compose) managing **41 tables** across **30 Alembic migrations** (`3a42e90c6daf`..`k2v9_report_audit`); normalized embeddings stored as JSON arrays in `enrollment_profiles.vector_data`.
 * **Computer Vision Inference:** Backend worker uses OpenCV Zoo **YuNet** + **SFace 128-D** (with optional fine-tuned SFace `kucet_frs_sface_finetuned.onnx`, `STRICT_INFERENCE=1` fail-closed); Teacher Mobile uses Google ML Kit + ONNXRuntime **Dual Fusion AI (`fusion_dual`: MobileFaceNet 512-D + SFace 128-D)**, SQLCipher v10 pose memory, and negative exclusions.

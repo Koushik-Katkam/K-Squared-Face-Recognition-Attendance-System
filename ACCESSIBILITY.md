@@ -85,4 +85,4 @@ We aim to acknowledge feedback within **48 hours** and provide a resolution or w
 
 ---
 
-*This statement was created on November 4, 2026, and updated on December 9, 2026 alongside the V9 release on `main`.*
+*This statement was created on November 4, 2026, and updated on December 9, 2026 alongside the `main` release.*
