@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     K2 FRS Canonical Local Quality Gates Runner (Gates 1-7).
 .DESCRIPTION
