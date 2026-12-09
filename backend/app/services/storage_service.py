@@ -83,8 +83,8 @@ class CloudinaryStorageService:
     _configured: bool = False
 
     @classmethod
-    def _ensure_configured(cls) -> bool:
-        if settings.IMAGE_STORAGE_PROVIDER != "cloudinary":
+    def _ensure_configured(cls, *, allow_remote_cleanup: bool = False) -> bool:
+        if settings.IMAGE_STORAGE_PROVIDER != "cloudinary" and not allow_remote_cleanup:
             return False
         if cls._configured:
             return True
@@ -234,7 +234,7 @@ class CloudinaryStorageService:
             return False
 
         is_remote = public_id_or_path.startswith("http://") or public_id_or_path.startswith("https://")
-        configured = cls._ensure_configured()
+        configured = cls._ensure_configured(allow_remote_cleanup=is_remote)
         if is_remote and not configured:
             return False
         if configured and (is_remote or not os.path.isabs(public_id_or_path)):

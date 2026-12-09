@@ -52,7 +52,7 @@ def _create_finalized_session(
     sess = AttendanceSession(
         offering_id=offering_id,
         faculty_id=faculty_id,
-        session_date=date.today(),
+        session_date=settings.campus_today(),
         state=SessionState.IN_REVIEW,
         planned_units=1,
     )
@@ -124,7 +124,7 @@ def test_late_enrolled_student_and_excused_parity_across_student_faculty_csv_xls
             student_id=s4.id,
             offering_id=offering.id,
             status=EnrollmentStatus.ACTIVE,
-            effective_start=date.today(),
+            effective_start=settings.campus_today(),
         )
     )
     db_session.flush()
@@ -324,3 +324,82 @@ def test_campus_timezone_config_validation():
     assert cfg.campus_today() is not None
     with pytest.raises(ValidationError):
         Settings(CAMPUS_TIMEZONE="Invalid/Campus_Zone")
+
+
+def test_legacy_receipt_verification_and_remote_cleanup_in_local_mode(db_session: Session, seed_data, tmp_path, monkeypatch):
+    import hashlib
+    import hmac
+    import json
+    from unittest.mock import patch
+    from app.domain.models.audit import AuditEvent
+    from app.domain.enums import AuditAction
+
+    offering = seed_data["offering"]
+    faculty = seed_data["faculty"]
+    fac_user = seed_data["faculty_user"]
+    s1, s2, s3 = seed_data["students"]
+
+    monkeypatch.setattr(settings, "RECEIPT_SIGNING_KEY", SecretStr(""))
+    sess, receipt = _create_finalized_session(
+        db_session,
+        offering.id,
+        faculty.id,
+        fac_user.id,
+        {
+            s1.id: AttendanceStatus.PRESENT_CONFIRMED,
+            s2.id: AttendanceStatus.ABSENT_CONFIRMED,
+            s3.id: AttendanceStatus.ABSENT_CONFIRMED,
+        },
+        "legacy-hmac",
+    )
+
+    # Simulate historical receipt signed directly with raw SECRET_KEY
+    legacy_payload = CommitService.compute_receipt_payload(
+        session_id=sess.id,
+        idempotency_key=receipt.idempotency_key,
+        user_id=receipt.committed_by_user_id,
+        total_conducted=receipt.total_conducted_units,
+        total_present=receipt.total_present_records,
+        total_absent=receipt.total_absent_records,
+        committed_at=receipt.committed_at,
+        receipt_version=receipt.receipt_version or 1,
+        parent_receipt_id=receipt.parent_receipt_id,
+    )
+    receipt.receipt_hash = hmac.new(
+        settings.SECRET_KEY.encode("utf-8"),
+        json.dumps(legacy_payload, sort_keys=True).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    db_session.flush()
+    assert CommitService.verify_session_receipt(db_session, sess.id, fac_user).is_valid is True
+
+    # Appending a conflicting digest audit event for the same receipt must fail verification
+    db_session.add(
+        AuditEvent(
+            session_id=sess.id,
+            actor_id=fac_user.id,
+            action=AuditAction.ATTENDANCE_COMMITTED,
+            reason="Forged digest attempt",
+            before_state={},
+            after_state={"receipt_hash": receipt.receipt_hash, "decisions_digest": "0" * 64},
+            correlation_id="forged-digest",
+        )
+    )
+    db_session.flush()
+    assert CommitService.verify_session_receipt(db_session, sess.id, fac_user).ledger_records_matched is False
+
+    # Deleting remote Cloudinary URL still works even when IMAGE_STORAGE_PROVIDER='local'
+    monkeypatch.setattr(settings, "IMAGE_STORAGE_PROVIDER", "local")
+    monkeypatch.setattr(settings, "STORAGE_DIR", str(tmp_path))
+    monkeypatch.setattr(settings, "CLOUDINARY_CLOUD_NAME", "demo-cloud")
+    monkeypatch.setattr(settings, "CLOUDINARY_API_KEY", "demo-key")
+    monkeypatch.setattr(settings, "CLOUDINARY_API_SECRET", "demo-secret")
+    monkeypatch.setattr(CloudinaryStorageService, "_configured", False)
+    with patch("app.services.storage_service.cloudinary.uploader.destroy", return_value={"result": "ok"}) as mock_destroy:
+        assert (
+            CloudinaryStorageService.delete_image(
+                "https://res.cloudinary.com/demo-cloud/image/authenticated/s--sig--/v1/k2_frs/enrollments/portrait_abc.jpg"
+            )
+            is True
+        )
+        assert mock_destroy.called

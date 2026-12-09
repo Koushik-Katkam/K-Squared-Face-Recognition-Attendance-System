@@ -814,8 +814,11 @@ class LocalDatabaseService {
     }
   }
 
+  /// Returns true when the standalone encrypted database can be opened cleanly.
+  Future<bool> hasStandaloneStorage() async => (await _ensureStandaloneDb()) != null;
+
   /// Imports a serialized offline gallery bundle into encrypted SQLCipher tables
-  /// and removes plaintext staging files immediately after commit.
+  /// and removes plaintext staging files only after a non-empty commit.
   Future<int> syncBootstrapBundleIfPresent({
     Database? databaseOverride,
     List<String>? candidatePaths,
@@ -827,23 +830,30 @@ class LocalDatabaseService {
       for (final filePath in paths) {
         final file = File(filePath);
         if (!file.existsSync()) continue;
-        final raw = await file.readAsString();
-        if (raw.trim().isEmpty) continue;
-        final decoded = jsonDecode(raw) as Map<String, dynamic>;
-        final importedCount = await importStandaloneGalleryBundle(
-          decoded,
-          databaseOverride: databaseOverride,
-        );
         try {
-          if (file.existsSync()) await file.delete();
-        } catch (delErr) {
-          debugPrint('[LocalDatabaseService] Could not remove staging file $filePath: $delErr');
+          final raw = await file.readAsString();
+          if (raw.trim().isEmpty) continue;
+          final decoded = jsonDecode(raw) as Map<String, dynamic>;
+          final importedCount = await importStandaloneGalleryBundle(
+            decoded,
+            databaseOverride: databaseOverride,
+          );
+          if (importedCount <= 0) {
+            debugPrint('[LocalDatabaseService] Rejected empty or invalid bootstrap bundle at $filePath; keeping file.');
+            continue;
+          }
+          try {
+            if (file.existsSync()) await file.delete();
+          } catch (delErr) {
+            debugPrint('[LocalDatabaseService] Could not remove staging file $filePath: $delErr');
+          }
+          debugPrint('[LocalDatabaseService] Imported $importedCount PostgreSQL students into SQLCipher from $filePath.');
+          return importedCount;
+        } catch (fileErr) {
+          debugPrint('[LocalDatabaseService] Skipping malformed staging file $filePath: $fileErr');
+          continue;
         }
-        debugPrint('[LocalDatabaseService] Imported $importedCount PostgreSQL students into SQLCipher from $filePath.');
-        return importedCount;
       }
-    } catch (e) {
-      debugPrint('[LocalDatabaseService] Bootstrap gallery sync error: $e');
     } finally {
       _isSyncingBootstrap = false;
     }
@@ -878,6 +888,37 @@ class LocalDatabaseService {
         final dept = (rawStudent['department'] as String? ?? 'ALL').trim();
         final year = (rawStudent['academic_year']?.toString() ?? 'ALL').trim();
         final portrait = rawStudent['portrait_base64'] as String?;
+
+        // Reconcile any existing identity sharing this roll number before replacing
+        // so embeddings, adaptive templates, and exclusion rules are never orphaned.
+        final existingByRoll = await txn.query(
+          'standalone_students',
+          columns: ['student_id'],
+          where: 'roll_number = ?',
+          whereArgs: [roll],
+          limit: 1,
+        );
+        if (existingByRoll.isNotEmpty) {
+          final oldSid = existingByRoll.first['student_id'] as String;
+          if (oldSid != sid) {
+            await txn.rawUpdate(
+              'UPDATE OR IGNORE standalone_embeddings SET student_id = ? WHERE student_id = ?',
+              [sid, oldSid],
+            );
+            await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [oldSid]);
+            await txn.rawUpdate(
+              'UPDATE OR IGNORE standalone_template_bank SET student_id = ? WHERE student_id = ?',
+              [sid, oldSid],
+            );
+            await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [oldSid]);
+            await txn.rawUpdate(
+              'UPDATE OR IGNORE standalone_negative_exclusions SET student_id = ? WHERE student_id = ?',
+              [sid, oldSid],
+            );
+            await txn.delete('standalone_negative_exclusions', where: 'student_id = ?', whereArgs: [oldSid]);
+            await txn.delete('standalone_students', where: 'student_id = ?', whereArgs: [oldSid]);
+          }
+        }
 
         await txn.insert(
           'standalone_students',
@@ -966,7 +1007,14 @@ class LocalDatabaseService {
       );
 
       for (final entry in embeddingsByNamespace.entries) {
-        if (existing.isEmpty) {
+        final existingPrimary = await txn.query(
+          'standalone_embeddings',
+          columns: ['namespace'],
+          where: 'student_id = ? AND namespace = ?',
+          whereArgs: [studentId, entry.key],
+          limit: 1,
+        );
+        if (existingPrimary.isEmpty) {
           await txn.insert(
             'standalone_embeddings',
             {
@@ -978,7 +1026,7 @@ class LocalDatabaseService {
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
         } else {
-          // Preserve existing primary template and append new angle/lighting pose
+          // Preserve existing primary template for this namespace and append new pose
           await txn.insert(
             'standalone_template_bank',
             {
@@ -1062,9 +1110,37 @@ class LocalDatabaseService {
   }
 
   /// Counts locally enrolled identities having an embedding in the given namespace.
-  Future<int> countStandaloneEnrolledStudents({required String namespace}) async {
-    final rows = await loadStandaloneEmbeddings(namespace: namespace);
-    return rows.length;
+  Future<int> countStandaloneEnrolledStudents({
+    required String namespace,
+    String? department,
+    String? academicYear,
+  }) async {
+    final database = await _ensureStandaloneDb();
+    if (database == null) return 0;
+
+    final whereClauses = <String>['se.namespace = ?'];
+    final args = <dynamic>[namespace];
+    if (department != null && department.isNotEmpty && department != 'ALL') {
+      whereClauses.add("(ss.department = ? OR ss.department = 'ALL')");
+      args.add(department);
+    }
+    if (academicYear != null && academicYear.isNotEmpty && academicYear != 'ALL') {
+      whereClauses.add("(ss.academic_year = ? OR ss.academic_year = 'ALL')");
+      args.add(academicYear);
+    }
+
+    return Sqflite.firstIntValue(
+          await database.rawQuery(
+            '''
+            SELECT COUNT(DISTINCT ss.student_id)
+            FROM standalone_students ss
+            JOIN standalone_embeddings se ON se.student_id = ss.student_id
+            WHERE ${whereClauses.join(' AND ')}
+            ''',
+            args,
+          ),
+        ) ??
+        0;
   }
 
   /// Loads all learned multi-template prototypes for the given namespace.
@@ -1139,9 +1215,12 @@ class LocalDatabaseService {
     }
 
     await database.transaction((txn) async {
-      if (bankRows.length >= maxTemplatesPerStudent) {
-        final evictId = bankRows.first['template_id'] as String;
-        await txn.delete('standalone_template_bank', where: 'template_id = ?', whereArgs: [evictId]);
+      final excessCount = bankRows.length - maxTemplatesPerStudent + 1;
+      if (excessCount > 0) {
+        for (int i = 0; i < excessCount && i < bankRows.length; i++) {
+          final evictId = bankRows[i]['template_id'] as String;
+          await txn.delete('standalone_template_bank', where: 'template_id = ?', whereArgs: [evictId]);
+        }
       }
       await txn.insert(
         'standalone_template_bank',
@@ -1194,14 +1273,17 @@ class LocalDatabaseService {
 
   /// Records a teacher-verified false match or non-DB stranger exclusion vector in SQLCipher.
   /// Prunes any colliding adaptive pose templates if correcting a specific student mismatch.
-  Future<bool> recordNegativeExclusion({
+  /// Returns `true` when newly saved, `false` when already covered by an existing rule,
+  /// and `null` when encrypted storage is unavailable.
+  Future<bool?> recordNegativeExclusion({
     required String scopeStudentId,
     required String namespace,
     required List<double> vector,
     String? label,
   }) async {
     final database = await _ensureStandaloneDb();
-    if (database == null || vector.isEmpty) return false;
+    if (database == null) return null;
+    if (vector.isEmpty) return false;
 
     final existingRows = await database.query(
       'standalone_negative_exclusions',
@@ -1295,31 +1377,36 @@ class LocalDatabaseService {
     return (global: global, perStudent: perStudent);
   }
 
-  /// Clears stored negative exclusion rules.
-  Future<void> clearNegativeExclusions() async {
+  /// Clears stored negative exclusion rules. Returns `false` if storage is unavailable.
+  Future<bool> clearNegativeExclusions() async {
     final database = await _ensureStandaloneDb();
-    if (database == null) return;
+    if (database == null) return false;
     await database.delete('standalone_negative_exclusions');
     _standaloneRevision++;
+    return true;
   }
 
   /// Clears adaptively learned templates while keeping enrolled primary portraits intact.
-  Future<void> clearAdaptiveTemplates() async {
+  Future<bool> clearAdaptiveTemplates() async {
     final database = await _ensureStandaloneDb();
-    if (database == null) return;
+    if (database == null) return false;
     await database.delete('standalone_template_bank');
     _standaloneRevision++;
+    return true;
   }
 
-  /// Removes a standalone local student identity and its cached embeddings.
-  Future<void> deleteStandaloneIdentity(String studentId) async {
+  /// Removes a standalone local student identity, embeddings, and student-scoped exclusions.
+  /// Preserves globalStrangerScope exclusion rules. Returns `false` if storage is unavailable.
+  Future<bool> deleteStandaloneIdentity(String studentId) async {
     final database = await _ensureStandaloneDb();
-    if (database == null) return;
+    if (database == null) return false;
     await database.transaction((txn) async {
       await txn.delete('standalone_template_bank', where: 'student_id = ?', whereArgs: [studentId]);
       await txn.delete('standalone_embeddings', where: 'student_id = ?', whereArgs: [studentId]);
+      await txn.delete('standalone_negative_exclusions', where: 'student_id = ?', whereArgs: [studentId]);
       await txn.delete('standalone_students', where: 'student_id = ?', whereArgs: [studentId]);
     });
     _standaloneRevision++;
+    return true;
   }
 }

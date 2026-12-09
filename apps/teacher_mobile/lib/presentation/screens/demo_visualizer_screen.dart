@@ -85,8 +85,13 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     },
   ];
 
-  Map<String, String> get _currentModelOption =>
-      _modelOptions.firstWhere((m) => m['id'] == _selectedModel, orElse: () => _modelOptions[0]);
+  List<Map<String, String>> get _visibleModelOptions =>
+      _preferOnDevice ? _modelOptions : _modelOptions.where((m) => m['id'] != 'fusion_dual').toList();
+
+  Map<String, String> get _currentModelOption => _visibleModelOptions.firstWhere(
+        (m) => m['id'] == _selectedModel,
+        orElse: () => _visibleModelOptions.first,
+      );
 
   @override
   void initState() {
@@ -116,10 +121,14 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     });
 
     if (!_preferOnDevice) {
+      if (_selectedModel == 'fusion_dual') {
+        _selectedModel = 'option_1';
+        _matchThreshold = _defaultThresholdFor('option_1');
+      }
       try {
         final res = await ref.read(apiProvider).getDemoModels();
         final activeId = res['active_model_id'] as String?;
-        if (activeId != null && _modelOptions.any((m) => m['id'] == activeId)) {
+        if (activeId != null && _visibleModelOptions.any((m) => m['id'] == activeId)) {
           if (mounted) {
             setState(() {
               _selectedModel = activeId;
@@ -215,7 +224,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                   ],
                 ),
                 const SizedBox(height: 16),
-                ..._modelOptions.map((opt) {
+                ..._visibleModelOptions.map((opt) {
                   final isSelected = _selectedModel == opt['id'];
                   return Padding(
                     padding: const EdgeInsets.only(bottom: 10),
@@ -376,7 +385,11 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
 
     try {
       final ns = OnDeviceVisionService.resolveNamespace(_selectedModel);
-      final localCount = await _localDb.countStandaloneEnrolledStudents(namespace: ns);
+      final localCount = await _localDb.countStandaloneEnrolledStudents(
+        namespace: ns,
+        department: _selectedDepartment,
+        academicYear: _selectedYear,
+      );
       final stats = await _localDb.getStandaloneLearningStats(namespace: ns);
       if (mounted) {
         setState(() {
@@ -528,6 +541,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   Future<void> _analyzeFrame(SweepFrame frame, {int? generation}) async {
     if (!_preferOnDevice) {
       try {
+        final remoteModelId = _selectedModel == 'fusion_dual' ? 'option_1' : _selectedModel;
         final result = await ref.read(apiProvider).analyzeDemoImage(
           imageBytes: frame.bytes,
           filename: frame.name,
@@ -537,7 +551,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           departmentCode: _selectedDepartment,
           academicYear: _selectedYear,
           cohortMode: _selectedPoolMode,
-          modelId: _selectedModel,
+          modelId: remoteModelId,
         );
 
         if (mounted && (generation == null || generation == _analysisRequestGeneration)) {
@@ -562,6 +576,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         modelId: _selectedModel,
         matchThreshold: _matchThreshold,
         marginThreshold: _marginThreshold,
+        blurThreshold: _blurThreshold,
         departmentCode: _selectedDepartment,
         academicYear: _selectedYear,
       );
@@ -591,13 +606,18 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
   }
 
   void _toggleExecutionMode() {
+    final gen = ++_analysisRequestGeneration;
     setState(() {
       _preferOnDevice = !_preferOnDevice;
       _inferenceEngineLabel = _preferOnDevice ? 'On-Device AI' : 'Remote Auto';
+      if (!_preferOnDevice && _selectedModel == 'fusion_dual') {
+        _selectedModel = 'option_1';
+        _matchThreshold = _defaultThresholdFor('option_1');
+      }
     });
     _loadEnrolledGalleryCount();
     if (_sweepFrames.isNotEmpty) {
-      _reanalyzeAllFrames();
+      _reanalyzeAllFrames(generation: gen);
     }
   }
 
@@ -855,18 +875,28 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
             label: currentPredictedLabel,
             activeModelId: _selectedModel,
           );
+          final switchedToOffline = !_preferOnDevice;
+          if (switchedToOffline && mounted) {
+            setState(() {
+              _preferOnDevice = true;
+              _inferenceEngineLabel = 'On-Device AI';
+            });
+          }
           await _loadEnrolledGalleryCount();
           if (_sweepFrames.isNotEmpty) {
-            await _reanalyzeAllFrames();
+            final gen = ++_analysisRequestGeneration;
+            await _reanalyzeAllFrames(generation: gen);
           }
           if (mounted) {
+            final ruleText = saved > 0
+                ? (action == 'non_db_stranger'
+                    ? 'Marked as Non-Database Stranger ($saved exclusion rule saved offline).'
+                    : 'Blocked false match against $currentPredictedLabel ($saved rule saved offline).')
+                : 'Already covered by an existing offline exclusion rule.';
+            final modeNote = switchedToOffline ? ' Switched to On-Device AI to apply it.' : '';
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
-                content: Text(
-                  action == 'non_db_stranger'
-                      ? 'Marked as Non-Database Stranger ($saved exclusion rule saved offline).'
-                      : 'Blocked false match against $currentPredictedLabel ($saved rule saved offline).',
-                ),
+                content: Text('$ruleText$modeNote'),
                 backgroundColor: Colors.orange.shade800,
               ),
             );
@@ -933,6 +963,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
     }
 
     XFile? picked;
+    Uint8List? refBytes;
     try {
       picked = await _picker.pickImage(
         source: source,
@@ -940,6 +971,9 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         maxHeight: 1600,
         imageQuality: 92,
       );
+      if (picked != null) {
+        refBytes = await picked.readAsBytes();
+      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -948,24 +982,26 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       }
       return;
     }
-    if (picked == null || !mounted) return;
+    if (refBytes == null || !mounted) return;
 
-    final refBytes = await picked.readAsBytes();
-    if (!mounted) return;
-
+    final dialogNav = Navigator.of(context, rootNavigator: true);
+    bool progressDialogOpen = true;
     showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => const AlertDialog(
-        content: Row(
-          children: [
-            CircularProgressIndicator(),
-            SizedBox(width: 16),
-            Expanded(child: Text('Verifying reference image against enrolled database...')),
-          ],
+      builder: (_) => const PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 16),
+              Expanded(child: Text('Verifying reference image against enrolled database...')),
+            ],
+          ),
         ),
       ),
-    );
+    ).whenComplete(() => progressDialogOpen = false);
 
     ReferenceVerificationResult? verification;
     List<Map<String, dynamic>> roster = const [];
@@ -976,8 +1012,10 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       );
       roster = await _localDb.listStandaloneEnrolledStudents();
     } catch (e) {
+      if (progressDialogOpen && dialogNav.mounted && dialogNav.canPop()) {
+        dialogNav.pop();
+      }
       if (mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Reference verification failed: $e'), backgroundColor: AppTheme.errorRed),
         );
@@ -985,13 +1023,13 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
       return;
     }
 
-    if (!mounted) return;
-    Navigator.of(context, rootNavigator: true).pop();
-
-    String? selectedStudentId = verification.matchedStudentId ?? preselectedStudentId;
-    if (selectedStudentId == null && roster.isNotEmpty) {
-      selectedStudentId = roster.first['student_id'] as String;
+    if (progressDialogOpen && dialogNav.mounted && dialogNav.canPop()) {
+      dialogNav.pop();
     }
+    if (!mounted) return;
+
+    String? selectedStudentId =
+        (verification.isConfidentMatch ? verification.matchedStudentId : null) ?? preselectedStudentId;
 
     final confirmedStudentId = await showDialog<String>(
       context: context,
@@ -1048,12 +1086,12 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     Container(
                       padding: const EdgeInsets.all(10),
                       decoration: BoxDecoration(
-                        color: verification.matchedStudentId != null
+                        color: verification.isConfidentMatch
                             ? const Color(0xFFECFDF5)
                             : Colors.amber.shade50,
                         borderRadius: BorderRadius.circular(8),
                         border: Border.all(
-                          color: verification.matchedStudentId != null
+                          color: verification.isConfidentMatch
                               ? const Color(0xFF10B981).withValues(alpha: 0.4)
                               : Colors.amber.shade400,
                         ),
@@ -1062,13 +1100,15 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            verification.matchedStudentId != null
+                            verification.isConfidentMatch && verification.matchedStudentId != null
                                 ? 'Matched: ${verification.fullName} (${verification.rollNumber})'
-                                : 'Weak match in DB (Sim: ${verification.similarity.toStringAsFixed(3)})',
+                                : (verification.matchedStudentId != null
+                                    ? 'Unconfirmed candidate: ${verification.fullName} (${verification.rollNumber}) — please select explicitly'
+                                    : 'No confident DB match (Sim: ${verification.similarity.toStringAsFixed(3)}) — select student'),
                             style: TextStyle(
                               fontSize: 12.5,
                               fontWeight: FontWeight.bold,
-                              color: verification.matchedStudentId != null
+                              color: verification.isConfidentMatch
                                   ? const Color(0xFF065F46)
                                   : Colors.amber.shade900,
                             ),
@@ -1131,18 +1171,27 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
         referenceSharpness: verification.sharpnessScore,
         activeModelId: _selectedModel,
       );
+      final switchedToOffline = !_preferOnDevice;
+      if (switchedToOffline && mounted) {
+        setState(() {
+          _preferOnDevice = true;
+          _inferenceEngineLabel = 'On-Device AI';
+        });
+      }
       await _loadEnrolledGalleryCount();
       if (_sweepFrames.isNotEmpty) {
-        await _reanalyzeAllFrames();
+        final gen = ++_analysisRequestGeneration;
+        await _reanalyzeAllFrames(generation: gen);
       }
       final targetRow = roster.where((r) => r['student_id'] == confirmedStudentId).firstOrNull;
       final label = targetRow != null
           ? '${targetRow['full_name']} (${targetRow['roll_number']})'
           : confirmedStudentId;
       if (mounted) {
+        final modeNote = switchedToOffline ? ' Switched to On-Device AI to apply it.' : '';
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Trained $label (+$learned templates saved offline) & updated matches!'),
+            content: Text('Trained $label (+$learned templates saved offline) & updated matches!$modeNote'),
             backgroundColor: const Color(0xFF10B981),
           ),
         );
@@ -1197,10 +1246,24 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                         trailing: IconButton(
                           icon: const Icon(Icons.delete_outline, size: 18, color: Colors.redAccent),
                           onPressed: () async {
-                            await _localDb.deleteStandaloneIdentity(s['student_id'] as String);
+                            final ok = await _localDb.deleteStandaloneIdentity(s['student_id'] as String);
+                            if (!ok) {
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Encrypted offline storage is unavailable.'),
+                                    backgroundColor: AppTheme.errorRed,
+                                  ),
+                                );
+                              }
+                              return;
+                            }
                             if (ctx.mounted) Navigator.pop(ctx);
                             await _loadEnrolledGalleryCount();
-                            if (_sweepFrames.isNotEmpty) await _reanalyzeAllFrames();
+                            if (_sweepFrames.isNotEmpty) {
+                              final gen = ++_analysisRequestGeneration;
+                              await _reanalyzeAllFrames(generation: gen);
+                            }
                           },
                         ),
                       );
@@ -1212,10 +1275,24 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
           if (negCount > 0)
             TextButton.icon(
               onPressed: () async {
-                await _localDb.clearNegativeExclusions();
+                final ok = await _localDb.clearNegativeExclusions();
+                if (!ok) {
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Encrypted offline storage is unavailable.'),
+                        backgroundColor: AppTheme.errorRed,
+                      ),
+                    );
+                  }
+                  return;
+                }
                 if (ctx.mounted) Navigator.pop(ctx);
                 await _loadEnrolledGalleryCount();
-                if (_sweepFrames.isNotEmpty) await _reanalyzeAllFrames();
+                if (_sweepFrames.isNotEmpty) {
+                  final gen = ++_analysisRequestGeneration;
+                  await _reanalyzeAllFrames(generation: gen);
+                }
               },
               icon: const Icon(Icons.restore, size: 16, color: Colors.orange),
               label: Text('Clear Exclusions ($negCount)', style: const TextStyle(color: Colors.orange)),
@@ -1626,7 +1703,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
                     child: Row(
-                      children: _modelOptions.map((opt) {
+                      children: _visibleModelOptions.map((opt) {
                         final isSelected = _selectedModel == opt['id'];
                         return Padding(
                           padding: const EdgeInsets.only(right: 6),
@@ -1713,42 +1790,44 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                       }).toList(),
                     ),
                   ),
-                  const SizedBox(height: 14),
-                  const Text('Candidate Pool Mode:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 6),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      children: _poolModeOptions.map((mode) {
-                        final isSelected = _selectedPoolMode == mode;
-                        final label = mode == 'ALL'
-                            ? 'Open Pool (Universal)'
-                            : mode == 'STANDARD'
-                                ? 'Single Cohort'
-                                : 'Mixed / Joint Elective';
-                        return Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: ChoiceChip(
-                            label: Text(label),
-                            selected: isSelected,
-                            selectedColor: AppTheme.primaryNavy.withValues(alpha: 0.15),
-                            labelStyle: TextStyle(
-                              fontSize: 11,
-                              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
-                              color: isSelected ? AppTheme.primaryNavy : Colors.black87,
+                  if (!_preferOnDevice) ...[
+                    const SizedBox(height: 14),
+                    const Text('Candidate Pool Mode:', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: _poolModeOptions.map((mode) {
+                          final isSelected = _selectedPoolMode == mode;
+                          final label = mode == 'ALL'
+                              ? 'Open Pool (Universal)'
+                              : mode == 'STANDARD'
+                                  ? 'Single Cohort'
+                                  : 'Mixed / Joint Elective';
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: ChoiceChip(
+                              label: Text(label),
+                              selected: isSelected,
+                              selectedColor: AppTheme.primaryNavy.withValues(alpha: 0.15),
+                              labelStyle: TextStyle(
+                                fontSize: 11,
+                                fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                                color: isSelected ? AppTheme.primaryNavy : Colors.black87,
+                              ),
+                              onSelected: (selected) {
+                                if (selected) {
+                                  setModalState(() => _selectedPoolMode = mode);
+                                  setState(() => _selectedPoolMode = mode);
+                                  _loadEnrolledGalleryCount();
+                                }
+                              },
                             ),
-                            onSelected: (selected) {
-                              if (selected) {
-                                setModalState(() => _selectedPoolMode = mode);
-                                setState(() => _selectedPoolMode = mode);
-                                _loadEnrolledGalleryCount();
-                              }
-                            },
-                          ),
-                        );
-                      }).toList(),
+                          );
+                        }).toList(),
+                      ),
                     ),
-                  ),
+                  ],
                   const SizedBox(height: 12),
                   Text('Cosine Match Threshold (\u03c4): ${_matchThreshold.toStringAsFixed(3)} (Resolution-Adaptive)'),
                   Slider(
@@ -1792,7 +1871,8 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                     child: ElevatedButton(
                       onPressed: () {
                         Navigator.pop(ctx);
-                        _reanalyzeAllFrames();
+                        final gen = ++_analysisRequestGeneration;
+                        _reanalyzeAllFrames(generation: gen);
                       },
                       child: const Text('Apply & Re-analyze All Frames'),
                     ),
@@ -2053,7 +2133,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                 child: SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
                   child: Row(
-                    children: _modelOptions.map((opt) {
+                    children: _visibleModelOptions.map((opt) {
                       final isSelected = _selectedModel == opt['id'];
                       return Padding(
                         padding: const EdgeInsets.only(right: 6),
@@ -2529,7 +2609,7 @@ class _DemoVisualizerScreenState extends ConsumerState<DemoVisualizerScreen> wit
                 scrollDirection: Axis.horizontal,
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
-                  children: _modelOptions.map((opt) {
+                  children: _visibleModelOptions.map((opt) {
                     final isSelected = _selectedModel == opt['id'];
                     return GestureDetector(
                       onTap: () => _switchModel(opt['id']!),

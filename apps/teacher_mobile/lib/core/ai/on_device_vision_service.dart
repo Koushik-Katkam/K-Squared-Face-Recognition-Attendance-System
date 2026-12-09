@@ -1,3 +1,4 @@
+import 'dart:async' show Completer;
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
@@ -116,6 +117,7 @@ class OnDeviceVisionService {
   bool _ortInitialized = false;
   final Map<String, OrtSession> _sessionCache = {};
   final List<String> _sessionOrder = [];
+  final Map<String, Future<OrtSession?>> _inFlightSessionLoads = {};
   final Map<String, ({int revision, List<Map<String, dynamic>> gallery})> _galleryCache = {};
   final Map<String, ({int revision, List<List<double>> global, Map<String, List<List<double>>> perStudent})>
       _negExclusionCache = {};
@@ -160,8 +162,31 @@ class OnDeviceVisionService {
 
   Future<OrtSession?> _getSession(String modelId) async {
     final assetPath = _resolveModelAsset(modelId);
-    if (_sessionCache.containsKey(assetPath)) {
-      return _sessionCache[assetPath];
+    final cached = _sessionCache[assetPath];
+    if (cached != null) {
+      return cached;
+    }
+
+    final existingLoad = _inFlightSessionLoads[assetPath];
+    if (existingLoad != null) {
+      return existingLoad;
+    }
+
+    final future = _loadOrtSession(assetPath, modelId);
+    _inFlightSessionLoads[assetPath] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightSessionLoads[assetPath], future)) {
+        _inFlightSessionLoads.remove(assetPath);
+      }
+    }
+  }
+
+  Future<OrtSession?> _loadOrtSession(String assetPath, String modelId) async {
+    final cached = _sessionCache[assetPath];
+    if (cached != null) {
+      return cached;
     }
 
     try {
@@ -170,16 +195,18 @@ class OnDeviceVisionService {
         _ortInitialized = true;
       }
 
-      // Keep at most 2 sessions hot in RAM so Dual Fusion never swaps on disk
-      while (_sessionOrder.length >= 2) {
-        final oldest = _sessionOrder.removeAt(0);
-        _sessionCache.remove(oldest)?.release();
-      }
-
       final rawBytes = await rootBundle.load(assetPath);
       final opts = OrtSessionOptions();
       final session = OrtSession.fromBuffer(rawBytes.buffer.asUint8List(), opts);
       opts.release();
+
+      // Keep at most 2 sessions hot in RAM so Dual Fusion never swaps on disk
+      while (_sessionOrder.length >= 2) {
+        final oldest = _sessionOrder.removeAt(0);
+        if (oldest != assetPath) {
+          _sessionCache.remove(oldest)?.release();
+        }
+      }
 
       _sessionCache[assetPath] = session;
       _sessionOrder.add(assetPath);
@@ -284,6 +311,10 @@ class OnDeviceVisionService {
       return hit.gallery;
     }
 
+    if (!await _localDb.hasStandaloneStorage()) {
+      return const [];
+    }
+
     final primaryRows = await _localDb.loadStandaloneEmbeddings(
       namespace: namespace,
       department: departmentCode,
@@ -337,6 +368,7 @@ class OnDeviceVisionService {
     required String modelId,
     double matchThreshold = 0.380,
     double marginThreshold = 0.080,
+    double? blurThreshold,
     String? departmentCode,
     String? academicYear,
     String? packId,
@@ -385,6 +417,7 @@ class OnDeviceVisionService {
       modelId: modelId,
       matchThreshold: matchThreshold,
       marginThreshold: marginThreshold,
+      blurThreshold: blurThreshold,
       enableAdaptiveLearning: enableAdaptiveLearning,
     );
   }
@@ -396,6 +429,9 @@ class OnDeviceVisionService {
     final hit = _negExclusionCache[namespace];
     if (hit != null && hit.revision == rev) {
       return (global: hit.global, perStudent: hit.perStudent);
+    }
+    if (!await _localDb.hasStandaloneStorage()) {
+      return (global: const <List<double>>[], perStudent: const <String, List<List<double>>>{});
     }
     final loaded = await _localDb.loadNegativeExclusions(namespace: namespace);
     _negExclusionCache[namespace] = (
@@ -645,6 +681,7 @@ class OnDeviceVisionService {
       isAlreadyFaceCrop: true,
     );
     int saved = 0;
+    bool sawStorageUnavailable = false;
     for (final entry in extracted.embeddings.entries) {
       final ok = await _localDb.recordNegativeExclusion(
         scopeStudentId: scopeStudentId,
@@ -652,7 +689,14 @@ class OnDeviceVisionService {
         vector: entry.value,
         label: label,
       );
-      if (ok) saved++;
+      if (ok == null) {
+        sawStorageUnavailable = true;
+      } else if (ok) {
+        saved++;
+      }
+    }
+    if (sawStorageUnavailable && saved == 0) {
+      throw StateError('Encrypted offline storage is unavailable.');
     }
     debugPrint('[OnDeviceVisionService] Recorded negative exclusion ($scopeStudentId): $saved vector(s).');
     return saved;
@@ -697,62 +741,77 @@ class OnDeviceVisionService {
       return List<int>.generate(candidates.length, (i) => i);
     }
 
-    final kept = <int>[];
+    final areas = List<double>.generate(
+      candidates.length,
+      (i) => max(1.0, candidates[i].rect.width * candidates[i].rect.height),
+    );
     final dropped = List<bool>.filled(candidates.length, false);
 
+    bool overlapsStrongly(int i, int j) {
+      final a = candidates[i];
+      final b = candidates[j];
+      final interLeft = max(a.rect.left, b.rect.left);
+      final interTop = max(a.rect.top, b.rect.top);
+      final interRight = min(a.rect.right, b.rect.right);
+      final interBottom = min(a.rect.bottom, b.rect.bottom);
+      if (interRight <= interLeft || interBottom <= interTop) return false;
+
+      final interArea = (interRight - interLeft) * (interBottom - interTop);
+      final minArea = min(areas[i], areas[j]);
+      final unionArea = areas[i] + areas[j] - interArea;
+      final iou = interArea / max(1.0, unionArea);
+      final containment = interArea / minArea;
+      return iou >= 0.40 || containment >= 0.65;
+    }
+
+    // Pass 1: drop tiny phantom sub-boxes (< 25% of larger overlapping box area)
     for (int i = 0; i < candidates.length; i++) {
-      if (dropped[i]) continue;
       for (int j = i + 1; j < candidates.length; j++) {
-        if (dropped[j]) continue;
-        final a = candidates[i];
-        final b = candidates[j];
-
-        final interLeft = max(a.rect.left, b.rect.left);
-        final interTop = max(a.rect.top, b.rect.top);
-        final interRight = min(a.rect.right, b.rect.right);
-        final interBottom = min(a.rect.bottom, b.rect.bottom);
-        if (interRight <= interLeft || interBottom <= interTop) continue;
-
-        final interArea = (interRight - interLeft) * (interBottom - interTop);
-        final areaA = max(1.0, a.rect.width * a.rect.height);
-        final areaB = max(1.0, b.rect.width * b.rect.height);
-        final minArea = min(areaA, areaB);
-        final maxArea = max(areaA, areaB);
-        final unionArea = areaA + areaB - interArea;
-
-        final iou = interArea / max(1.0, unionArea);
-        final containment = interArea / minArea;
-        if (iou < 0.40 && containment < 0.65) continue;
-
-        final sizeRatio = minArea / maxArea;
-        bool dropI;
-        if (sizeRatio < 0.25) {
-          // Tiny phantom box inside a much larger face -> drop smaller box
-          dropI = areaA < areaB;
-        } else if (a.landmarksCount != b.landmarksCount) {
-          dropI = a.landmarksCount < b.landmarksCount;
-        } else {
-          // Competing duplicate boxes on the same tilted face -> keep tighter crop (less collar/bg)
-          dropI = areaA > areaB;
-        }
-
-        if (dropI) {
-          dropped[i] = true;
-          break;
-        } else {
-          dropped[j] = true;
+        if (!overlapsStrongly(i, j)) continue;
+        final minArea = min(areas[i], areas[j]);
+        final maxArea = max(areas[i], areas[j]);
+        if ((minArea / maxArea) < 0.25) {
+          if (areas[i] < areas[j]) {
+            dropped[i] = true;
+          } else {
+            dropped[j] = true;
+          }
         }
       }
-      if (!dropped[i]) kept.add(i);
     }
+
+    // Pass 2: greedily claim remaining boxes in strict priority order so an eventual loser never drops neighbors
+    final order = [for (int i = 0; i < candidates.length; i++) if (!dropped[i]) i]
+      ..sort((i, j) {
+        final lmCmp = candidates[j].landmarksCount.compareTo(candidates[i].landmarksCount);
+        if (lmCmp != 0) return lmCmp;
+        final areaCmp = areas[i].compareTo(areas[j]);
+        if (areaCmp != 0) return areaCmp;
+        return i.compareTo(j);
+      });
+
+    final kept = <int>[];
+    for (final idx in order) {
+      bool conflictsWithKept = false;
+      for (final winner in kept) {
+        if (overlapsStrongly(idx, winner)) {
+          conflictsWithKept = true;
+          break;
+        }
+      }
+      if (!conflictsWithKept) {
+        kept.add(idx);
+      }
+    }
+    kept.sort();
     return kept;
   }
 
   Future<List<Face>> _detectFacesOnPreprocessed(Uint8List jpegBytes) async {
     final tempDir = await getTemporaryDirectory();
     final tempFile = File('${tempDir.path}/k2_mlkit_${DateTime.now().microsecondsSinceEpoch}.jpg');
-    await tempFile.writeAsBytes(jpegBytes, flush: false);
     try {
+      await tempFile.writeAsBytes(jpegBytes, flush: false);
       final inputImage = InputImage.fromFilePath(tempFile.path);
       final rawFaces = await _getFaceDetector().processImage(inputImage);
       final keepIdx = deduplicateFaceIndices([
@@ -816,13 +875,14 @@ class OnDeviceVisionService {
     required String modelId,
     required double matchThreshold,
     required double marginThreshold,
+    double? blurThreshold,
     bool enableAdaptiveLearning = false,
   }) async {
     while (_analysisLock != null) {
       await _analysisLock;
     }
-    final lockCompleter = Future<void>(() async {});
-    _analysisLock = lockCompleter;
+    final lockCompleter = Completer<void>();
+    _analysisLock = lockCompleter.future;
 
     final sw = Stopwatch()..start();
     try {
@@ -918,10 +978,13 @@ class OnDeviceVisionService {
         final faceCropBase64 = _encodeCompactCropBase64(tightCrop);
         final yaw = mlFace.headEulerAngleY;
 
-        // Quality-is-routing pre-filter: reject unreadable extreme profiles, tiny (<16px), or tiny+blurry blobs
+        // Quality-is-routing pre-filter: reject unreadable extreme profiles, tiny (<16px), or blurry blobs
+        final double effBlurFloor = blurThreshold ?? 12.0;
+        final double absoluteBlurMin = max(5.0, effBlurFloor * 0.6);
         final bool extremeYaw = (yaw != null && yaw.abs() > 62.0);
         final bool tooTiny = (rect.width < 16 || rect.height < 16);
-        final bool blurryTiny = (sharpness < 12.0 && min(rect.width, rect.height) < 24);
+        final bool blurryTiny =
+            sharpness < absoluteBlurMin || (sharpness < effBlurFloor && min(rect.width, rect.height) < 28);
         final bool skipLowQuality = extremeYaw || tooTiny || blurryTiny;
         String? skipReason;
         if (skipLowQuality) {
@@ -979,7 +1042,10 @@ class OnDeviceVisionService {
           secondaryGallery != null &&
           secondaryGallery.isNotEmpty &&
           gallery.isNotEmpty) {
-        final quickScores = scoreProbesAgainstGallery(probes: probes, gallery: gallery);
+        final quickScores = await _scoreProbesOffIsolate(
+          probes: probes,
+          gallery: gallery,
+        );
         for (int i = 0; i < probes.length; i++) {
           final p = probes[i];
           if (p.skippedLowQuality || p.embedding == null) continue;
@@ -1018,8 +1084,8 @@ class OnDeviceVisionService {
         }
       }
 
-      // Global 1-to-1 optimal descending multi-template assignment
-      final assignments = assignFacesOptimal(
+      // Global 1-to-1 optimal descending multi-template assignment (offloaded from UI isolate)
+      final assignments = await _assignFacesOffIsolate(
         probes: probes,
         gallery: gallery,
         secondaryGallery: secondaryGallery,
@@ -1059,12 +1125,13 @@ class OnDeviceVisionService {
           );
           if (added) learnedCount++;
           if (probe.secondaryEmbedding != null) {
-            await _localDb.recordAdaptiveTemplate(
+            final secAdded = await _localDb.recordAdaptiveTemplate(
               studentId: match.studentId,
               namespace: 'sface_128d_v1',
               vector: probe.secondaryEmbedding!,
               qualityScore: probe.sharpnessScore,
             );
+            if (secAdded) learnedCount++;
           }
         }
 
@@ -1186,8 +1253,11 @@ class OnDeviceVisionService {
         engineSummary: summary,
       );
     } finally {
-      if (identical(_analysisLock, lockCompleter)) {
+      if (identical(_analysisLock, lockCompleter.future)) {
         _analysisLock = null;
+      }
+      if (!lockCompleter.isCompleted) {
+        lockCompleter.complete();
       }
     }
   }
@@ -1284,6 +1354,124 @@ class OnDeviceVisionService {
       perFaceScores[f].sort((a, b) => b.sim.compareTo(a.sim));
     }
     return perFaceScores;
+  }
+
+  /// Offloads multi-template gallery scoring from the Flutter UI isolate using lean vector payloads.
+  static Future<List<List<({int galPos, double sim})>>> _scoreProbesOffIsolate({
+    required List<PreEmbeddedProbe> probes,
+    required List<Map<String, dynamic>> gallery,
+    bool useFallbackCosine = false,
+  }) async {
+    final leanProbes = [
+      for (final p in probes)
+        PreEmbeddedProbe(
+          faceIndex: p.faceIndex,
+          box: p.box,
+          widthPx: p.widthPx,
+          heightPx: p.heightPx,
+          sharpnessScore: p.sharpnessScore,
+          faceCropBase64: '',
+          embedding: p.embedding,
+        ),
+    ];
+    final leanGallery = [
+      for (final g in gallery)
+        <String, dynamic>{
+          'student_id': g['student_id'],
+          'vec': g['vec'],
+          'templates': g['templates'],
+        },
+    ];
+    return Isolate.run(
+      () => scoreProbesAgainstGallery(
+        probes: leanProbes,
+        gallery: leanGallery,
+        useFallbackCosine: useFallbackCosine,
+      ),
+    );
+  }
+
+  /// Offloads 1-to-1 optimal bipartite assignment from the Flutter UI isolate and rehydrates portraits.
+  static Future<Map<int, OptimalFaceAssignment>> _assignFacesOffIsolate({
+    required List<PreEmbeddedProbe> probes,
+    required List<Map<String, dynamic>> gallery,
+    List<Map<String, dynamic>>? secondaryGallery,
+    List<List<double>>? globalNegativeVectors,
+    Map<String, List<List<double>>>? perStudentNegativeVectors,
+    double negativeExclusionThreshold = 0.78,
+    required double matchThreshold,
+    required double marginThreshold,
+    bool useFallbackCosine = false,
+  }) async {
+    if (probes.isEmpty || gallery.isEmpty) return <int, OptimalFaceAssignment>{};
+
+    final leanProbes = [
+      for (final p in probes)
+        PreEmbeddedProbe(
+          faceIndex: p.faceIndex,
+          box: p.box,
+          widthPx: p.widthPx,
+          heightPx: p.heightPx,
+          sharpnessScore: p.sharpnessScore,
+          faceCropBase64: '',
+          embedding: p.embedding,
+          secondaryEmbedding: p.secondaryEmbedding,
+        ),
+    ];
+    final leanGallery = [
+      for (final g in gallery)
+        <String, dynamic>{
+          'student_id': g['student_id'],
+          'roll_number': g['roll_number'],
+          'full_name': g['full_name'],
+          'department': g['department'],
+          'vec': g['vec'],
+          'templates': g['templates'],
+        },
+    ];
+    final leanSecondary = secondaryGallery == null
+        ? null
+        : [
+            for (final s in secondaryGallery)
+              <String, dynamic>{
+                'student_id': s['student_id'],
+                'vec': s['vec'],
+                'templates': s['templates'],
+              },
+          ];
+
+    final rawAssignments = await Isolate.run(
+      () => assignFacesOptimal(
+        probes: leanProbes,
+        gallery: leanGallery,
+        secondaryGallery: leanSecondary,
+        globalNegativeVectors: globalNegativeVectors,
+        perStudentNegativeVectors: perStudentNegativeVectors,
+        negativeExclusionThreshold: negativeExclusionThreshold,
+        matchThreshold: matchThreshold,
+        marginThreshold: marginThreshold,
+        useFallbackCosine: useFallbackCosine,
+      ),
+    );
+
+    final portraitsByStudent = <String, String?>{
+      for (final g in gallery) g['student_id'] as String: g['portrait_base64'] as String?,
+    };
+    return {
+      for (final entry in rawAssignments.entries)
+        entry.key: OptimalFaceAssignment(
+          studentId: entry.value.studentId,
+          rollNumber: entry.value.rollNumber,
+          fullName: entry.value.fullName,
+          portraitBase64: portraitsByStudent[entry.value.studentId],
+          department: entry.value.department,
+          similarityScore: entry.value.similarityScore,
+          margin: entry.value.margin,
+          isGranted: entry.value.isGranted,
+          isAmbiguous: entry.value.isAmbiguous,
+          blockedAsStranger: entry.value.blockedAsStranger,
+        ),
+    };
   }
 
   /// Global descending 1-to-1 identity assignment across multi-template student memories,
@@ -1586,6 +1774,7 @@ class OnDeviceVisionService {
   static Float32List buildOnnxInputFloats(img.Image face112, String modelId) {
     const int planeSize = 112 * 112;
     final Float32List inputFloats = Float32List(3 * planeSize);
+    // Intentionally raw BGR [0..255] for option_3 to match PostgreSQL/SQLCipher sface_128d_v1 vectors.
     final bool isOpenCvBgrRaw = (modelId == 'option_3');
 
     for (int y = 0; y < 112; y++) {

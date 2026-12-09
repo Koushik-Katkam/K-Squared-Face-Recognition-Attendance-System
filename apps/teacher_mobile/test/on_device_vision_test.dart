@@ -405,8 +405,8 @@ void main() {
       expect(globalBlocked[0]?.isGranted, isFalse);
       expect(globalBlocked[0]?.blockedAsStranger, isTrue);
 
-      // 2. Per-student exclusion blocks s_first_yr only, so if face doesn't meet threshold/margin or matches B cleanly:
-      final vNearB = OnDeviceVisionService.l2Normalize([0.55, 0.83, 0.0]);
+      // 2. Per-student exclusion flips a face that otherwise matches s_first_yr so s_first_yr is excluded
+      final vNearA = OnDeviceVisionService.l2Normalize([0.90, 0.43, 0.0]);
       final probePerStudent = PreEmbeddedProbe(
         faceIndex: 1,
         box: const [0.1, 0.1, 0.3, 0.3],
@@ -414,19 +414,42 @@ void main() {
         heightPx: 80,
         sharpnessScore: 70.0,
         faceCropBase64: '',
-        embedding: vNearB,
+        embedding: vNearA,
       );
+      final withoutExclusion = OnDeviceVisionService.assignFacesOptimal(
+        probes: [probePerStudent],
+        gallery: gallery,
+        matchThreshold: 0.410,
+        marginThreshold: 0.10,
+      );
+      expect(withoutExclusion[0]?.isGranted, isTrue);
+      expect(withoutExclusion[0]?.studentId, 's_first_yr');
+
       final studentBlocked = OnDeviceVisionService.assignFacesOptimal(
         probes: [probePerStudent],
         gallery: gallery,
         perStudentNegativeVectors: {
-          's_first_yr': [vNearB],
+          's_first_yr': [vNearA],
         },
         matchThreshold: 0.410,
         marginThreshold: 0.10,
       );
       expect(studentBlocked[0]?.isGranted, isTrue);
       expect(studentBlocked[0]?.studentId, 's_other');
+    });
+
+    test('deduplicateFaceIndices preserves non-overlapping face even if an intermediate loser overlapped both', () {
+      final boxMiddle = const Rect.fromLTWH(25, 0, 50, 50); // overlaps both, 4 landmarks
+      final boxLeft = const Rect.fromLTWH(12, 0, 50, 50); // distinct from boxRight, 3 landmarks
+      final boxRight = const Rect.fromLTWH(40, 0, 50, 50); // highest priority on right, 5 landmarks
+
+      final kept = OnDeviceVisionService.deduplicateFaceIndices([
+        (rect: boxMiddle, landmarksCount: 4),
+        (rect: boxLeft, landmarksCount: 3),
+        (rect: boxRight, landmarksCount: 5),
+      ]);
+
+      expect(kept, equals([1, 2]));
     });
 
     test('deduplicateFaceIndices collapses nested duplicate ML Kit boxes and keeps distinct faces', () {

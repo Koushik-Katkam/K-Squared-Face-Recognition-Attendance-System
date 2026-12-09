@@ -108,10 +108,11 @@ class CommitService:
         return payload
 
     @staticmethod
-    def compute_receipt_signature(payload: dict) -> str:
+    def compute_receipt_signature(payload: dict, *, key: bytes | None = None) -> str:
         """Computes authoritative server HMAC-SHA256 signature for commit receipts."""
         canonical_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
-        return hmac.new(CommitService._receipt_signing_secret(), canonical_bytes, hashlib.sha256).hexdigest()
+        signing_key = key if key is not None else CommitService._receipt_signing_secret()
+        return hmac.new(signing_key, canonical_bytes, hashlib.sha256).hexdigest()
 
     @staticmethod
     def commit_session_attendance(
@@ -680,6 +681,8 @@ class CommitService:
             AttendanceRecord.unit_id, AttendanceRecord.student_id, AttendanceRecord.status,
         ).where(AttendanceRecord.session_id == session_id)).all()
 
+        decisions_digest = CommitService.compute_decisions_digest(ledger)
+
         # 1. Recompute expected keyed HMAC-SHA256 signature on CommitReceipt metadata & totals
         payload = CommitService.compute_receipt_payload(
             session_id=session_id,
@@ -694,6 +697,12 @@ class CommitService:
         )
         expected_hmac = CommitService.compute_receipt_signature(payload)
         signature_verified = hmac.compare_digest(receipt.receipt_hash or "", expected_hmac)
+        if not signature_verified and not settings.RECEIPT_SIGNING_KEY.get_secret_value().strip():
+            # Legacy compatibility strictly for historical receipts signed with raw SECRET_KEY before v2 domain separation.
+            legacy_hmac = CommitService.compute_receipt_signature(
+                payload, key=settings.SECRET_KEY.encode("utf-8"),
+            )
+            signature_verified = hmac.compare_digest(receipt.receipt_hash or "", legacy_hmac)
 
         # A complete ledger has exactly one allowed status for each roster
         # member in each conducted unit, including excused decisions.
@@ -707,26 +716,34 @@ class CommitService:
                 AttendanceUnit.session_id == session_id, AttendanceUnit.is_conducted.is_(True),
             )
         ))
-        decisions_digest = CommitService.compute_decisions_digest(ledger)
         expected_digest = None
         audit_rows = db.execute(
             select(AuditEvent)
             .where(AuditEvent.session_id == session_id)
-            .order_by(AuditEvent.timestamp.desc())
+            .order_by(AuditEvent.timestamp.asc())
         ).scalars().all()
-        for ev in audit_rows:
-            after = ev.after_state or {}
-            if "decisions_digest" in after and (
-                after.get("receipt_id") == receipt.id or after.get("receipt_hash") == receipt.receipt_hash
-            ):
-                expected_digest = after["decisions_digest"]
-                break
-        if expected_digest is None:
-            for ev in audit_rows:
-                after = ev.after_state or {}
-                if "decisions_digest" in after:
-                    expected_digest = after["decisions_digest"]
-                    break
+        matching_digests = [
+            (ev.after_state or {})["decisions_digest"]
+            for ev in audit_rows
+            if "decisions_digest" in (ev.after_state or {})
+            and (
+                (ev.after_state or {}).get("receipt_id") == receipt.id
+                or (ev.after_state or {}).get("receipt_hash") == receipt.receipt_hash
+            )
+        ]
+        if matching_digests:
+            # First immutable audit entry wins; any conflicting duplicate entry invalidates verification.
+            expected_digest = matching_digests[0]
+            if any(not hmac.compare_digest(d, expected_digest) for d in matching_digests[1:]):
+                expected_digest = "__CONFLICTING_AUDIT_DIGESTS__"
+        elif audit_rows:
+            digests = [
+                (ev.after_state or {})["decisions_digest"]
+                for ev in audit_rows
+                if "decisions_digest" in (ev.after_state or {})
+            ]
+            if digests:
+                expected_digest = digests[-1]
 
         allowed_statuses = set(AttendanceStatus)
         ledger_matched = (
