@@ -213,3 +213,26 @@ def test_firebase_student_signup_matches_email_or_roll_number(auth_client):
     }
     denied = client.post("/api/v1/auth/firebase/signup", json={"id_token": "fb-hijack", "roll_number": "24567T0002"})
     assert denied.status_code == 403
+
+
+def test_clerk_identifier_validation_blocks_path_traversal(auth_client):
+    from app.core.errors import BusinessRuleViolationError
+
+    client, _, monkeypatch = auth_client
+    monkeypatch.setattr(settings, "CLERK_SECRET_KEY", "clerk-secret-fixture-for-validation")
+    super_tok = client.post("/api/v1/auth/login", json={"email": "principal@kucet.ac.in", "password": "SuperAdminSecretPass123!"}).json()["data"]["access_token"]
+
+    # Direct service boundary must reject traversal / special chars before any HTTP call
+    for bad_id in ("../users/abc", "inv_123/../../x", "inv_123?admin=true", "inv%2f123"):
+        with pytest.raises(BusinessRuleViolationError):
+            ClerkService.revoke_invitation(bad_id)
+        with pytest.raises(BusinessRuleViolationError):
+            ClerkService.get_clerk_user(bad_id)
+
+    # HTTP route must reject invalid invitation IDs at FastAPI validation
+    bad_resp = client.delete(
+        "/api/v1/auth/clerk/invitations/inv..evil",
+        headers={"Authorization": f"Bearer {super_tok}"},
+    )
+    assert bad_resp.status_code == 422
+

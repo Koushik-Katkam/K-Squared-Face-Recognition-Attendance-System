@@ -653,6 +653,9 @@
             "required": true,
             "schema": {
               "type": "string",
+              "minLength": 3,
+              "maxLength": 80,
+              "pattern": "^[A-Za-z0-9_-]+$",
               "title": "Invitation Id"
             }
           },

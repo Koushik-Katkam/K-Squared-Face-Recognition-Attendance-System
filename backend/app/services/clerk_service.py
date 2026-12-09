@@ -1,12 +1,16 @@
 """
 K² FRS — Clerk Backend API Client & Staff Directory Synchronization.
-Never logs or returns Clerk secret keys. All requests execute with bounded timeouts.
+Never logs or returns Clerk secret keys. All requests execute with bounded timeouts,
+identity encoding (no stacked decompression), disabled redirects, and strict identifier checks.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -16,6 +20,8 @@ from app.core.errors import AuthenticationError, BusinessRuleViolationError
 logger = logging.getLogger(__name__)
 
 CLERK_API_BASE = "https://api.clerk.com/v1"
+_MAX_CLERK_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard ceiling (mitigates httpx CWE-409/CWE-770)
+_CLERK_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 
 
 class ClerkService:
@@ -32,8 +38,74 @@ class ClerkService:
         return {
             "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            # Disable stacked response decompression to mitigate upstream compression amplification.
+            "Accept-Encoding": "identity",
             "User-Agent": "K2-FRS-ControlPlane/2.0",
         }
+
+    @staticmethod
+    def _safe_identifier(value: str, label: str) -> str:
+        """Strictly validates an opaque Clerk identifier before constructing any API path."""
+        cleaned = (value or "").strip()
+        if not _CLERK_ID_PATTERN.fullmatch(cleaned):
+            raise BusinessRuleViolationError(
+                f"Invalid Clerk {label} format.",
+                reason_code="INVALID_CLERK_IDENTIFIER",
+            )
+        return quote(cleaned, safe="")
+
+    @classmethod
+    def _request(
+        cls,
+        method: str,
+        path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+    ) -> httpx.Response:
+        """Executes a bounded, non-redirecting request strictly against api.clerk.com."""
+        target = httpx.URL(f"{CLERK_API_BASE}{path}")
+        if target.scheme != "https" or target.host != "api.clerk.com":
+            raise BusinessRuleViolationError("Invalid Clerk API target.", reason_code="INVALID_CLERK_TARGET")
+
+        with httpx.Client(timeout=10.0, follow_redirects=False) as client:
+            with client.stream(
+                method,
+                target,
+                params=params,
+                json=json_body,
+                headers=cls._headers(),
+            ) as stream_resp:
+                encoding = (stream_resp.headers.get("content-encoding") or "").strip().lower()
+                if encoding and encoding != "identity":
+                    raise AuthenticationError(
+                        "Rejected compressed upstream Clerk response.",
+                        reason_code="CLERK_UNSAFE_RESPONSE",
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in stream_resp.iter_raw():
+                    total += len(chunk)
+                    if total > _MAX_CLERK_RESPONSE_BYTES:
+                        raise AuthenticationError(
+                            "Clerk upstream response exceeded safe memory limit.",
+                            reason_code="CLERK_RESPONSE_TOO_LARGE",
+                        )
+                    chunks.append(chunk)
+                return httpx.Response(
+                    status_code=stream_resp.status_code,
+                    headers=stream_resp.headers,
+                    content=b"".join(chunks),
+                    request=stream_resp.request,
+                )
+
+    @staticmethod
+    def _json_or_default(resp: httpx.Response, default: Any) -> Any:
+        try:
+            return json.loads(resp.content.decode("utf-8"))
+        except Exception:
+            return default
 
     @staticmethod
     def is_configured() -> bool:
@@ -61,9 +133,9 @@ class ClerkService:
 
     @classmethod
     def get_clerk_user(cls, clerk_user_id: str) -> Dict[str, Any]:
+        safe_uid = cls._safe_identifier(clerk_user_id, "user ID")
         try:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.get(f"{CLERK_API_BASE}/users/{clerk_user_id}", headers=cls._headers())
+            resp = cls._request("GET", f"/users/{safe_uid}")
         except httpx.HTTPError as exc:
             raise AuthenticationError(
                 "Unable to verify Clerk account profile with upstream provider.",
@@ -76,21 +148,20 @@ class ClerkService:
                 "Clerk account verification rejected by provider.",
                 reason_code="CLERK_UPSTREAM_ERROR",
             )
-        return resp.json()
+        return cls._json_or_default(resp, {})
 
     @classmethod
     def find_clerk_user_by_email(cls, email: str) -> Optional[Dict[str, Any]]:
         if not (settings.CLERK_SECRET_KEY or "").strip():
             return None
         try:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.get(
-                    f"{CLERK_API_BASE}/users",
-                    params={"email_address[]": email.strip().lower(), "limit": 5},
-                    headers=cls._headers(),
-                )
+            resp = cls._request(
+                "GET",
+                "/users",
+                params={"email_address[]": email.strip().lower(), "limit": 5},
+            )
             if resp.status_code == 200:
-                users = resp.json()
+                users = cls._json_or_default(resp, [])
                 if isinstance(users, list) and users:
                     return users[0]
         except httpx.HTTPError as exc:
@@ -102,10 +173,11 @@ class ClerkService:
         if not (settings.CLERK_SECRET_KEY or "").strip():
             return []
         try:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.get(f"{CLERK_API_BASE}/users", params={"limit": limit}, headers=cls._headers())
-            if resp.status_code == 200 and isinstance(resp.json(), list):
-                return resp.json()
+            resp = cls._request("GET", "/users", params={"limit": limit})
+            if resp.status_code == 200:
+                data = cls._json_or_default(resp, [])
+                if isinstance(data, list):
+                    return data
         except httpx.HTTPError as exc:
             logger.warning("Clerk list_users unavailable: %s", exc)
         return []
@@ -115,14 +187,11 @@ class ClerkService:
         if not (settings.CLERK_SECRET_KEY or "").strip():
             return []
         try:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.get(
-                    f"{CLERK_API_BASE}/invitations",
-                    params={"limit": limit, "status": "pending"},
-                    headers=cls._headers(),
-                )
-            if resp.status_code == 200 and isinstance(resp.json(), list):
-                return resp.json()
+            resp = cls._request("GET", "/invitations", params={"limit": limit, "status": "pending"})
+            if resp.status_code == 200:
+                data = cls._json_or_default(resp, [])
+                if isinstance(data, list):
+                    return data
         except httpx.HTTPError as exc:
             logger.warning("Clerk list_invitations unavailable: %s", exc)
         return []
@@ -146,14 +215,9 @@ class ClerkService:
         metadata = {"k2_role": role, **({"department_id": department_id} if department_id else {})}
         existing = cls.find_clerk_user_by_email(email)
         if existing:
-            clerk_id = existing["id"]
+            clerk_id = cls._safe_identifier(str(existing["id"]), "user ID")
             try:
-                with httpx.Client(timeout=10.0) as client:
-                    client.patch(
-                        f"{CLERK_API_BASE}/users/{clerk_id}/metadata",
-                        json={"public_metadata": metadata},
-                        headers=cls._headers(),
-                    )
+                cls._request("PATCH", f"/users/{clerk_id}/metadata", json_body={"public_metadata": metadata})
             except httpx.HTTPError as exc:
                 logger.warning("Clerk metadata sync failed: %s", exc)
             return {"status": "CLERK_ACTIVE", "clerk_user_id": clerk_id, "invitation_id": None}
@@ -162,22 +226,21 @@ class ClerkService:
             return {"status": "PENDING_CLERK_SIGNIN", "clerk_user_id": None, "invitation_id": None}
 
         try:
-            with httpx.Client(timeout=10.0) as client:
-                resp = client.post(
-                    f"{CLERK_API_BASE}/invitations",
-                    json={
-                        "email_address": email.strip().lower(),
-                        "public_metadata": metadata,
-                        "ignore_existing": True,
-                    },
-                    headers=cls._headers(),
-                )
+            resp = cls._request(
+                "POST",
+                "/invitations",
+                json_body={
+                    "email_address": email.strip().lower(),
+                    "public_metadata": metadata,
+                    "ignore_existing": True,
+                },
+            )
             if resp.status_code in (200, 201):
-                inv = resp.json()
+                inv = cls._json_or_default(resp, {})
                 return {
                     "status": "INVITED",
                     "clerk_user_id": None,
-                    "invitation_id": inv.get("id"),
+                    "invitation_id": inv.get("id") if isinstance(inv, dict) else None,
                 }
             raise BusinessRuleViolationError(
                 f"Clerk invitation request failed ({resp.status_code}).",
@@ -191,8 +254,14 @@ class ClerkService:
 
     @classmethod
     def revoke_invitation(cls, invitation_id: str) -> None:
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(f"{CLERK_API_BASE}/invitations/{invitation_id}/revoke", headers=cls._headers())
+        safe_id = cls._safe_identifier(invitation_id, "invitation ID")
+        try:
+            resp = cls._request("POST", f"/invitations/{safe_id}/revoke")
+        except httpx.HTTPError as exc:
+            raise BusinessRuleViolationError(
+                "Unable to contact Clerk to revoke invitation.",
+                reason_code="CLERK_UPSTREAM_UNAVAILABLE",
+            ) from exc
         if resp.status_code >= 400 and resp.status_code != 404:
             raise BusinessRuleViolationError(
                 "Failed to revoke Clerk invitation.",
@@ -203,9 +272,9 @@ class ClerkService:
     def set_user_banned(cls, clerk_user_id: str, banned: bool) -> None:
         if not (settings.CLERK_SECRET_KEY or "").strip():
             return
-        action = "ban" if banned else "unban"
+        safe_uid = cls._safe_identifier(clerk_user_id, "user ID")
+        endpoint = f"/users/{safe_uid}/ban" if banned else f"/users/{safe_uid}/unban"
         try:
-            with httpx.Client(timeout=10.0) as client:
-                client.post(f"{CLERK_API_BASE}/users/{clerk_user_id}/{action}", headers=cls._headers())
+            cls._request("POST", endpoint)
         except httpx.HTTPError as exc:
-            logger.warning("Clerk user %s sync warning: %s", action, exc)
+            logger.warning("Clerk user %s sync warning: %s", "ban" if banned else "unban", exc)
