@@ -812,24 +812,28 @@ def downgrade() -> None:
                 END IF
                 """
             ])
+        def _restore(tbl: str, pol_name: str, clause: str) -> None:
+            _drop_policy(tbl, pol_name)
+            op.execute(f"CREATE POLICY {pol_name} ON public.{tbl} {clause}")
+
         for table in SCHEDULE_TABLES:
             for pol in ("k2_schedule_select", "k2_schedule_insert", "k2_schedule_update", "k2_schedule_delete"):
                 _drop_policy(table, pol)
-            op.execute(f"CREATE POLICY k2_schedule_manage ON public.{table} FOR ALL USING (false) WITH CHECK (false)")
-            op.execute(f"CREATE POLICY k2_schedule_teach ON public.{table} FOR SELECT USING (false)")
+            _restore(table, "k2_schedule_manage", "FOR ALL USING (false) WITH CHECK (false)")
+            _restore(table, "k2_schedule_teach", "FOR SELECT USING (false)")
         for pol in (
             "k2_biometric_del_select", "k2_biometric_del_insert",
             "k2_biometric_del_update", "k2_biometric_del_delete",
         ):
             _drop_policy("biometric_deletion_records", pol)
-        op.execute("CREATE POLICY k2_admin_biometric_del_policy ON public.biometric_deletion_records FOR ALL USING (false) WITH CHECK (false)")
-        op.execute("CREATE POLICY k2_student_request_portrait_deletion ON public.biometric_deletion_records FOR INSERT WITH CHECK (false)")
+        _restore("biometric_deletion_records", "k2_admin_biometric_del_policy", "FOR ALL USING (false) WITH CHECK (false)")
+        _restore("biometric_deletion_records", "k2_student_request_portrait_deletion", "FOR INSERT WITH CHECK (false)")
         _drop_policy("attendance_sessions", "k2_attendance_sessions_access")
-        op.execute("CREATE POLICY k2_dept_isolation_sessions ON public.attendance_sessions FOR ALL USING (false) WITH CHECK (false)")
-        op.execute("CREATE POLICY k2_worker_sessions_all ON public.attendance_sessions FOR ALL USING (false) WITH CHECK (false)")
+        _restore("attendance_sessions", "k2_dept_isolation_sessions", "FOR ALL USING (false) WITH CHECK (false)")
+        _restore("attendance_sessions", "k2_worker_sessions_all", "FOR ALL USING (false) WITH CHECK (false)")
         _drop_policy("users", "k2_users_select")
-        op.execute("CREATE POLICY k2_account_read ON public.users FOR SELECT USING (false)")
-        op.execute("CREATE POLICY k2_worker_sysadmin_select ON public.users FOR SELECT USING (false)")
+        _restore("users", "k2_account_read", "FOR SELECT USING (false)")
+        _restore("users", "k2_worker_sysadmin_select", "FOR SELECT USING (false)")
         _drop_policy("audit_events", "k2_audit_events_app_insert")
         for pol in (
             "attendance_report_audit_insert",
@@ -838,12 +842,12 @@ def downgrade() -> None:
             "auth_session_audit",
             "k2_account_audit",
         ):
-            op.execute(f"CREATE POLICY {pol} ON public.audit_events FOR INSERT WITH CHECK (false)")
+            _restore("audit_events", pol, "FOR INSERT WITH CHECK (false)")
         for pol in (
             "k2_worker_heartbeats_select", "k2_worker_heartbeats_insert",
             "k2_worker_heartbeats_update", "k2_worker_heartbeats_delete",
         ):
             _drop_policy("worker_heartbeats", pol)
-        op.execute("CREATE POLICY k2_app_readiness_workers ON public.worker_heartbeats FOR SELECT USING (false)")
-        op.execute("CREATE POLICY k2_worker_heartbeats_all ON public.worker_heartbeats FOR ALL USING (false) WITH CHECK (false)")
-    op.create_index("idx_biometric_del_student", "biometric_deletion_records", ["student_id"])
+        _restore("worker_heartbeats", "k2_app_readiness_workers", "FOR SELECT USING (false)")
+        _restore("worker_heartbeats", "k2_worker_heartbeats_all", "FOR ALL USING (false) WITH CHECK (false)")
+    op.create_index("idx_biometric_del_student", "biometric_deletion_records", ["student_id"], if_not_exists=True)
