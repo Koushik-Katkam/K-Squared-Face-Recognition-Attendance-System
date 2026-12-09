@@ -466,7 +466,7 @@ def upgrade() -> None:
         CREATE POLICY k2_audit_events_app_insert ON public.audit_events FOR INSERT TO PUBLIC WITH CHECK (
             {U} = 'k2_app' AND actor_id = {UID} AND (
                 action IN (
-                    'USER_STATUS_CHANGED', 'USER_SESSIONS_REVOKED', 'FIREBASE_IDENTITY_LINKED',
+                    'USER_STATUS_CHANGED', 'USER_SESSION_REVOKED', 'USER_SESSIONS_REVOKED', 'FIREBASE_IDENTITY_LINKED',
                     'ACCOUNT_GRANT_ISSUED', 'ACCOUNT_GRANT_REDEEMED',
                     'MFA_ENROLLED', 'MFA_RECOVERY_USED', 'MFA_RECOVERY_REPLACED', 'USER_PASSWORD_CHANGED'
                 )
@@ -815,17 +815,35 @@ def downgrade() -> None:
         for table in SCHEDULE_TABLES:
             for pol in ("k2_schedule_select", "k2_schedule_insert", "k2_schedule_update", "k2_schedule_delete"):
                 _drop_policy(table, pol)
+            op.execute(f"CREATE POLICY k2_schedule_manage ON public.{table} FOR ALL USING (false) WITH CHECK (false)")
+            op.execute(f"CREATE POLICY k2_schedule_teach ON public.{table} FOR SELECT USING (false)")
         for pol in (
             "k2_biometric_del_select", "k2_biometric_del_insert",
             "k2_biometric_del_update", "k2_biometric_del_delete",
         ):
             _drop_policy("biometric_deletion_records", pol)
+        op.execute("CREATE POLICY k2_admin_biometric_del_policy ON public.biometric_deletion_records FOR ALL USING (false) WITH CHECK (false)")
+        op.execute("CREATE POLICY k2_student_request_portrait_deletion ON public.biometric_deletion_records FOR INSERT WITH CHECK (false)")
         _drop_policy("attendance_sessions", "k2_attendance_sessions_access")
+        op.execute("CREATE POLICY k2_dept_isolation_sessions ON public.attendance_sessions FOR ALL USING (false) WITH CHECK (false)")
+        op.execute("CREATE POLICY k2_worker_sessions_all ON public.attendance_sessions FOR ALL USING (false) WITH CHECK (false)")
         _drop_policy("users", "k2_users_select")
+        op.execute("CREATE POLICY k2_account_read ON public.users FOR SELECT USING (false)")
+        op.execute("CREATE POLICY k2_worker_sysadmin_select ON public.users FOR SELECT USING (false)")
         _drop_policy("audit_events", "k2_audit_events_app_insert")
+        for pol in (
+            "attendance_report_audit_insert",
+            "mfa_account_audit",
+            "account_grant_audit",
+            "auth_session_audit",
+            "k2_account_audit",
+        ):
+            op.execute(f"CREATE POLICY {pol} ON public.audit_events FOR INSERT WITH CHECK (false)")
         for pol in (
             "k2_worker_heartbeats_select", "k2_worker_heartbeats_insert",
             "k2_worker_heartbeats_update", "k2_worker_heartbeats_delete",
         ):
             _drop_policy("worker_heartbeats", pol)
+        op.execute("CREATE POLICY k2_app_readiness_workers ON public.worker_heartbeats FOR SELECT USING (false)")
+        op.execute("CREATE POLICY k2_worker_heartbeats_all ON public.worker_heartbeats FOR ALL USING (false) WITH CHECK (false)")
     op.create_index("idx_biometric_del_student", "biometric_deletion_records", ["student_id"])
