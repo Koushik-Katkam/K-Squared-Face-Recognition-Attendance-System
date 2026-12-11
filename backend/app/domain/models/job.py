@@ -32,8 +32,8 @@ class VisionJob(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     job_type: Mapped[JobType] = mapped_column(String(30), default=JobType.FRAME_DETECTION, nullable=False)
-    frame_id: Mapped[str] = mapped_column(String(36), ForeignKey("frames.id"), nullable=False)
-    session_id: Mapped[str] = mapped_column(String(36), ForeignKey("attendance_sessions.id"), nullable=False)
+    frame_id: Mapped[str] = mapped_column(String(36), ForeignKey("frames.id"), nullable=False, index=True)
+    session_id: Mapped[str] = mapped_column(String(36), ForeignKey("attendance_sessions.id"), nullable=False, index=True)
     status: Mapped[JobState] = mapped_column(String(30), default=JobState.PENDING, nullable=False)
 
     worker_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
@@ -50,7 +50,9 @@ class VisionJob(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
     __table_args__ = (
-        Index("idx_job_claim_scan", "status", "lease_expires_at", "attempt_count"),
+        # Claim query filters status/lease and orders by created_at
+        # (queue_service.claim_jobs); the index must lead with those columns.
+        Index("idx_job_claim_scan", "status", "lease_expires_at", "created_at"),
     )
 
 

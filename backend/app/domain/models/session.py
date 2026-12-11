@@ -33,7 +33,7 @@ class AttendanceSession(Base):
     __tablename__ = "attendance_sessions"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    offering_id: Mapped[str] = mapped_column(String(36), ForeignKey("subject_offerings.id"), nullable=False)
+    offering_id: Mapped[str] = mapped_column(String(36), ForeignKey("subject_offerings.id"), nullable=False, index=True)
     class_group_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("authorized_class_groups.id"), nullable=True)
     client_request_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     create_request_digest: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)

@@ -34,7 +34,7 @@ class Student(Base):
     roll_number: Mapped[str] = mapped_column(String(50), unique=True, index=True, nullable=False)
     institutional_email: Mapped[Optional[str]] = mapped_column(String(255), unique=True, nullable=True)
     full_name: Mapped[str] = mapped_column(String(100), nullable=False)
-    cohort_id: Mapped[str] = mapped_column(String(36), ForeignKey("cohorts.id"), nullable=False)
+    cohort_id: Mapped[str] = mapped_column(String(36), ForeignKey("cohorts.id"), nullable=False, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     lifecycle_status: Mapped[StudentLifecycleStatus] = mapped_column(
         String(20), default=StudentLifecycleStatus.ACTIVE, nullable=False

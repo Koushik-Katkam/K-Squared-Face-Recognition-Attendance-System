@@ -15,6 +15,7 @@ from app.schemas.common import ErrorEnvelope, ErrorDetail
 
 AUTHENTICATION_RATE_LIMITED_PATHS = (
     "/auth/login",
+    "/auth/google",
     "/auth/firebase",
     "/auth/firebase/signup",
     "/auth/clerk",
@@ -96,7 +97,9 @@ async def rate_limiting_middleware(request: Request, call_next):
         or path.startswith("/openapi.json")
         or path.endswith("/liveness")
         or path.endswith("/readiness")
-        or path.endswith("/metrics")
+        # NOTE: /metrics is intentionally NOT exempt: it runs DB counts, so
+        # unauthenticated scrapes must consume limiter budget like any other
+        # request. A Prometheus scrape every >=15s stays far below limits.
     ):
         return await call_next(request)
 

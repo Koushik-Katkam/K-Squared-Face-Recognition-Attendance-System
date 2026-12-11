@@ -425,10 +425,6 @@ def prometheus_metrics(db: Session = Depends(get_db)):
         "# TYPE frs_active_sse_subscribers gauge",
         f"frs_active_sse_subscribers {broadcaster.subscriber_count}",
         "",
-        "# HELP frs_planned_units_invariant_verified Mathematical invariant enforcement status.",
-        "# TYPE frs_planned_units_invariant_verified gauge",
-        "frs_planned_units_invariant_verified 1",
-        "",
     ]
 
     # Circuit breaker states (0 = CLOSED, 1 = OPEN, 2 = HALF_OPEN)
@@ -455,9 +451,28 @@ def prometheus_metrics(db: Session = Depends(get_db)):
     return "\n".join(lines)
 
 
+# Staff roles permitted to read operational telemetry. Students (and anonymous
+# callers) must not enumerate SLO burn-down or downstream breaker state; the
+# admin console BFF and the mobile developer portal both call these WITH a
+# staff Bearer token, so gating on staff roles breaks neither. (/metrics stays
+# unauthenticated for Prometheus scrapers but is now rate-limited — see
+# core/rate_limiter.py — and should additionally be network-restricted at the
+# Caddy/host layer in production.)
+_TELEMETRY_ROLES = [
+    UserRole.SUPER_ADMIN,
+    UserRole.ADMIN,
+    UserRole.SUB_ADMIN,
+    UserRole.FACULTY,
+    UserRole.DEVELOPER,
+]
+
+
 @router.get("/slos", response_model=ResponseEnvelope[dict])
-def get_slos_and_error_budgets():
-    """Returns authoritative SLI, SLO performance tracking, and error budget accounting."""
+def get_slos_and_error_budgets(
+    current_user: User = Depends(require_roles(_TELEMETRY_ROLES)),
+):
+    """Returns authoritative SLI, SLO performance tracking, and error budget accounting (staff only)."""
+    _ = current_user
     return ResponseEnvelope(
         data=slo_registry.get_all_slos(),
         correlation_id="slo-evaluation",
@@ -465,8 +480,11 @@ def get_slos_and_error_budgets():
 
 
 @router.get("/circuit-breakers", response_model=ResponseEnvelope[dict])
-def get_circuit_breakers_status():
-    """Returns runtime status and trip counters for all downstream circuit breakers."""
+def get_circuit_breakers_status(
+    current_user: User = Depends(require_roles(_TELEMETRY_ROLES)),
+):
+    """Returns runtime status and trip counters for all downstream circuit breakers (staff only)."""
+    _ = current_user
     return ResponseEnvelope(
         data=get_all_circuit_breakers(),
         correlation_id="circuit-breakers-check",

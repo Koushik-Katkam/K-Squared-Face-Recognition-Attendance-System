@@ -56,6 +56,9 @@ class CircuitBreaker:
         self._last_failure_time: Optional[float] = None
         self._last_state_change: float = time.time()
         self._lock = threading.Lock()
+        # HALF_OPEN admits exactly one probe at a time; concurrent callers are
+        # rejected (fallback/OPEN) until the probe records success/failure.
+        self._half_open_probe_in_flight = False
 
     @property
     def state(self) -> CircuitState:
@@ -74,10 +77,21 @@ class CircuitBreaker:
                 )
                 self._state = CircuitState.HALF_OPEN
                 self._success_count = 0
+                self._half_open_probe_in_flight = False
                 self._last_state_change = now
+
+    def _acquire_half_open_probe(self) -> bool:
+        """Must be called under lock, after _evaluate_state. True = caller is the probe."""
+        if self._state != CircuitState.HALF_OPEN:
+            return False
+        if self._half_open_probe_in_flight:
+            return True
+        self._half_open_probe_in_flight = True
+        return False
 
     def record_success(self) -> None:
         with self._lock:
+            self._half_open_probe_in_flight = False
             if self._state == CircuitState.HALF_OPEN:
                 self._success_count += 1
                 if self._success_count >= self.half_open_success_threshold:
@@ -94,10 +108,13 @@ class CircuitBreaker:
 
     def record_failure(self, exc: Exception) -> None:
         if not isinstance(exc, self.expected_exceptions):
+            with self._lock:
+                self._half_open_probe_in_flight = False
             return
 
         with self._lock:
             now = time.time()
+            self._half_open_probe_in_flight = False
             self._failure_count += 1
             self._last_failure_time = now
 
@@ -124,6 +141,7 @@ class CircuitBreaker:
         """Manually forces the circuit breaker back to CLOSED state."""
         with self._lock:
             self._state = CircuitState.CLOSED
+            self._half_open_probe_in_flight = False
             self._failure_count = 0
             self._success_count = 0
             self._last_failure_time = None
@@ -165,6 +183,12 @@ class CircuitBreaker:
         """Synchronously invokes func protected by the circuit breaker."""
         with self._lock:
             self._evaluate_state()
+            if self._half_open_probe_in_flight and self._state == CircuitState.HALF_OPEN:
+                # Another thread is already probing recovery; do not pile on.
+                if fallback:
+                    return fallback(*args, **kwargs)
+                raise CircuitBreakerOpenException(self.name, 1.0)
+            self._acquire_half_open_probe()
             if self._state == CircuitState.OPEN:
                 retry_after = 0.0
                 if self._last_failure_time:
@@ -187,6 +211,13 @@ class CircuitBreaker:
         """Asynchronously invokes func protected by the circuit breaker."""
         with self._lock:
             self._evaluate_state()
+            if self._half_open_probe_in_flight and self._state == CircuitState.HALF_OPEN:
+                if fallback:
+                    if asyncio.iscoroutinefunction(fallback):
+                        return await fallback(*args, **kwargs)
+                    return fallback(*args, **kwargs)
+                raise CircuitBreakerOpenException(self.name, 1.0)
+            self._acquire_half_open_probe()
             if self._state == CircuitState.OPEN:
                 retry_after = 0.0
                 if self._last_failure_time:

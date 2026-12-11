@@ -28,7 +28,7 @@ class CaptureBatch(Base):
     __tablename__ = "capture_batches"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    session_id: Mapped[str] = mapped_column(String(36), ForeignKey("attendance_sessions.id"), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(36), ForeignKey("attendance_sessions.id"), nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
     session = relationship("AttendanceSession", back_populates="batches")
@@ -70,7 +70,7 @@ class FaceEvidence(Base):
     __tablename__ = "face_evidences"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    frame_id: Mapped[str] = mapped_column(String(36), ForeignKey("frames.id"), nullable=False)
+    frame_id: Mapped[str] = mapped_column(String(36), ForeignKey("frames.id"), nullable=False, index=True)
     # Normalized bounding box coordinates [0.0 - 1.0]
     box_x1: Mapped[float] = mapped_column(Float, nullable=False)
     box_y1: Mapped[float] = mapped_column(Float, nullable=False)

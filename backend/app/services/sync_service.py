@@ -347,6 +347,15 @@ class SyncService:
         ops = decoded.get("operations", [])
         if not isinstance(ops, list):
             raise BusinessRuleViolationError("Invalid sync payload format.", reason_code="SYNC_PAYLOAD_INVALID")
+        # Bound the batch: the mobile offline journal caps queued mutations at
+        # 500, so a larger decrypted payload is malformed or hostile. Without
+        # a cap one request could hold the write transaction (and pooled
+        # connection) open across hundreds of uploads/inference passes.
+        if len(ops) > 500:
+            raise BusinessRuleViolationError(
+                "Sync push batch exceeds the 500-operation limit; split and retry.",
+                reason_code="SYNC_BATCH_TOO_LARGE",
+            )
         return ops
 
     @staticmethod
@@ -362,6 +371,7 @@ class SyncService:
         skipped_op_ids: List[str] = []
         newly_uploaded_urls: List[str] = []
         old_urls_to_delete: List[str] = []
+        touched_student_ids: List[str] = []
         now = _utc_now()
 
         try:
@@ -375,6 +385,7 @@ class SyncService:
                 skipped_op_ids=skipped_op_ids,
                 newly_uploaded_urls=newly_uploaded_urls,
                 old_urls_to_delete=old_urls_to_delete,
+                touched_student_ids=touched_student_ids,
             )
 
             if applied_op_ids:
@@ -407,10 +418,21 @@ class SyncService:
                 CloudinaryStorageService.delete_image(stale_url)
             except Exception:
                 pass
+        # Cursor contract (pull/status/push agree): the cursor is the greatest
+        # Student.updated_at actually returned/touched, NEVER wall-clock now.
+        # Returning `now` lets a row that commits mid-request with an earlier
+        # stamp be jumped over by every later `updated_at > cursor` pull.
+        server_cursor = ""
+        if touched_student_ids:
+            max_touched = db.scalar(
+                select(func.max(Student.updated_at)).where(Student.id.in_(touched_student_ids))
+            )
+            if max_touched is not None:
+                server_cursor = max_touched.isoformat()
         return {
             "applied_op_ids": applied_op_ids,
             "skipped_op_ids": skipped_op_ids,
-            "server_cursor": now.isoformat(),
+            "server_cursor": server_cursor,
         }
 
     @staticmethod
@@ -425,6 +447,7 @@ class SyncService:
         skipped_op_ids: List[str],
         newly_uploaded_urls: List[str],
         old_urls_to_delete: List[str],
+        touched_student_ids: Optional[List[str]] = None,
     ) -> None:
         for op in ops:
             if not isinstance(op, dict):
@@ -474,6 +497,8 @@ class SyncService:
                     )
                 )
                 applied_op_ids.append(op_id)
+                if touched_student_ids is not None:
+                    touched_student_ids.append(student.id)
                 continue
 
             # UPSERT
@@ -722,6 +747,8 @@ class SyncService:
                 )
             )
             applied_op_ids.append(op_id)
+            if touched_student_ids is not None:
+                touched_student_ids.append(student.id)
 
     @staticmethod
     def build_encrypted_pull_bundle(
@@ -738,7 +765,9 @@ class SyncService:
         stmt = (
             select(Student)
             .options(selectinload(Student.cohort).selectinload(Cohort.department), selectinload(Student.profiles))
-            .order_by(Student.updated_at.asc())
+            # (updated_at, id) is a stable total order for cursor pagination:
+            # batch pushes stamp many rows with one timestamp.
+            .order_by(Student.updated_at.asc(), Student.id.asc())
         )
         if user.role not in (UserRole.SUPER_ADMIN, UserRole.DEVELOPER):
             if not user.department_id:
@@ -851,9 +880,22 @@ class SyncService:
                 "updated_at": upd_iso,
             })
 
+        # Cursor = greatest updated_at actually returned (students are ordered
+        # ascending, so it is the last row's stamp). Wall-clock `now` would
+        # silently skip rows committed after the SELECT snapshot but stamped
+        # before it. Empty page: retain the caller's cursor (or "" for a
+        # never-synced client, which correctly forces a full pull next time).
+        if students:
+            last = students[-1]
+            server_cursor = (last.updated_at or last.created_at or now).isoformat()
+        elif since_cursor and since_cursor.strip():
+            server_cursor = since_cursor.strip()
+        else:
+            server_cursor = ""
+
         bundle_bytes = json.dumps(
             {
-                "server_cursor": now.isoformat(),
+                "server_cursor": server_cursor,
                 "upserts": upserts,
                 "deletes": deletes,
             },
@@ -875,7 +917,6 @@ class SyncService:
     ) -> Dict[str, Any]:
         """Lightweight metadata check so mobile can auto-apply small deltas silently and prompt only for big downloads."""
         SyncService._ensure_staff_actor(user)
-        now = _utc_now()
         stmt = select(func.count(Student.id))
         active_stmt = select(func.count(Student.id)).where(
             Student.is_active.is_(True),
@@ -891,6 +932,19 @@ class SyncService:
             stmt = stmt.where(Student.updated_at > parsed_since)
         pending_changes = int(db.scalar(stmt) or 0)
         server_active_count = int(db.scalar(active_stmt) or 0)
+        # latest_cursor must be a row key a pull can resume from, not `now`:
+        # use the greatest updated_at in scope (same scoping as the counts,
+        # without the since filter). Empty scope retains the caller's cursor.
+        max_stmt = select(func.max(Student.updated_at))
+        if user.role not in (UserRole.SUPER_ADMIN, UserRole.DEVELOPER):
+            max_stmt = max_stmt.select_from(Student).join(Cohort, Student.cohort_id == Cohort.id).where(Cohort.department_id == user.department_id)
+        max_updated = db.scalar(max_stmt)
+        if max_updated is not None:
+            latest_cursor = max_updated.isoformat()
+        elif since_cursor and since_cursor.strip():
+            latest_cursor = since_cursor.strip()
+        else:
+            latest_cursor = ""
         requires_prompt = pending_changes > 8
         if pending_changes == 0:
             summary_text = "All student photos are up to date."
@@ -900,7 +954,7 @@ class SyncService:
             summary_text = f"{pending_changes} small update(s) syncing silently."
         return {
             "pending_changes": pending_changes,
-            "latest_cursor": now.isoformat(),
+            "latest_cursor": latest_cursor,
             "requires_prompt": requires_prompt,
             "summary_text": summary_text,
             "server_active_count": server_active_count,

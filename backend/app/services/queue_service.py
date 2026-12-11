@@ -4,6 +4,7 @@ Implements atomic lease claiming, heartbeat renewal, and safe recovery from work
 """
 
 from datetime import datetime, timedelta, timezone
+import random
 from typing import Dict, List, Optional
 import uuid
 from sqlalchemy import select, and_, or_, update
@@ -15,6 +16,17 @@ from app.domain.models.job import VisionJob
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def retry_backoff_seconds(attempt_count: int) -> float:
+    """Exponential backoff (2s, 4s, 8s, ... capped at 60s) with +0–20% jitter.
+
+    Jitter desynchronises retries after a shared failure (e.g. a worker or DB
+    restart requeues many jobs at once) so they do not thundering-herd the
+    next claim cycle in lockstep.
+    """
+    base = min(60.0, float(2 ** max(1, attempt_count)))
+    return base + random.uniform(0.0, base * 0.2)
 
 
 class QueueService:
@@ -127,6 +139,10 @@ class QueueService:
                 VisionJob.attempt_count >= VisionJob.max_attempts,
             )
         )
+        # Bounded reap: this runs on every worker poll, so never lock an
+        # unbounded backlog in one transaction. Leftover rows are reaped on
+        # the next poll.
+        stmt = stmt.order_by(VisionJob.lease_expires_at.asc()).limit(200)
         stmt = stmt.with_for_update(skip_locked=True).execution_options(populate_existing=True)
         expired = list(db.execute(stmt).scalars().all())
         for job in expired:
@@ -160,8 +176,8 @@ class QueueService:
                 job.lease_expires_at = None
             else:
                 job.status = JobState.RETRYABLE_FAILURE
-                # Bounded backoff window: min 2s, max 60s
-                backoff_seconds = min(60, 2 ** max(1, job.attempt_count))
+                # Bounded exponential backoff with jitter: min 2s, max 72s
+                backoff_seconds = retry_backoff_seconds(job.attempt_count)
                 job.lease_expires_at = utc_now() + timedelta(seconds=backoff_seconds)
             job.error_message = error_message
 
@@ -187,7 +203,7 @@ class QueueService:
             job.lease_expires_at = None
         else:
             job.status = JobState.RETRYABLE_FAILURE
-            backoff_seconds = min(60, 2 ** max(1, job.attempt_count))
+            backoff_seconds = retry_backoff_seconds(job.attempt_count)
             job.lease_expires_at = now + timedelta(seconds=backoff_seconds)
 
         job.error_message = error_message

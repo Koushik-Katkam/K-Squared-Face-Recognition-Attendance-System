@@ -3,7 +3,7 @@
   "info": {
     "title": "K\u00b2 FRS Control Plane",
     "description": "Authoritative API Control Plane for KUCET Classroom Attendance Proposal System.",
-    "version": "1.0.0"
+    "version": "7.1.0"
   },
   "paths": {
     "/api/v1/health/liveness": {
@@ -78,7 +78,7 @@
           "Health & Observability"
         ],
         "summary": "Get Slos And Error Budgets",
-        "description": "Returns authoritative SLI, SLO performance tracking, and error budget accounting.",
+        "description": "Returns authoritative SLI, SLO performance tracking, and error budget accounting (staff only).",
         "operationId": "get_slos_and_error_budgets_api_v1_health_slos_get",
         "responses": {
           "200": {
@@ -91,7 +91,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/v1/health/circuit-breakers": {
@@ -100,7 +105,7 @@
           "Health & Observability"
         ],
         "summary": "Get Circuit Breakers Status",
-        "description": "Returns runtime status and trip counters for all downstream circuit breakers.",
+        "description": "Returns runtime status and trip counters for all downstream circuit breakers (staff only).",
         "operationId": "get_circuit_breakers_status_api_v1_health_circuit_breakers_get",
         "responses": {
           "200": {
@@ -113,7 +118,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/v1/health/queue/dead-letter": {

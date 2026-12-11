@@ -45,6 +45,11 @@ class CommitReceipt(Base):
     calibration_threshold: Mapped[Optional[float]] = mapped_column(Float, default=0.363, nullable=True)
     committed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
+    __table_args__ = (
+        # Receipt lookups filter session_id and order by version/committed_at.
+        Index("idx_commit_receipt_session_version", "session_id", "receipt_version", "committed_at"),
+    )
+
 
 class AuditEvent(Base):
     """

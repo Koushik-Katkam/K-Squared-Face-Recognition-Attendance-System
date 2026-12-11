@@ -25,7 +25,10 @@ def build_engine(database_url: str, **custom_kwargs):
     kwargs = {"echo": settings.DEBUG}
     url = make_url(database_url)
     if url.get_backend_name() == "sqlite":
-        kwargs["connect_args"] = {"check_same_thread": False}
+        # timeout=30: concurrent API/worker writers wait instead of failing
+        # immediately with "database is locked" (dev/test SQLite only;
+        # production mandates PostgreSQL — see config validator).
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
         if database_url in ("sqlite://", "sqlite:///:memory:"):
             from sqlalchemy.pool import StaticPool
             kwargs["poolclass"] = StaticPool
@@ -43,7 +46,20 @@ def build_engine(database_url: str, **custom_kwargs):
         connect_args["options"] = f"{options} -c statement_timeout={timeout}".strip()
         kwargs["connect_args"] = connect_args
     kwargs.update(custom_kwargs)
-    return create_engine(database_url, **kwargs)
+    built_engine = create_engine(database_url, **kwargs)
+    if url.get_backend_name() == "sqlite" and url.database not in (None, "", ":memory:"):
+        # File-backed SQLite (local dev): WAL lets one writer proceed while
+        # readers continue, and busy_timeout makes contender writers wait.
+        @event.listens_for(built_engine, "connect")
+        def _sqlite_pragmas(dbapi_connection, _record):
+            cursor = dbapi_connection.cursor()
+            try:
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=30000")
+            finally:
+                cursor.close()
+
+    return built_engine
 
 
 engine = build_engine(settings.sync_database_url)

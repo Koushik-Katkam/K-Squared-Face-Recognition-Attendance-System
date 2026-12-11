@@ -3,6 +3,7 @@ K² FRS — Safe Structured Telemetry & Logging.
 Enforces biometric privacy: raw frames, crops, embeddings, and secrets are strictly redacted.
 """
 
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import logging
@@ -10,6 +11,20 @@ import re
 import sys
 from typing import Any, Dict
 from app.core.config import settings
+
+# Correlation ID for the current async/task context. Set by the correlation
+# middleware in app.main; read by CorrelationIdFilter below so every log
+# record emitted while handling a request carries the same corr_id.
+correlation_id_ctx: ContextVar[str] = ContextVar("correlation_id", default="none")
+
+
+class CorrelationIdFilter(logging.Filter):
+    """Injects the context correlation ID onto every log record."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not hasattr(record, "correlation_id") or record.correlation_id in (None, ""):
+            record.correlation_id = correlation_id_ctx.get()
+        return True
 
 
 class SafePrivacyFormatter(logging.Formatter):
@@ -68,6 +83,7 @@ def setup_logging():
         defaults={"correlation_id": "none"},
     )
     handler.setFormatter(formatter)
+    handler.addFilter(CorrelationIdFilter())
 
     # Clean existing handlers
     logger.handlers.clear()
