@@ -100,3 +100,18 @@ In the event of network disruption, sensor failure, or lighting anomalies:
 | **SEV-3 (Medium)** | Individual mobile device synchronization error; non-blocking UI anomaly. | Rate limit triggered on single IP, image upload retry needed. | $\le 4$ hours | Helpdesk, App Maintainer |
 | **SEV-4 (Low)** | Minor cosmetic or documentation inconsistency. | Typo in report text, non-blocking telemetry delay. | Next Sprint | Repository Maintainers |
 
+---
+
+## 7. Postmortems & On-Call
+
+On-call escalation follows the SEV matrix above (DevOps Lead → Dean Academics for
+SEV-1; Computer Vision Engineer / Platform Admin for SEV-2). A named incident owner
+coordinates from declaration to mitigation and owns the postmortem.
+
+Every SEV-1/SEV-2 incident (and recurring SEV-3s) gets a blameless postmortem from
+[`docs/operations/POSTMORTEM_TEMPLATE.md`](operations/POSTMORTEM_TEMPLATE.md), saved under
+`docs/postmortems/YYYY-MM-DD-<slug>.md` within 2 business days. Action items must
+carry an owner, a due date, and a verification method (test, drill, or dashboard) —
+"fixed" without evidence does not close an action. Production-concerns status and
+accepted gaps live in [`docs/audit/PRODUCTION_CONCERNS_AUDIT.md`](audit/PRODUCTION_CONCERNS_AUDIT.md).
+

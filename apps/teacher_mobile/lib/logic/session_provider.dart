@@ -3,6 +3,7 @@ import '../core/database/session_draft_store.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import '../core/network/api_service.dart';
+import '../core/network/bidirectional_sync_service.dart';
 import '../core/network/offline_sync_journal.dart';
 import '../core/hardware/device_hardware_checker.dart';
 import '../data/models/domain_contracts.dart';
@@ -575,6 +576,9 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
         }
       }
     }
+    try {
+      await ref.read(bidirectionalSyncProvider).syncNow();
+    } catch (_) {}
     return syncedCount;
   }
 
@@ -611,6 +615,11 @@ class SessionNotifier extends Notifier<SessionWorkflowState> {
 }
 
 final sessionProvider = NotifierProvider<SessionNotifier, SessionWorkflowState>(SessionNotifier.new);
+
+final bidirectionalSyncProvider = Provider<BidirectionalSyncService>((ref) {
+  final api = ref.watch(apiProvider);
+  return BidirectionalSyncService(api: api);
+});
 
 final assignedOfferingsProvider = FutureProvider<List<Map<String, dynamic>>>((ref) async {
   final api = ref.watch(apiProvider);

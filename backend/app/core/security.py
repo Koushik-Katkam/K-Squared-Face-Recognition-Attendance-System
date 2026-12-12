@@ -189,3 +189,43 @@ def verify_clerk_session_token(token: str) -> Dict[str, Any]:
         raise AuthenticationError("Clerk session token has expired.", reason_code="CLERK_TOKEN_EXPIRED") from exc
     except Exception as exc:
         raise AuthenticationError("Clerk identity could not be verified.", reason_code="CLERK_TOKEN_INVALID") from exc
+
+
+def verify_google_id_token(token: str) -> Dict[str, Any]:
+    """
+    Verifies a Google Sign-In OAuth2 ID token against configured Google client IDs.
+    Returns decoded claims with verified email and Google subject (`sub`).
+    """
+    client_id = (settings.GOOGLE_OAUTH_CLIENT_ID or "").strip()
+    if not client_id:
+        raise AuthenticationError(
+            "Google Sign-In is not configured on this server.",
+            reason_code="GOOGLE_NOT_CONFIGURED",
+        )
+    try:
+        from google.auth.transport import requests as google_requests
+        from google.oauth2 import id_token as google_id_token
+
+        decoded = google_id_token.verify_oauth2_token(
+            token,
+            google_requests.Request(),
+            audience=client_id,
+        )
+        issuer = decoded.get("iss")
+        if issuer not in ("accounts.google.com", "https://accounts.google.com"):
+            raise ValueError("Invalid Google token issuer.")
+        return {
+            "sub": decoded.get("sub"),
+            "email": decoded.get("email"),
+            "email_verified": bool(decoded.get("email_verified", False)),
+            "name": decoded.get("name"),
+            "token_type": "google_id_token",
+            "google": decoded,
+        }
+    except AuthenticationError:
+        raise
+    except Exception as exc:
+        raise AuthenticationError(
+            "Google Sign-In could not be verified.",
+            reason_code="GOOGLE_TOKEN_INVALID",
+        ) from exc

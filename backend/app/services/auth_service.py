@@ -13,7 +13,7 @@ from app.core.config import settings
 from app.core.database import set_rls_session_context
 from app.core.security import (
     DUMMY_PASSWORD_HASH, create_access_token, hash_password, password_hash_needs_upgrade,
-    verify_clerk_session_token, verify_firebase_id_token, verify_password,
+    verify_clerk_session_token, verify_firebase_id_token, verify_google_id_token, verify_password,
 )
 from app.domain.enums import AuditAction, UserRole
 from app.domain.models.audit import AuditEvent
@@ -29,6 +29,7 @@ from app.schemas.auth import (
     ClerkProvisionRequest,
     ClerkProvisionResponse,
     FirebaseLoginRequest,
+    GoogleLoginRequest,
     LoginRequest,
     TokenResponse,
     UserCreate,
@@ -108,6 +109,75 @@ class AuthService:
         )
 
     @staticmethod
+    def _provision_student_by_verified_email(
+        db: Session,
+        *,
+        normalized_email: str,
+        roll_number: Optional[str],
+        firebase_uid: Optional[str],
+        reason_prefix: str,
+    ) -> User:
+        """Matches a verified email or roll number to an unclaimed active student profile."""
+        student = db.scalar(
+            select(Student).where(
+                func.lower(Student.institutional_email) == normalized_email,
+                Student.is_active.is_(True),
+            )
+        )
+        if not student and roll_number and roll_number.strip():
+            roll_norm = roll_number.strip().upper()
+            student = db.scalar(
+                select(Student).where(
+                    func.upper(Student.roll_number) == roll_norm,
+                    Student.is_active.is_(True),
+                )
+            )
+            if student and student.institutional_email and student.institutional_email.strip().lower() != normalized_email:
+                raise PermissionDeniedError(
+                    "This roll number is bound to a different institutional email address.",
+                    reason_code="STUDENT_EMAIL_MISMATCH",
+                )
+
+        if not student:
+            raise AuthenticationError(
+                "This email is not matched to an active student record. Enter your roll number or contact your coordinator.",
+                reason_code="USER_NOT_REGISTERED",
+            )
+
+        existing_claim = db.scalar(select(User.id).where(User.student_id == student.id))
+        if existing_claim:
+            raise PermissionDeniedError(
+                "This student profile is already linked to an active login account.",
+                reason_code="STUDENT_ALREADY_REGISTERED",
+            )
+
+        dept_id = db.scalar(select(Cohort.department_id).where(Cohort.id == student.cohort_id))
+        if not student.institutional_email:
+            student.institutional_email = normalized_email
+        user = User(
+            email=normalized_email,
+            hashed_password=hash_password(secrets.token_urlsafe(32)),
+            role=UserRole.STUDENT,
+            department_id=dept_id,
+            student_id=student.id,
+            firebase_uid=firebase_uid,
+            is_active=True,
+        )
+        db.add(user)
+        db.flush()
+        set_rls_session_context(db, user_id=user.id, role=UserRole.STUDENT.value, department_id=dept_id)
+        db.add(AuditEvent(
+            actor_id=user.id,
+            action=AuditAction.FIREBASE_IDENTITY_LINKED if firebase_uid else AuditAction.USER_STATUS_CHANGED,
+            reason=reason_prefix,
+            before_state={"linked": False},
+            after_state={"linked": True, "student_id": student.id},
+            correlation_id=f"stu-signup-{user.id[:8]}",
+        ))
+        db.flush()
+        return user
+
+    @staticmethod
     def authenticate_firebase_token(
         db: Session, creds: FirebaseLoginRequest, correlation_id: str = "firebase-sign-in",
     ) -> TokenResponse:
@@ -130,7 +200,7 @@ class AuthService:
 
             if not email_verified:
                 raise AuthenticationError(
-                    "Firebase email address has not been verified. Email verification is strictly required before institutional account linking.",
+                    "Email verification is required before linking this account.",
                     reason_code="EMAIL_NOT_VERIFIED",
                 )
 
@@ -157,72 +227,46 @@ class AuthService:
                 db.flush()
 
         if not user:
-            # Self-service student signup: match verified Firebase email or supplied roll number
-            # against an authorized, unclaimed active Student record in the database.
-            if not email or not email_verified:
-                raise AuthenticationError(
-                    "Verified Firebase email is required for student enrollment signup.",
-                    reason_code="EMAIL_NOT_VERIFIED",
-                )
-            normalized_email = email.strip().lower()
-            student = db.scalar(
-                select(Student).where(
-                    func.lower(Student.institutional_email) == normalized_email,
-                    Student.is_active.is_(True),
-                )
-            )
-            if not student and creds.roll_number and creds.roll_number.strip():
-                roll_norm = creds.roll_number.strip().upper()
-                student = db.scalar(
-                    select(Student).where(
-                        func.upper(Student.roll_number) == roll_norm,
-                        Student.is_active.is_(True),
-                    )
-                )
-                if student and student.institutional_email and student.institutional_email.strip().lower() != normalized_email:
-                    raise PermissionDeniedError(
-                        "This roll number is bound to a different institutional email address.",
-                        reason_code="STUDENT_EMAIL_MISMATCH",
-                    )
-
-            if not student:
-                raise AuthenticationError(
-                    "Firebase identity is not matched to an active student record in the institutional directory.",
-                    reason_code="USER_NOT_REGISTERED",
-                )
-
-            existing_claim = db.scalar(select(User.id).where(User.student_id == student.id))
-            if existing_claim:
-                raise PermissionDeniedError(
-                    "This student profile is already linked to an active login account.",
-                    reason_code="STUDENT_ALREADY_REGISTERED",
-                )
-
-            dept_id = db.scalar(select(Cohort.department_id).where(Cohort.id == student.cohort_id))
-            if not student.institutional_email:
-                student.institutional_email = normalized_email
-            user = User(
-                email=normalized_email,
-                hashed_password=hash_password(secrets.token_urlsafe(32)),
-                role=UserRole.STUDENT,
-                department_id=dept_id,
-                student_id=student.id,
+            user = AuthService._provision_student_by_verified_email(
+                db,
+                normalized_email=email.strip().lower(),
+                roll_number=creds.roll_number,
                 firebase_uid=firebase_uid,
-                is_active=True,
+                reason_prefix="Student self-registered via verified identity.",
             )
-            db.add(user)
-            db.flush()
-            set_rls_session_context(db, user_id=user.id, role=UserRole.STUDENT.value, department_id=dept_id)
-            db.add(AuditEvent(
-                actor_id=user.id,
-                action=AuditAction.FIREBASE_IDENTITY_LINKED,
-                reason="Student self-registered via verified Firebase identity.",
-                before_state={"firebase_linked": False},
-                after_state={"firebase_linked": True, "student_id": student.id},
-                correlation_id=f"fb-signup-{user.id[:8]}",
-            ))
-            db.flush()
 
+        return AuthService._complete_sign_in(db, user, creds.one_time_code, correlation_id)
+
+    @staticmethod
+    def authenticate_google_token(
+        db: Session, creds: GoogleLoginRequest, correlation_id: str = "google-sign-in",
+    ) -> TokenResponse:
+        if not settings.USE_GOOGLE_AUTH:
+            raise AuthenticationError("Google Sign-In is disabled.", reason_code="GOOGLE_DISABLED")
+
+        decoded = verify_google_id_token(creds.id_token)
+        email = decoded.get("email")
+        if not email or not decoded.get("email_verified"):
+            raise AuthenticationError(
+                "A verified Google email address is required.",
+                reason_code="EMAIL_NOT_VERIFIED",
+            )
+        normalized_email = str(email).strip().lower()
+        with _login_lookup(db, email=normalized_email):
+            user = db.scalar(select(User).where(func.lower(User.email) == normalized_email))
+
+        if user:
+            if not user.is_active:
+                raise AuthenticationError("Institutional account is inactive.", reason_code="USER_INACTIVE")
+            return AuthService._complete_sign_in(db, user, creds.one_time_code, correlation_id)
+
+        user = AuthService._provision_student_by_verified_email(
+            db,
+            normalized_email=normalized_email,
+            roll_number=creds.roll_number,
+            firebase_uid=None,
+            reason_prefix="Student registered via verified Google account.",
+        )
         return AuthService._complete_sign_in(db, user, creds.one_time_code, correlation_id)
 
     @staticmethod

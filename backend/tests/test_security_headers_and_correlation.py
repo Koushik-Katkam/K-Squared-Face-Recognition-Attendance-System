@@ -18,9 +18,11 @@ def test_security_headers_present_on_all_responses():
     headers = response.headers
     assert headers.get("X-Content-Type-Options") == "nosniff"
     assert headers.get("X-Frame-Options") == "DENY"
-    assert headers.get("X-XSS-Protection") == "1; mode=block"
+    assert headers.get("Content-Security-Policy") == "default-src 'none'; frame-ancestors 'none'"
     assert headers.get("Referrer-Policy") == "strict-origin-when-cross-origin"
     assert headers.get("Permissions-Policy") == "camera=(self), microphone=(), geolocation=()"
+    # Authenticated API JSON defaults to private/no-store unless an endpoint opts out.
+    assert headers.get("Cache-Control") == "private, no-store"
 
 
 def test_correlation_id_propagated_when_provided():

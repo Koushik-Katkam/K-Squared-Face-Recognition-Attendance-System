@@ -29,7 +29,10 @@ class ServiceLevelObjective:
     sli_measurement_unit: str
     error_budget_percentage: float
     alert_burn_rate_1h: float
-    _events: Deque[Tuple[float, bool]] = field(default_factory=deque)
+    # maxlen bounds memory for high-volume SLIs (api_availability records one
+    # event per HTTP request); the time-window prune alone is not a bound
+    # within a busy 30-day window.
+    _events: Deque[Tuple[float, bool]] = field(default_factory=lambda: deque(maxlen=100_000))
 
     def _prune(self, now_ts: Optional[float] = None) -> None:
         cutoff = (now_ts or time.time()) - (self.time_window_days * 86400.0)

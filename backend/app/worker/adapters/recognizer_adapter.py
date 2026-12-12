@@ -9,12 +9,14 @@ import hashlib
 import logging
 import math
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
 from PIL import Image
 import numpy as np
 import cv2
+from app.worker.adapters.model_discovery import cpu_session_options, first_existing, model_candidates
 from app.worker.contracts import EmbeddingResult, RetrievalCandidate, QualityResult
 
 logger = logging.getLogger(__name__)
@@ -81,20 +83,15 @@ class RecognizerAdapter:
             if use_finetuned
             else self.DEFAULT_FILENAME
         )
-        candidates = [
-            Path("backend/models") / preferred_filename,
-            Path("models") / preferred_filename,
-            Path(__file__).resolve().parent.parent.parent.parent / "models" / preferred_filename,
-            Path("/app/models") / preferred_filename,
-            Path("backend/models") / self.DEFAULT_FILENAME,
-            Path("models") / self.DEFAULT_FILENAME,
-            Path(__file__).resolve().parent.parent.parent.parent / "models" / self.DEFAULT_FILENAME,
-            Path("/app/models") / self.DEFAULT_FILENAME,
-        ]
-        for p in candidates:
-            resolved = p.resolve()
-            if resolved.is_file():
-                return resolved
+        # Preferred weights first (local/repo/container), then the default
+        # SFace artifact as fallback — same order as before the extraction
+        # to model_discovery.model_candidates.
+        candidates = model_candidates(preferred_filename, include_app=True) + model_candidates(
+            self.DEFAULT_FILENAME, include_app=True
+        )
+        found = first_existing(candidates)
+        if found is not None:
+            return found
         return Path("backend/models") / preferred_filename
 
     def _init_recognizer(self):
@@ -275,11 +272,16 @@ class RecognizerAdapter:
 
     _GALLERY_CACHE: Dict[Tuple[Tuple[str, ...], int, str], Tuple[List[str], np.ndarray, np.ndarray]] = {}
     _GALLERY_CACHE_MAX_ENTRIES: int = 32
+    # Guards get/set/clear: gallery prep runs from both the worker thread and
+    # FastAPI threadpool paths, and a clear() racing a set() previously could
+    # resurrect stale entries or exceed the bound.
+    _GALLERY_CACHE_LOCK = threading.Lock()
 
     @classmethod
     def invalidate_gallery_cache(cls) -> None:
         """Clears cached normalized gallery matrices after enrollment or consent mutations."""
-        cls._GALLERY_CACHE.clear()
+        with cls._GALLERY_CACHE_LOCK:
+            cls._GALLERY_CACHE.clear()
 
     @staticmethod
     def prepare_roster(enrolled_profiles: Dict[str, List[float]]) -> PreparedRoster:
@@ -320,7 +322,8 @@ class RecognizerAdapter:
             int(gallery_mat.shape[1]) if gallery_mat.ndim == 2 else cls.DEFAULT_EMBEDDING_DIM,
             digest.hexdigest(),
         )
-        cached = cls._GALLERY_CACHE.get(sig)
+        with cls._GALLERY_CACHE_LOCK:
+            cached = cls._GALLERY_CACHE.get(sig)
         if cached is not None:
             return cached
 
@@ -329,10 +332,17 @@ class RecognizerAdapter:
         safe_norms = np.where(norms > 0.0, norms, 1.0)
         normalized_mat = gallery_mat / safe_norms
 
-        if len(cls._GALLERY_CACHE) >= cls._GALLERY_CACHE_MAX_ENTRIES:
-            cls._GALLERY_CACHE.clear()
-        cls._GALLERY_CACHE[sig] = (student_ids, normalized_mat, valid_mask)
-        return student_ids, normalized_mat, valid_mask
+        with cls._GALLERY_CACHE_LOCK:
+            # Re-check: another thread may have populated this signature
+            # (or invalidated the cache) while we computed outside the lock.
+            cached = cls._GALLERY_CACHE.get(sig)
+            if cached is not None:
+                return cached
+            if len(cls._GALLERY_CACHE) >= cls._GALLERY_CACHE_MAX_ENTRIES:
+                cls._GALLERY_CACHE.clear()
+            entry = (student_ids, normalized_mat, valid_mask)
+            cls._GALLERY_CACHE[sig] = entry
+            return entry
 
     def search_exact_roster(
         self,

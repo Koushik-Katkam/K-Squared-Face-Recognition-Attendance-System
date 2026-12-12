@@ -109,7 +109,7 @@ class GovernanceService:
             )
 
         now = utc_now()
-        stmt = (
+        base_stmt = (
             select(Frame)
             .join(CaptureBatch, CaptureBatch.id == Frame.batch_id)
             .join(AttendanceSession, AttendanceSession.id == CaptureBatch.session_id)
@@ -122,48 +122,88 @@ class GovernanceService:
         )
 
         if request.session_id:
-            stmt = stmt.where(AttendanceSession.id == request.session_id)
+            base_stmt = base_stmt.where(AttendanceSession.id == request.session_id)
         else:
             cutoff = now - timedelta(days=request.retention_days)
-            stmt = stmt.where(AttendanceSession.finalized_at <= cutoff)
+            base_stmt = base_stmt.where(AttendanceSession.finalized_at <= cutoff)
 
-        # Lock frame rows while creating their durable intents. The retry worker
-        # uses the same path as this synchronous retention endpoint.
-        target_frames = list(db.scalars(stmt.with_for_update(of=Frame)).all())
-        record_ids = []
-        for frame in target_frames:
-            if frame.status in ("DELETION_PENDING", "DELETION_FAILED"):
-                existing = db.scalar(select(BiometricDeletionRecord.id).where(
-                    BiometricDeletionRecord.target_type == "RAW_FRAME",
-                    BiometricDeletionRecord.target_id == frame.id,
-                    BiometricDeletionRecord.storage_path == frame.storage_path,
-                ).limit(1))
+        # Batched purge: never lock every eligible frame (an unbounded set on a
+        # large deployment) in one transaction, and never query per frame.
+        # Each batch locks at most 200 rows (SKIP LOCKED so concurrent purge
+        # runs / the hourly worker sweep do not block each other), resolves
+        # existing deletion intents with one IN query, commits durable
+        # locators, then processes storage deletions before the next batch.
+        # Frames attempted in this call are excluded from later batches, so a
+        # deletion that fails stays DELETION_FAILED for the NEXT purge call
+        # (previous semantics) instead of looping forever here.
+        _PURGE_BATCH = 200
+        attempted_ids: set = set()
+        total_target_frames = 0
+        result = {"confirmed": 0, "freed_bytes": 0}
+        while True:
+            stmt = (
+                base_stmt.where(Frame.id.not_in(attempted_ids))
+                .order_by(Frame.id)
+                .limit(_PURGE_BATCH)
+                .with_for_update(of=Frame, skip_locked=True)
+            )
+            batch_frames = list(db.scalars(stmt).all())
+            if not batch_frames:
+                break
+            total_target_frames += len(batch_frames)
+            attempted_ids.update(f.id for f in batch_frames)
+
+            pending_frames = [
+                f for f in batch_frames if f.status in ("DELETION_PENDING", "DELETION_FAILED")
+            ]
+            existing_by_key = {}
+            if pending_frames:
+                for rec_id, target_id, path in db.execute(
+                    select(
+                        BiometricDeletionRecord.id,
+                        BiometricDeletionRecord.target_id,
+                        BiometricDeletionRecord.storage_path,
+                    ).where(
+                        BiometricDeletionRecord.target_type == "RAW_FRAME",
+                        BiometricDeletionRecord.target_id.in_([f.id for f in pending_frames]),
+                    )
+                ).all():
+                    existing_by_key.setdefault((target_id, path), rec_id)
+
+            record_ids: List[str] = []
+            new_records: List[BiometricDeletionRecord] = []
+            for frame in batch_frames:
+                existing = existing_by_key.get((frame.id, frame.storage_path))
                 if existing:
                     record_ids.append(existing)
                     continue
-
-            record = BiometricDeletionRecord(
-                target_type="RAW_FRAME", target_id=frame.id, storage_path=frame.storage_path,
-                roll_number="N/A", requested_by_user_id=user.id,
-            )
-            db.add(record)
+                record = BiometricDeletionRecord(
+                    target_type="RAW_FRAME", target_id=frame.id, storage_path=frame.storage_path,
+                    roll_number="N/A", requested_by_user_id=user.id,
+                )
+                new_records.append(record)
+                frame.status = "DELETION_PENDING"
+            db.add_all(new_records)
             db.flush()
-            record_ids.append(record.id)
-            frame.status = "DELETION_PENDING"
+            record_ids.extend(r.id for r in new_records)
 
-        # This endpoint returns measured removals. Commit the request and its
-        # durable locators first so a process crash leaves every asset recoverable.
-        db.commit()
-        result = GovernanceService.process_pending_biometric_deletions(
-            db, limit=len(record_ids), record_ids=record_ids,
-        )
+            # Commit the request and its durable locators first so a process
+            # crash leaves every asset recoverable.
+            db.commit()
+            batch_result = GovernanceService.process_pending_biometric_deletions(
+                db, limit=len(record_ids), record_ids=record_ids,
+            )
+            result["confirmed"] += batch_result["confirmed"]
+            result["freed_bytes"] += batch_result["freed_bytes"]
+            if len(batch_frames) < _PURGE_BATCH:
+                break
         # Emit append-only AuditEvent
         audit = AuditEvent(
             session_id=request.session_id,
             actor_id=user.id,
             action=AuditAction.DATA_PURGE_EXECUTED,
             reason=f"Raw classroom photo frame deletion processed per institutional retention policy (retention_days={request.retention_days}).",
-            before_state={"target_frames_count": len(target_frames)},
+            before_state={"target_frames_count": total_target_frames},
             after_state={"purged_frames_count": result["confirmed"], "freed_bytes": result["freed_bytes"]},
             correlation_id=correlation_id,
             timestamp=now,

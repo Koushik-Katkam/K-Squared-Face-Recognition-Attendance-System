@@ -6,7 +6,6 @@ from datetime import date, datetime, timezone, timedelta, time
 import hashlib
 import hmac
 import math
-import json
 from typing import List, Optional
 from sqlalchemy import select, and_, or_, delete, text
 from sqlalchemy.exc import IntegrityError
@@ -60,9 +59,6 @@ from app.schemas.academic import (
     FacultyScheduleEntry,
     StudentCreate,
     StudentUpdate,
-    StudentLifecycleUpdate,
-    CohortRolloverRequest,
-    CohortRolloverResponse,
     EnrollmentCreate,
 )
 
@@ -1066,12 +1062,19 @@ class AcademicService:
         target_year = data.academic_year.strip() if data.academic_year else None
 
         if target_dept or target_year:
-            cohort_stmt = select(Cohort).join(Department, Cohort.department_id == Department.id)
-            if target_dept:
-                cohort_stmt = cohort_stmt.where(Department.code == target_dept)
-            if target_year:
-                cohort_stmt = cohort_stmt.where(Cohort.academic_year == target_year)
-            matching_cohort = db.execute(cohort_stmt).scalars().first()
+            from app.services.sync_service import SyncService
+            eff_dept = target_dept or (
+                student.cohort.department.code
+                if student.cohort and student.cohort.department
+                else "ALL"
+            )
+            matching_cohort = SyncService._resolve_target_cohort(
+                db,
+                user=user,
+                department_code=eff_dept,
+                academic_year=target_year,
+                roll_number=student.roll_number,
+            )
             if matching_cohort:
                 student.cohort_id = matching_cohort.id
 
@@ -1096,6 +1099,7 @@ class AcademicService:
             "is_active": student.is_active,
         }
 
+        student.updated_at = datetime.now(timezone.utc)
         audit = AuditEvent(
             session_id=None,
             actor_id=user.id,
@@ -1106,6 +1110,7 @@ class AcademicService:
             correlation_id=correlation_id,
         )
         db.add(audit)
+        AcademicService._emit_directory_sync_event(db, student.cohort.department_id if student.cohort else None)
         db.commit()
         db.refresh(student)
         return student
@@ -1150,6 +1155,7 @@ class AcademicService:
             s.rejection_reason = "Biometric photograph deletion requested by developer."
             submissions_updated += 1
 
+        student.updated_at = datetime.now(timezone.utc)
         audit = AuditEvent(
             session_id=None,
             actor_id=user.id,
@@ -1160,6 +1166,7 @@ class AcademicService:
             correlation_id=correlation_id,
         )
         db.add(audit)
+        AcademicService._emit_directory_sync_event(db, student.cohort.department_id if student.cohort else None)
         db.commit()
 
         return {
@@ -1230,6 +1237,7 @@ class AcademicService:
             actor_id=user.id,
         )
 
+        student.updated_at = datetime.now(timezone.utc)
         audit = AuditEvent(
             session_id=None,
             actor_id=user.id,
@@ -1240,6 +1248,7 @@ class AcademicService:
             correlation_id=correlation_id,
         )
         db.add(audit)
+        AcademicService._emit_directory_sync_event(db, student.cohort.department_id if student.cohort else None)
         db.commit()
 
         return res
@@ -1288,6 +1297,7 @@ class AcademicService:
                 message="This student has academic or biometric history. Use lifecycle withdrawal to retain the ledger and request biometric erasure.",
                 reason_code="STUDENT_HISTORY_REQUIRES_WITHDRAWAL",
             )
+        dept_id = student.cohort.department_id if student.cohort else None
         if db.execute(delete(Student).where(Student.id == sid)).rowcount != 1:
             raise PermissionDeniedError(message="Student deletion is outside the authorized scope.")
 
@@ -1301,6 +1311,7 @@ class AcademicService:
             correlation_id=correlation_id,
         )
         db.add(audit)
+        AcademicService._emit_directory_sync_event(db, dept_id)
         db.commit()
 
         return {
@@ -1309,6 +1320,26 @@ class AcademicService:
             "full_name": name,
             "message": f"Student {name} ({roll}) deleted permanently from the database.",
         }
+
+    @staticmethod
+    def _emit_directory_sync_event(db: Session, department_id: Optional[str]) -> None:
+        from app.schemas.events import EventMessage, RealtimeEventType
+        from app.services.event_broadcaster import broadcaster
+        ts = datetime.now(timezone.utc).isoformat()
+        channels = ["global:sync"]
+        if department_id:
+            channels.append(f"department:{department_id}")
+        for ch in channels:
+            broadcaster._write_outbox(
+                EventMessage(
+                    event_type=RealtimeEventType.STUDENT_DIRECTORY_SYNC_REQUIRED,
+                    channel=ch,
+                    payload={"scope": "students", "updated_at": ts},
+                ),
+                db,
+            )
+        if db.get_bind().dialect.name != "postgresql":
+            broadcaster.dispatch_pending_outbox_events(db)
 
     # =========================================================================
     # Timetable, Substitutions & Rescheduled/Cancelled Exceptions

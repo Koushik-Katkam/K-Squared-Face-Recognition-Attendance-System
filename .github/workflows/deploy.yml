@@ -120,6 +120,8 @@ jobs:
           context: ./backend
           file: ./backend/Dockerfile
           push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: |
             ghcr.io/${{ steps.image.outputs.owner }}/k-squared-backend-api:latest
             ghcr.io/${{ steps.image.outputs.owner }}/k-squared-backend-api:${{ env.RELEASE_SHA }}
@@ -131,6 +133,8 @@ jobs:
           context: ./backend
           file: ./backend/Dockerfile.worker
           push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: |
             ghcr.io/${{ steps.image.outputs.owner }}/k-squared-vision-worker:latest
             ghcr.io/${{ steps.image.outputs.owner }}/k-squared-vision-worker:${{ env.RELEASE_SHA }}
@@ -142,6 +146,8 @@ jobs:
           context: ./apps/admin_console
           file: ./apps/admin_console/Dockerfile
           push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: |
             ghcr.io/${{ steps.image.outputs.owner }}/k-squared-admin-console:latest
             ghcr.io/${{ steps.image.outputs.owner }}/k-squared-admin-console:${{ env.RELEASE_SHA }}
@@ -270,7 +276,7 @@ jobs:
         run: |
           if [ -n "$DEPLOY_WEBHOOK_URL" ]; then
             echo "Triggering automated target host deployment webhook..."
-            curl -f -X POST "$DEPLOY_WEBHOOK_URL"
+            curl --fail --max-time 30 --retry 3 --retry-delay 5 -X POST "$DEPLOY_WEBHOOK_URL"
           else
             echo "DEPLOY_WEBHOOK_URL secret not configured. Skipping webhook trigger."
           fi

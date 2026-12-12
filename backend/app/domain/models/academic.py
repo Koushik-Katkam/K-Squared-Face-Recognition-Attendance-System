@@ -33,7 +33,9 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[UserRole] = mapped_column(String(20), default=UserRole.FACULTY, nullable=False)
-    department_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("departments.id"), nullable=True)
+    # index=True matches migration 5c62dd2f0b7a (ix_users_department_id);
+    # the model previously drifted from the migrated schema.
+    department_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("departments.id"), nullable=True, index=True)
     student_id: Mapped[Optional[str]] = mapped_column(String(36), ForeignKey("students.id", ondelete="SET NULL"), nullable=True, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     token_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
@@ -233,6 +235,7 @@ class FacultySubstitution(Base):
 
     __table_args__ = (
         Index("idx_substitution_lookup", "substitute_faculty_id", "offering_id", "substitution_date", "status"),
+        Index("idx_substitution_original", "original_faculty_id", "substitution_date", "status"),
     )
 
 

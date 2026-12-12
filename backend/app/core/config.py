@@ -39,7 +39,6 @@ class Settings(BaseSettings):
     ENVIRONMENT: Literal["development", "staging", "production", "test"] = "development"
     DEBUG: bool = False
     API_V1_STR: str = "/api/v1"
-    DEMO_SYNTHETIC_GALLERY: bool = False
     DEMO_ENABLED: bool = Field(
         default=True,
         description="Enable demo routes. Disabled by default in production; enabled only for dev/test",
@@ -97,11 +96,18 @@ class Settings(BaseSettings):
         description="Supabase Service Role Secret Key (configured via environment, never hardcoded in source)",
     )
 
-    # Firebase Authentication Integration (Students)
-    FIREBASE_PROJECT_ID: Optional[str] = "frs-project-9801a"
+    # Firebase Authentication Integration (Students, configured via env)
+    FIREBASE_PROJECT_ID: Optional[str] = None
     FIREBASE_CREDENTIALS_PATH: Optional[str] = None
     FIREBASE_WEB_API_KEY: Optional[str] = None
     USE_FIREBASE_AUTH: bool = True
+
+    # Google Sign-In OAuth Verification (configured via env, never hardcoded)
+    GOOGLE_OAUTH_CLIENT_ID: Optional[str] = None
+    USE_GOOGLE_AUTH: bool = True
+
+    # End-to-End Encrypted Sync EC P-256 Private Key PEM (optional in dev; env-managed in prod)
+    SYNC_E2EE_PRIVATE_KEY_PEM: SecretStr = SecretStr("")
 
     # Clerk Authentication Integration (Faculty, Admins, Super Admins, Developers)
     CLERK_SECRET_KEY: Optional[str] = None

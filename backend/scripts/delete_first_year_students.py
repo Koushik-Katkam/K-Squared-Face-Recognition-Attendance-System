@@ -1,9 +1,10 @@
 """
-K² FRS — Delete All First Year Students.
-Only deletes First Year (2026-2030 / 26567T...) students from PostgreSQL.
-All other cohorts are strictly preserved.
+K² FRS — Cleanup Utility for Cohort Maintenance.
+Deletes student records matching a caller-supplied roll prefix / academic year label.
 """
 
+import argparse
+import os
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -14,55 +15,67 @@ from app.domain.models.academic import User
 from app.services.academic_service import AcademicService
 from sqlalchemy import text
 
-def delete_all_first_years():
+
+def _escape_like(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def delete_cohort_students(admin_email: str, roll_prefix: str, academic_year: str | None) -> None:
+    clean_prefix = roll_prefix.strip().upper()
+    if not clean_prefix:
+        raise SystemExit("--roll-prefix must be non-empty.")
+
     db = SessionLocal()
-    dev = db.query(User).filter(User.email == "koushikkatkam@gmail.com").first()
-    if not dev:
-        raise RuntimeError("Developer koushikkatkam@gmail.com not found")
+    try:
+        actor = db.query(User).filter(User.email == admin_email.strip().lower()).first()
+        if not actor:
+            raise RuntimeError(f"Admin user '{admin_email}' not found")
 
-    # Find First Year submissions
-    first_year_subs = db.query(EnrollmentSubmission).filter(
-        (EnrollmentSubmission.academic_year == "2026-2030 (First Year)") |
-        (EnrollmentSubmission.roll_number.like("26567T%"))
-    ).all()
+        like_pattern = f"{_escape_like(clean_prefix)}%"
+        sub_filter = EnrollmentSubmission.roll_number.like(like_pattern, escape="\\")
+        if academic_year and academic_year.strip():
+            sub_filter = sub_filter | (EnrollmentSubmission.academic_year == academic_year.strip())
+        target_subs = db.query(EnrollmentSubmission).filter(sub_filter).all()
+        target_rolls = {sub.roll_number for sub in target_subs}
 
-    first_year_rolls = set(sub.roll_number for sub in first_year_subs)
+        students = db.query(Student).filter(
+            (Student.roll_number.in_(target_rolls)) | Student.roll_number.like(like_pattern, escape="\\")
+        ).all()
 
-    # Find First Year students
-    first_year_students = db.query(Student).filter(
-        (Student.roll_number.in_(first_year_rolls)) |
-        (Student.roll_number.like("26567T%"))
-    ).all()
+        deleted_count = 0
+        for s in students:
+            AcademicService.delete_student(
+                db=db,
+                student_id=s.id,
+                user=actor,
+                correlation_id=f"purge-cohort-{s.id[:8]}",
+            )
+            deleted_count += 1
 
-    print(f"Found {len(first_year_students)} First Year students to delete:")
-    for s in first_year_students:
-        print(f"  Deleting: {s.roll_number} - {s.full_name}")
+        if academic_year and academic_year.strip():
+            db.execute(
+                text(
+                    "DELETE FROM enrollment_submissions WHERE academic_year = :ay OR roll_number LIKE :pat ESCAPE '\\'"
+                ),
+                {"ay": academic_year.strip(), "pat": like_pattern},
+            )
+        else:
+            db.execute(
+                text("DELETE FROM enrollment_submissions WHERE roll_number LIKE :pat ESCAPE '\\'"),
+                {"pat": like_pattern},
+            )
+        db.commit()
+        print(f"Purged {deleted_count} student records.")
+    finally:
+        db.close()
 
-    deleted_count = 0
-    for s in first_year_students:
-        res = AcademicService.delete_student(
-            db=db,
-            student_id=s.id,
-            user=dev,
-            correlation_id=f"purge-first-year-{s.roll_number}",
-        )
-        deleted_count += 1
-
-    # Clean up any remaining First Year submissions
-    db.execute(text("""
-        DELETE FROM enrollment_submissions 
-        WHERE academic_year = '2026-2030 (First Year)' 
-           OR roll_number LIKE '26567T%'
-    """))
-    db.commit()
-
-    print(f"\nSuccessfully deleted {deleted_count} First Year students and purged all submissions.")
-
-    # Show remaining students
-    remaining = db.query(Student).all()
-    print(f"\nRemaining students in database ({len(remaining)} total):")
-    for r in remaining:
-        print(f"  Preserved: {r.roll_number} - {r.full_name}")
 
 if __name__ == "__main__":
-    delete_all_first_years()
+    parser = argparse.ArgumentParser(description="Clean up student cohort records.")
+    parser.add_argument("--admin-email", default=os.environ.get("ADMIN_EMAIL", ""))
+    parser.add_argument("--roll-prefix", required=True)
+    parser.add_argument("--academic-year", default=None)
+    args = parser.parse_args()
+    if not args.admin_email:
+        raise SystemExit("--admin-email or ADMIN_EMAIL environment variable is required.")
+    delete_cohort_students(args.admin_email, args.roll_prefix, args.academic_year)

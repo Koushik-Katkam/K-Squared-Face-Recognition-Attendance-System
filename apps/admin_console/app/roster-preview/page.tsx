@@ -1,35 +1,54 @@
-import React from "react";
-import { Eye, Lock, ShieldCheck, CheckCircle2, AlertTriangle, Database } from "lucide-react";
-import { getStudents, StudentListItem } from "@/lib/api";
+"use client";
 
-export const dynamic = "force-dynamic";
+import React, { useEffect, useState } from "react";
+import { Eye, Lock, ShieldCheck, CheckCircle2, AlertTriangle, Database } from "lucide-react";
+import { getOfferings, getStudents, StudentListItem, SubjectOfferingItem } from "@/lib/api";
 
 interface FrozenRosterItem {
   id: string;
   rollNumber: string;
   fullName: string;
   cohort: string;
-  templateEnrolled: boolean;
+  biometricReady: boolean;
   consentSigned: boolean;
-  status: "ACTIVE" | "ON_LEAVE";
+  status: string;
 }
 
-export default async function LiveRosterPreviewPage() {
-  const serverStudents = await getStudents();
+export default function LiveRosterPreviewPage() {
+  const [serverStudents, setServerStudents] = useState<StudentListItem[] | null>(null);
+  const [serverOfferings, setServerOfferings] = useState<SubjectOfferingItem[] | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    Promise.all([getStudents(), getOfferings()])
+      .then(([stus, offs]) => {
+        if (!mounted) return;
+        setServerStudents(stus);
+        setServerOfferings(offs);
+      })
+      .catch(() => {
+        // Keep unauthenticated/offline fallback state cleanly
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const isLive = serverStudents !== null;
+  const activeOffering = (serverOfferings ?? []).find((o) => o.is_active) ?? (serverOfferings ?? [])[0] ?? null;
 
   const roster: FrozenRosterItem[] = (serverStudents || []).map((s: StudentListItem) => ({
     id: s.id,
     rollNumber: s.roll_number,
     fullName: s.full_name,
-    cohort: `Term ${s.current_term}`,
-    templateEnrolled: Boolean(s.consent_signed),
-    consentSigned: s.consent_signed ?? false,
-    status: (s.status as "ACTIVE" | "ON_LEAVE") || "ACTIVE",
+    cohort: s.current_term ? `Term ${s.current_term}` : "Unassigned",
+    biometricReady: Boolean(s.consent_signed) && s.status === "ACTIVE",
+    consentSigned: Boolean(s.consent_signed),
+    status: s.status || "ACTIVE",
   }));
 
   const totalEligible = roster.length;
-  const biometricReady = roster.filter((s) => s.templateEnrolled && s.consentSigned).length;
+  const biometricReady = roster.filter((s) => s.biometricReady && s.consentSigned).length;
   const pendingConsentOrTemplate = totalEligible - biometricReady;
 
   return (
@@ -46,40 +65,48 @@ export default async function LiveRosterPreviewPage() {
         </div>
         <div className="flex items-center space-x-3">
           <div className="flex items-center space-x-1.5 text-xs font-semibold px-3 py-1.5 rounded-full border bg-white shadow-xs">
-            <Database className={`w-3.5 h-3.5 ${isLive ? "text-emerald-600" : "text-slate-400"}`} />
-            <span className={isLive ? "text-emerald-700 font-mono" : "text-slate-600"}>
-              {isLive ? "LIVE CONTROL PLANE" : "ROSTER DATABASE"}
+            <Database className={`w-3.5 h-3.5 ${isLive ? "text-emerald-600" : "text-rose-500"}`} />
+            <span className={isLive ? "text-emerald-700 font-mono" : "text-rose-700"}>
+              {isLive ? "LIVE CONTROL PLANE" : "SERVER OFFLINE"}
             </span>
           </div>
-          <div className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+          <div className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border ${isLive ? "bg-emerald-50 text-emerald-800 border-emerald-200" : "bg-slate-50 text-slate-600 border-slate-200"}`}>
             <Lock className="w-3.5 h-3.5" />
-            <span>Snapshot Verified</span>
+            <span>{isLive ? "Authoritative DB" : "Sign in to load"}</span>
           </div>
         </div>
       </div>
 
-      {/* Target Offering Card */}
+      {/* Live Target Offering Card */}
       <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-xs">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="text-xs uppercase font-semibold text-slate-500 tracking-wider">
-              Selected Target Offering
+              Active Subject Offering
             </div>
             <div className="text-lg font-serif font-bold text-institutional-navy mt-1">
-              CS401: Distributed Systems & Cloud Computing
+              {activeOffering
+                ? `${activeOffering.subject_code ?? "Offering"}${activeOffering.subject_name ? `: ${activeOffering.subject_name}` : ""}`
+                : "No active offering configured in database"}
             </div>
             <div className="text-xs text-slate-500 mt-0.5">
-              Cohort: B.Tech CSE Class of 2026 (Section A) • Term: Semester VII (Odd 2026)
+              {activeOffering
+                ? `Cohort: ${activeOffering.cohort_name ?? activeOffering.cohort_id} • Section: ${activeOffering.section}`
+                : "Configure subject offerings under Academic Structure to freeze session rosters."}
             </div>
           </div>
           <div className="flex items-center space-x-4 border-t sm:border-t-0 sm:border-l border-slate-200 pt-3 sm:pt-0 sm:pl-6">
             <div>
-              <div className="text-xs text-slate-500">Planned Units</div>
-              <div className="text-xl font-bold text-slate-800 font-mono">2 Units</div>
+              <div className="text-xs text-slate-500">Default Planned Units</div>
+              <div className="text-xl font-bold text-slate-800 font-mono">
+                {activeOffering ? `${activeOffering.planned_units_default} Units` : "-"}
+              </div>
             </div>
             <div>
-              <div className="text-xs text-slate-500">Assigned Faculty</div>
-              <div className="text-sm font-semibold text-slate-800">Dr. M. Soujanya</div>
+              <div className="text-xs text-slate-500">Total Live Offerings</div>
+              <div className="text-sm font-semibold text-slate-800">
+                {serverOfferings ? serverOfferings.length : 0}
+              </div>
             </div>
           </div>
         </div>
@@ -151,7 +178,7 @@ export default async function LiveRosterPreviewPage() {
             <tbody className="divide-y divide-slate-100">
               {roster.length > 0 ? (
                 roster.map((student) => {
-                  const isReady = student.templateEnrolled && student.consentSigned;
+                  const isReady = student.biometricReady && student.consentSigned;
                   return (
                     <tr key={student.id} className="hover:bg-slate-50/60 transition-colors">
                       <td className="px-6 py-4 font-mono font-bold text-institutional-blue">
@@ -164,8 +191,8 @@ export default async function LiveRosterPreviewPage() {
                         {student.cohort}
                       </td>
                       <td className="px-6 py-4 text-center">
-                        <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold border ${student.templateEnrolled ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-amber-50 text-amber-700 border-amber-200"}`}>
-                          {student.templateEnrolled ? "Enrolled (128-d)" : "Missing"}
+                        <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold border ${student.status === "ACTIVE" ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-amber-50 text-amber-700 border-amber-200"}`}>
+                          {student.status}
                         </span>
                       </td>
                       <td className="px-6 py-4 text-center">

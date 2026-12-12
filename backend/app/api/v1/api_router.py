@@ -3,7 +3,7 @@ K² FRS — Central API v1 Router.
 """
 
 from fastapi import APIRouter
-from app.api.v1 import health, auth, academic, sessions, capture, review, attendance, audit, governance, enrollment, student, demo, events
+from app.api.v1 import health, auth, academic, sessions, capture, review, attendance, audit, governance, enrollment, student, demo, events, sync
 from app.core.config import settings
 
 api_router = APIRouter()
@@ -25,3 +25,4 @@ if settings.ENVIRONMENT in ("development", "test") and getattr(settings, "DEMO_E
     api_router.include_router(demo.router)
 
 api_router.include_router(events.router)
+api_router.include_router(sync.router)

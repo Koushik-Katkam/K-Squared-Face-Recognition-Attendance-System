@@ -105,12 +105,10 @@ def test_role_hierarchy_faculty_cannot_act_as_sub_admin(db_session: Session):
     assert faculty_guard(sub_admin_user).id == sub_admin_user.id
 
 
-def test_demo_biometric_endpoints_privacy_guard(test_client: TestClient, db_session, seed_data, monkeypatch):
+def test_demo_biometric_endpoints_privacy_guard(test_client: TestClient, db_session, seed_data):
     """An institutional profile can never populate the demonstration gallery."""
-    from app.core.config import settings
     from app.domain.models.student import EnrollmentProfile
 
-    monkeypatch.setattr(settings, "DEMO_SYNTHETIC_GALLERY", False)
     student = seed_data["students"][0]
     db_session.add(EnrollmentProfile(
         student_id=student.id, model_artifact_id="test_sface_model_sha256",

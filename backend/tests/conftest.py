@@ -21,8 +21,19 @@ from app.core.config import settings
 
 test_db_url = "sqlite://"
 os.environ["DATABASE_URL"] = test_db_url
+os.environ["IMAGE_STORAGE_PROVIDER"] = "local"
+os.environ["CLOUDINARY_CLOUD_NAME"] = ""
+os.environ["CLOUDINARY_API_KEY"] = ""
+os.environ["CLOUDINARY_API_SECRET"] = ""
+os.environ["CLOUDINARY_URL"] = ""
 settings.ENVIRONMENT = "test"
 settings.DATABASE_URL = test_db_url
+settings.IMAGE_STORAGE_PROVIDER = "local"
+settings.CLOUDINARY_CLOUD_NAME = None
+settings.CLOUDINARY_API_KEY = None
+settings.CLOUDINARY_API_SECRET = None
+settings.CLOUDINARY_URL = None
+settings.STORAGE_DIR = str(Path(tempfile.gettempdir()) / "k2_frs_test_storage")
 
 from app.core.database import Base, get_db, engine, SessionLocal
 TestSessionLocal = SessionLocal
@@ -180,3 +191,78 @@ def seed_data(db_session: Session):
         "offering": offering,
         "students": [s1, s2, s3],
     }
+
+
+@pytest.fixture
+def make_session(db_session: Session, seed_data):
+    """Factory for the session+units+roster-snapshot setup repeated across suites.
+
+    Returns {"session", "units", "snapshot"}; defaults mirror the historical
+    blocks (IN_REVIEW, conducted PENDING units, snapshot over seed students).
+    """
+    from app.domain.enums import SessionState, UnitStatus
+    from app.domain.models.session import (
+        AttendanceSession,
+        AttendanceUnit,
+        RosterSnapshot,
+        SnapshotStudentItem,
+    )
+
+    def _make(
+        *,
+        planned_units: int = 1,
+        state=None,
+        finalized_at=None,
+        students=None,
+        with_units: bool = True,
+        with_snapshot: bool = True,
+    ):
+        roster = list(students) if students is not None else list(seed_data["students"])
+        session = AttendanceSession(
+            offering_id=seed_data["offering"].id,
+            faculty_id=seed_data["faculty"].id,
+            state=state or SessionState.IN_REVIEW,
+            planned_units=planned_units,
+            finalized_at=finalized_at,
+        )
+        db_session.add(session)
+        db_session.flush()
+
+        units = []
+        if with_units:
+            units = [
+                AttendanceUnit(
+                    session_id=session.id,
+                    unit_index=i,
+                    is_conducted=True,
+                    status=UnitStatus.PENDING,
+                )
+                for i in range(1, planned_units + 1)
+            ]
+            db_session.add_all(units)
+            db_session.flush()
+
+        snapshot = None
+        if with_snapshot:
+            snapshot = RosterSnapshot(
+                session_id=session.id,
+                snapshot_version=1,
+                total_eligible_students=len(roster),
+            )
+            db_session.add(snapshot)
+            db_session.flush()
+            for s in roster:
+                db_session.add(
+                    SnapshotStudentItem(
+                        snapshot_id=snapshot.id,
+                        student_id=s.id,
+                        roll_number=s.roll_number,
+                        full_name=s.full_name,
+                        cohort_id=s.cohort_id,
+                    )
+                )
+            db_session.flush()
+
+        return {"session": session, "units": units, "snapshot": snapshot}
+
+    return _make

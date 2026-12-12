@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import '../widgets/ui_formatters.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/auth/external_auth_service.dart';
 import '../../core/theme/app_theme.dart';
@@ -14,11 +15,14 @@ class LoginScreen extends ConsumerStatefulWidget {
   ConsumerState<LoginScreen> createState() => _LoginScreenState();
 }
 
-enum _AuthSurfaceTab { staffClerk, studentFirebase }
+enum _AuthSurfaceTab { staff, student }
 
-enum _StaffAuthMethod { clerkOtp, clerkPassword, localPassword }
+enum _StaffAuthMethod { emailOtp, emailPassword, campusPassword }
 
 class _LoginScreenState extends ConsumerState<LoginScreen> {
+  static const String _googleServerClientIdOverride =
+      String.fromEnvironment('GOOGLE_SERVER_CLIENT_ID', defaultValue: '');
+
   final _externalAuth = ExternalAuthService();
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
@@ -26,8 +30,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   final _rollNumberController = TextEditingController();
   final _oneTimeCodeController = TextEditingController();
 
-  _AuthSurfaceTab _activeTab = _AuthSurfaceTab.staffClerk;
-  _StaffAuthMethod _staffMethod = _StaffAuthMethod.clerkOtp;
+  _AuthSurfaceTab _activeTab = _AuthSurfaceTab.staff;
+  _StaffAuthMethod _staffMethod = _StaffAuthMethod.emailOtp;
+  bool _showManualLogin = false;
   bool _studentSignUpMode = false;
   bool _obscurePassword = true;
   bool _providerBusy = false;
@@ -35,6 +40,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   ClerkSignInChallenge? _clerkChallenge;
   String? _cachedClerkFrontendUrl;
   String? _cachedFirebaseApiKey;
+  String? _cachedGoogleClientId;
 
   @override
   void dispose() {
@@ -61,7 +67,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
             children: [
               Icon(Icons.dns_outlined, color: AppTheme.primaryNavy),
               SizedBox(width: 10),
-              Text('Server Endpoint', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              Text('Server Connection', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
             ],
           ),
           content: Column(
@@ -69,14 +75,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'Configure the FastAPI control plane endpoint URL (e.g. host machine LAN IP on Wi-Fi or public tunnel):',
+                'Enter your college server address or local network URL:',
                 style: TextStyle(fontSize: 13, color: AppTheme.textMutedLight),
               ),
               const SizedBox(height: 14),
               TextField(
                 controller: urlController,
                 decoration: InputDecoration(
-                  labelText: 'API Base URL',
+                  labelText: 'Server Address',
                   hintText: 'https://api.frs.kucet.ac.in/api/v1',
                   border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                   contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -88,7 +94,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 runSpacing: 4,
                 children: [
                   ActionChip(
-                    label: const Text('ADB Reverse (Phone)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                    label: const Text('Phone USB Cable', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
                     backgroundColor: AppTheme.statusMatched.withValues(alpha: 0.15),
                     onPressed: () {
                       setDialogState(() {
@@ -98,7 +104,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     },
                   ),
                   ActionChip(
-                    label: const Text('Local Host / Proxy', style: TextStyle(fontSize: 11)),
+                    label: const Text('Local Network', style: TextStyle(fontSize: 11)),
                     onPressed: () {
                       setDialogState(() {
                         urlController.text = 'http://127.0.0.1:8080/api/v1';
@@ -129,7 +135,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
               const Padding(
                 padding: EdgeInsets.only(top: 4),
                 child: Text(
-                  'Physical phone (RMX5003): use ADB Reverse, Local Proxy, or institution LAN/TLS URL. 10.0.2.2 is for PC emulator only.',
+                  'On a phone: use Phone USB Cable, Wi-Fi LAN, or your college web address.',
                   style: TextStyle(fontSize: 10, color: AppTheme.textMutedLight),
                 ),
               ),
@@ -192,12 +198,12 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                         final currentUrl = urlController.text.trim();
                         final is10022 = currentUrl.contains('10.0.2.2');
                         testResult = ok
-                            ? 'Connected successfully (HTTP 200)'
+                            ? 'Connected successfully'
                             : (is10022
-                                ? 'Unreachable: 10.0.2.2 is only for PC emulators. On physical phone (RMX5003), tap "ADB Reverse" or "Ngrok Tunnel".'
+                                ? 'Could not reach server. On a phone, tap "Phone USB Cable" or "Wi-Fi LAN".'
                                 : (api.lastConnectionError != null
-                                    ? 'Unreachable: ${api.lastConnectionError}'
-                                    : 'Server unreachable. Verify host IP & port.'));
+                                    ? 'Could not reach server: ${api.lastConnectionError}'
+                                    : 'Server unreachable. Check the address and Wi-Fi connection.'));
                         if (!ok) api.baseUrl = prev;
                       });
                     },
@@ -236,16 +242,117 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   }
 
   Future<Map<String, dynamic>> _ensureProviderConfig() async {
-    if (_cachedClerkFrontendUrl != null && _cachedFirebaseApiKey != null) {
+    if (_cachedClerkFrontendUrl != null && _cachedFirebaseApiKey != null && _cachedGoogleClientId != null) {
       return {
         'clerk_frontend_api_url': _cachedClerkFrontendUrl,
         'firebase_api_key': _cachedFirebaseApiKey,
+        'google_client_id': _cachedGoogleClientId,
       };
     }
-    final cfg = await ref.read(apiProvider).getAuthProviders();
-    _cachedClerkFrontendUrl = cfg['clerk_frontend_api_url']?.toString() ?? _cachedClerkFrontendUrl;
-    _cachedFirebaseApiKey = cfg['firebase_api_key']?.toString() ?? _cachedFirebaseApiKey;
-    return cfg;
+    try {
+      final cfg = await ref.read(apiProvider).getAuthProviders();
+      _cachedClerkFrontendUrl = cfg['clerk_frontend_api_url']?.toString() ?? _cachedClerkFrontendUrl;
+      _cachedFirebaseApiKey = cfg['firebase_api_key']?.toString() ?? _cachedFirebaseApiKey;
+      _cachedGoogleClientId = cfg['google_client_id']?.toString() ?? _cachedGoogleClientId;
+      return cfg;
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<String?> _promptRollNumberDialog() async {
+    final controller = TextEditingController(text: _rollNumberController.text.trim());
+    final res = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        title: const Text('Link Your Roll Number', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'First time signing in with this Google account? Enter your college roll number once to link your profile.',
+              style: TextStyle(fontSize: 13, color: AppTheme.textMutedLight),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: controller,
+              textCapitalization: TextCapitalization.characters,
+              inputFormatters: [UpperCaseTextInputFormatter()],
+              autocorrect: false,
+              enableSuggestions: false,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: 'Roll Number',
+                hintText: 'e.g. ROLL0001',
+                border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    return (res != null && res.isNotEmpty) ? res : null;
+  }
+
+  Future<void> _handleGoogleSignIn() async {
+    setState(() {
+      _providerBusy = true;
+      _statusMessage = null;
+    });
+    try {
+      final cfg = await _ensureProviderConfig();
+      final clientId = (cfg['google_client_id']?.toString() ?? _cachedGoogleClientId ?? _googleServerClientIdOverride).trim();
+      final googleIdToken = await _externalAuth.signInWithGoogle(
+        serverClientId: clientId.isEmpty ? null : clientId,
+      );
+
+      ref.read(apiProvider).liveDemoMode = true;
+      final existingRoll = _rollNumberController.text.trim();
+      bool ok = await ref.read(authProvider.notifier).loginWithGoogle(
+        googleIdToken: googleIdToken,
+        rollNumber: existingRoll.isEmpty ? null : existingRoll,
+        oneTimeCode: _oneTimeCodeController.text,
+      );
+
+      if (!ok && _activeTab == _AuthSurfaceTab.student && mounted) {
+        final err = (ref.read(authProvider).errorMessage ?? '').toLowerCase();
+        if (err.contains('not registered') || err.contains('roll number') || err.contains('not matched')) {
+          final enteredRoll = await _promptRollNumberDialog();
+          if (enteredRoll != null && mounted) {
+            _rollNumberController.text = enteredRoll;
+            ok = await ref.read(authProvider.notifier).loginWithGoogle(
+              googleIdToken: googleIdToken,
+              rollNumber: enteredRoll,
+              oneTimeCode: _oneTimeCodeController.text,
+            );
+          }
+        }
+      }
+
+      if (!mounted) return;
+      _oneTimeCodeController.clear();
+      if (!ok) {
+        final msg = ref.read(authProvider).errorMessage;
+        if (msg != null && msg.isNotEmpty) {
+          _showSnack(msg, isError: true);
+        }
+      }
+    } catch (e) {
+      final msg = e.toString().replaceFirst('Exception: ', '');
+      _showSnack(msg, isError: true);
+    } finally {
+      if (mounted) setState(() => _providerBusy = false);
+    }
   }
 
   Future<void> _handleStaffSubmit() async {
@@ -255,7 +362,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       return;
     }
 
-    if (_staffMethod == _StaffAuthMethod.localPassword) {
+    if (_staffMethod == _StaffAuthMethod.campusPassword) {
       final password = _passwordController.text;
       if (password.isEmpty) {
         _showSnack('Please enter your password.', isError: true);
@@ -285,11 +392,11 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       final cfg = await _ensureProviderConfig();
       final clerkUrl = cfg['clerk_frontend_api_url']?.toString();
       if (clerkUrl == null || clerkUrl.isEmpty) {
-        throw const ExternalAuthException('Clerk is not configured on the connected FastAPI server.');
+        throw const ExternalAuthException('Email verification sign-in is not enabled on this server.');
       }
 
       String? sessionJwt;
-      if (_staffMethod == _StaffAuthMethod.clerkOtp) {
+      if (_staffMethod == _StaffAuthMethod.emailOtp) {
         if (_clerkChallenge == null) {
           final ch = await _externalAuth.startClerkEmailCode(frontendApiUrl: clerkUrl, email: email);
           if (ch.instantSessionJwt != null) {
@@ -298,7 +405,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
             if (mounted) {
               setState(() {
                 _clerkChallenge = ch;
-                _statusMessage = '6-digit Clerk verification code sent to $email.';
+                _statusMessage = 'Verification code sent to $email.';
                 _providerBusy = false;
               });
             }
@@ -318,7 +425,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       } else {
         final pw = _passwordController.text;
         if (pw.isEmpty) {
-          throw const ExternalAuthException('Enter your Clerk password.');
+          throw const ExternalAuthException('Enter your password.');
         }
         sessionJwt = await _externalAuth.signInClerkWithPassword(
           frontendApiUrl: clerkUrl,
@@ -328,7 +435,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       }
 
       if (sessionJwt == null || sessionJwt.isEmpty) {
-        throw const ExternalAuthException('Clerk session token missing.');
+        throw const ExternalAuthException('Unable to complete sign-in. Please try again.');
       }
 
       ref.read(apiProvider).liveDemoMode = true;
@@ -341,7 +448,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       _passwordController.clear();
       _oneTimeCodeController.clear();
       if (!ok) {
-        _showSnack(ref.read(authProvider).errorMessage ?? 'Clerk login rejected.', isError: true);
+        _showSnack(ref.read(authProvider).errorMessage ?? 'Access denied. Contact your administrator.', isError: true);
       }
     } catch (e) {
       _showSnack(e.toString().replaceFirst('Exception: ', ''), isError: true);
@@ -356,7 +463,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     final roll = _rollNumberController.text.trim();
 
     if (email.isEmpty || password.isEmpty) {
-      _showSnack('Enter your Firebase email and password.', isError: true);
+      _showSnack('Enter your email and password.', isError: true);
       return;
     }
 
@@ -368,7 +475,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
       final cfg = await _ensureProviderConfig();
       final fbKey = cfg['firebase_api_key']?.toString();
       if (fbKey == null || fbKey.isEmpty) {
-        throw const ExternalAuthException('Firebase API key is not configured on the connected server.');
+        throw const ExternalAuthException('Student registration is not configured on this server.');
       }
 
       if (_studentSignUpMode) {
@@ -380,7 +487,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         if (mounted) {
           setState(() {
             _studentSignUpMode = false;
-            _statusMessage = 'Firebase account created! Open the verification link in your email, then tap Sign In with Student Firebase.';
+            _statusMessage = 'Account created. Verify your email from the link sent to $email, then sign in.';
           });
         }
         return;
@@ -469,24 +576,24 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                   const SizedBox(height: 18),
                   const Center(
                     child: Text(
-                      'K² FRS Mobile Portal',
-                      style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
+                      'K² Attendance',
+                      style: TextStyle(fontSize: 23, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy, letterSpacing: -0.3),
                     ),
                   ),
-                  const SizedBox(height: 6),
+                  const SizedBox(height: 4),
                   const Center(
                     child: Text(
-                      'Unified Campus App • Clerk (Staff/Admins/Devs) & Firebase (Students)',
+                      'Kakatiya University · KUCET',
                       textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 12, color: AppTheme.textMutedLight),
+                      style: TextStyle(fontSize: 13, color: AppTheme.textMutedLight),
                     ),
                   ),
                   const SizedBox(height: 22),
 
                   SegmentedButton<_AuthSurfaceTab>(
                     segments: const [
-                      ButtonSegment(value: _AuthSurfaceTab.staffClerk, label: Text('Staff / Dev (Clerk)'), icon: Icon(Icons.badge_outlined, size: 16)),
-                      ButtonSegment(value: _AuthSurfaceTab.studentFirebase, label: Text('Student (Firebase)'), icon: Icon(Icons.school_outlined, size: 16)),
+                      ButtonSegment(value: _AuthSurfaceTab.staff, label: Text('Faculty & Staff'), icon: Icon(Icons.badge_outlined, size: 16)),
+                      ButtonSegment(value: _AuthSurfaceTab.student, label: Text('Student'), icon: Icon(Icons.school_outlined, size: 16)),
                     ],
                     selected: {_activeTab},
                     onSelectionChanged: (sel) {
@@ -512,138 +619,57 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        if (_activeTab == _AuthSurfaceTab.staffClerk) ...[
-                          const Text(
-                            'Faculty, Admin & Developer Sign In',
-                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
-                          ),
-                          const SizedBox(height: 10),
-                          Wrap(
-                            spacing: 6,
-                            children: [
-                              ChoiceChip(
-                                label: const Text('Clerk Email Code', style: TextStyle(fontSize: 11)),
-                                selected: _staffMethod == _StaffAuthMethod.clerkOtp,
-                                onSelected: (_) => setState(() {
-                                  _staffMethod = _StaffAuthMethod.clerkOtp;
-                                  _clerkChallenge = null;
-                                  _statusMessage = null;
-                                }),
-                              ),
-                              ChoiceChip(
-                                label: const Text('Clerk Password', style: TextStyle(fontSize: 11)),
-                                selected: _staffMethod == _StaffAuthMethod.clerkPassword,
-                                onSelected: (_) => setState(() {
-                                  _staffMethod = _StaffAuthMethod.clerkPassword;
-                                  _clerkChallenge = null;
-                                  _statusMessage = null;
-                                }),
-                              ),
-                              ChoiceChip(
-                                label: const Text('Local Password', style: TextStyle(fontSize: 11)),
-                                selected: _staffMethod == _StaffAuthMethod.localPassword,
-                                onSelected: (_) => setState(() {
-                                  _staffMethod = _StaffAuthMethod.localPassword;
-                                  _clerkChallenge = null;
-                                  _statusMessage = null;
-                                }),
-                              ),
-                            ],
-                          ),
-                        ] else ...[
-                          Wrap(
-                            alignment: WrapAlignment.spaceBetween,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            spacing: 8,
-                            runSpacing: 4,
-                            children: [
-                              Text(
-                                _studentSignUpMode ? 'Student Firebase Sign Up' : 'Student Firebase Sign In',
-                                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.primaryNavy),
-                              ),
-                              TextButton(
-                                style: TextButton.styleFrom(padding: EdgeInsets.zero, minimumSize: const Size(0, 32)),
-                                onPressed: () => setState(() {
-                                  _studentSignUpMode = !_studentSignUpMode;
-                                  _statusMessage = null;
-                                }),
-                                child: Text(_studentSignUpMode ? 'Have an account? Sign In' : 'First time? Sign Up'),
-                              ),
-                            ],
-                          ),
-                        ],
-                        const SizedBox(height: 14),
+                        Text(
+                          _activeTab == _AuthSurfaceTab.staff ? 'Faculty & Staff Sign In' : 'Student Sign In',
+                          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: AppTheme.primaryNavy),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          _activeTab == _AuthSurfaceTab.staff
+                              ? 'One-tap sign in with your invited Google account.'
+                              : 'Sign in or register in one tap with Google.',
+                          style: const TextStyle(fontSize: 13, color: AppTheme.textMutedLight),
+                        ),
+                        const SizedBox(height: 16),
 
-                        TextField(
-                          controller: _emailController,
-                          onChanged: (_) {
-                            _oneTimeCodeController.clear();
-                            if (_clerkChallenge != null) {
-                              setState(() => _clerkChallenge = null);
-                            }
-                          },
-                          keyboardType: TextInputType.emailAddress,
-                          autocorrect: false,
-                          decoration: InputDecoration(
-                            labelText: _activeTab == _AuthSurfaceTab.staffClerk ? 'Authorized Clerk Email' : 'Student Email',
-                            hintText: _activeTab == _AuthSurfaceTab.staffClerk ? 'faculty@kucet.ac.in' : 'student@kucet.ac.in',
-                            prefixIcon: const Icon(Icons.email_outlined, size: 20),
-                            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        ElevatedButton.icon(
+                          key: const ValueKey('google_sign_in_button'),
+                          onPressed: isBusy ? null : _handleGoogleSignIn,
+                          icon: isBusy
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation<Color>(AppTheme.primaryNavy)),
+                                )
+                              : Container(
+                                  width: 22,
+                                  height: 22,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: Colors.white,
+                                    borderRadius: BorderRadius.circular(11),
+                                    border: Border.all(color: AppTheme.borderLight),
+                                  ),
+                                  child: const Text(
+                                    'G',
+                                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Color(0xFF4285F4)),
+                                  ),
+                                ),
+                          label: const Text(
+                            'Continue with Google',
+                            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                          ),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: Colors.white,
+                            foregroundColor: AppTheme.primaryNavy,
+                            padding: const EdgeInsets.symmetric(vertical: 14),
+                            elevation: 0,
+                            side: const BorderSide(color: AppTheme.borderLight, width: 1.4),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                           ),
                         ),
 
-                        if (_activeTab == _AuthSurfaceTab.staffClerk && _staffMethod == _StaffAuthMethod.clerkOtp && _clerkChallenge != null) ...[
-                          const SizedBox(height: 14),
-                          TextField(
-                            controller: _otpController,
-                            keyboardType: TextInputType.number,
-                            maxLength: 8,
-                            autofocus: true,
-                            decoration: InputDecoration(
-                              labelText: '6-Digit Clerk Verification Code',
-                              prefixIcon: const Icon(Icons.mark_email_read_outlined, size: 20),
-                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                            ),
-                          ),
-                        ],
-
-                        if (_activeTab == _AuthSurfaceTab.studentFirebase ||
-                            _staffMethod == _StaffAuthMethod.clerkPassword ||
-                            _staffMethod == _StaffAuthMethod.localPassword) ...[
-                          const SizedBox(height: 14),
-                          TextField(
-                            controller: _passwordController,
-                            obscureText: _obscurePassword,
-                            decoration: InputDecoration(
-                              labelText: 'Password',
-                              prefixIcon: const Icon(Icons.lock_outline, size: 20),
-                              suffixIcon: IconButton(
-                                icon: Icon(_obscurePassword ? Icons.visibility_off : Icons.visibility, size: 20),
-                                onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
-                              ),
-                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            ),
-                          ),
-                        ],
-
-                        if (_activeTab == _AuthSurfaceTab.studentFirebase) ...[
-                          const SizedBox(height: 14),
-                          TextField(
-                            controller: _rollNumberController,
-                            textCapitalization: TextCapitalization.characters,
-                            decoration: InputDecoration(
-                              labelText: 'Roll Number (required for first-time link if email differs)',
-                              hintText: 'e.g. 24567T0001',
-                              prefixIcon: const Icon(Icons.badge_outlined, size: 20),
-                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            ),
-                          ),
-                        ],
-
-                        if (authState.requestAuthenticatorCode) ...[
+                        if (authState.requestAuthenticatorCode && !_showManualLogin) ...[
                           const SizedBox(height: 14),
                           TextField(
                             controller: _oneTimeCodeController,
@@ -651,13 +677,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                             obscureText: true,
                             maxLength: 32,
                             decoration: InputDecoration(
-                              labelText: 'Authenticator or recovery code',
+                              labelText: '2-Step Authenticator Code',
+                              helperText: 'Enter code, then tap Continue with Google again',
                               border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
                             ),
                           ),
                         ],
 
-                        if (_statusMessage != null) ...[
+                        if (_statusMessage != null && !_showManualLogin) ...[
                           const SizedBox(height: 12),
                           Container(
                             padding: const EdgeInsets.all(10),
@@ -670,33 +697,213 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           ),
                         ],
 
-                        const SizedBox(height: 20),
-                        ElevatedButton(
-                          onPressed: isBusy
-                              ? null
-                              : (_activeTab == _AuthSurfaceTab.staffClerk ? _handleStaffSubmit : _handleStudentFirebaseSubmit),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: AppTheme.primaryNavy,
-                            foregroundColor: Colors.white,
-                            padding: const EdgeInsets.symmetric(vertical: 14),
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                            elevation: 0,
-                          ),
-                          child: isBusy
-                              ? const SizedBox(
-                                  height: 20,
-                                  width: 20,
-                                  child: CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation<Color>(Colors.white)),
-                                )
-                              : Text(
-                                  _activeTab == _AuthSurfaceTab.staffClerk
-                                      ? (_staffMethod == _StaffAuthMethod.clerkOtp
-                                          ? (_clerkChallenge == null ? 'Continue with Clerk' : 'Verify Code & Sign In')
-                                          : (_staffMethod == _StaffAuthMethod.clerkPassword ? 'Sign In with Clerk Password' : 'Sign In'))
-                                      : (_studentSignUpMode ? 'Create Student Firebase Account' : 'Sign In with Firebase'),
-                                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            const Expanded(child: Divider()),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              child: TextButton(
+                                key: const ValueKey('toggle_manual_login'),
+                                onPressed: () => setState(() => _showManualLogin = !_showManualLogin),
+                                child: Text(
+                                  _showManualLogin ? 'Hide email sign-in' : 'Use email instead',
+                                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                                 ),
+                              ),
+                            ),
+                            const Expanded(child: Divider()),
+                          ],
                         ),
+
+                        if (_showManualLogin) ...[
+                          const SizedBox(height: 8),
+                          if (_activeTab == _AuthSurfaceTab.staff) ...[
+                            Wrap(
+                              spacing: 6,
+                              children: [
+                                ChoiceChip(
+                                  label: const Text('Email Code', style: TextStyle(fontSize: 12)),
+                                  selected: _staffMethod == _StaffAuthMethod.emailOtp,
+                                  onSelected: (_) => setState(() {
+                                    _staffMethod = _StaffAuthMethod.emailOtp;
+                                    _clerkChallenge = null;
+                                    _statusMessage = null;
+                                  }),
+                                ),
+                                ChoiceChip(
+                                  label: const Text('Password', style: TextStyle(fontSize: 12)),
+                                  selected: _staffMethod == _StaffAuthMethod.emailPassword,
+                                  onSelected: (_) => setState(() {
+                                    _staffMethod = _StaffAuthMethod.emailPassword;
+                                    _clerkChallenge = null;
+                                    _statusMessage = null;
+                                  }),
+                                ),
+                                ChoiceChip(
+                                  label: const Text('Campus Login', style: TextStyle(fontSize: 12)),
+                                  selected: _staffMethod == _StaffAuthMethod.campusPassword,
+                                  onSelected: (_) => setState(() {
+                                    _staffMethod = _StaffAuthMethod.campusPassword;
+                                    _clerkChallenge = null;
+                                    _statusMessage = null;
+                                  }),
+                                ),
+                              ],
+                            ),
+                          ] else ...[
+                            Wrap(
+                              alignment: WrapAlignment.spaceBetween,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 8,
+                              runSpacing: 4,
+                              children: [
+                                Text(
+                                  _studentSignUpMode ? 'Email Registration' : 'Email Sign In',
+                                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AppTheme.primaryNavy),
+                                ),
+                                TextButton(
+                                  style: TextButton.styleFrom(padding: EdgeInsets.zero, minimumSize: const Size(0, 32)),
+                                  onPressed: () => setState(() {
+                                    _studentSignUpMode = !_studentSignUpMode;
+                                    _statusMessage = null;
+                                  }),
+                                  child: Text(_studentSignUpMode ? 'Already registered? Sign In' : 'New student? Register'),
+                                ),
+                              ],
+                            ),
+                          ],
+                          const SizedBox(height: 12),
+
+                          TextField(
+                            controller: _emailController,
+                            onChanged: (_) {
+                              _oneTimeCodeController.clear();
+                              if (_clerkChallenge != null) {
+                                setState(() => _clerkChallenge = null);
+                              }
+                            },
+                            keyboardType: TextInputType.emailAddress,
+                            autocorrect: false,
+                            decoration: InputDecoration(
+                              labelText: _activeTab == _AuthSurfaceTab.staff ? 'Institutional Email' : 'Email Address',
+                              hintText: _activeTab == _AuthSurfaceTab.staff ? 'faculty@college.edu' : 'student@college.edu',
+                              prefixIcon: const Icon(Icons.email_outlined, size: 20),
+                              border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                            ),
+                          ),
+
+                          if (_activeTab == _AuthSurfaceTab.staff && _staffMethod == _StaffAuthMethod.emailOtp && _clerkChallenge != null) ...[
+                            const SizedBox(height: 14),
+                            TextField(
+                              controller: _otpController,
+                              keyboardType: TextInputType.number,
+                              maxLength: 8,
+                              autofocus: true,
+                              decoration: InputDecoration(
+                                labelText: 'Verification Code',
+                                hintText: '6-digit code from email',
+                                prefixIcon: const Icon(Icons.mark_email_read_outlined, size: 20),
+                                border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                            ),
+                          ],
+
+                          if (_activeTab == _AuthSurfaceTab.student ||
+                              _staffMethod == _StaffAuthMethod.emailPassword ||
+                              _staffMethod == _StaffAuthMethod.campusPassword) ...[
+                            const SizedBox(height: 14),
+                            TextField(
+                              controller: _passwordController,
+                              obscureText: _obscurePassword,
+                              decoration: InputDecoration(
+                                labelText: 'Password',
+                                prefixIcon: const Icon(Icons.lock_outline, size: 20),
+                                suffixIcon: IconButton(
+                                  icon: Icon(_obscurePassword ? Icons.visibility_off : Icons.visibility, size: 20),
+                                  onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+                                ),
+                                border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                              ),
+                            ),
+                          ],
+
+                          if (_activeTab == _AuthSurfaceTab.student) ...[
+                            const SizedBox(height: 14),
+                            TextField(
+                              controller: _rollNumberController,
+                              textCapitalization: TextCapitalization.characters,
+                              inputFormatters: [UpperCaseTextInputFormatter()],
+                              autocorrect: false,
+                              enableSuggestions: false,
+                              decoration: InputDecoration(
+                                labelText: 'Roll Number (Optional)',
+                                helperText: 'Needed on first sign-in if email differs from college records',
+                                hintText: 'e.g. ROLL0001',
+                                prefixIcon: const Icon(Icons.badge_outlined, size: 20),
+                                border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                                contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                              ),
+                            ),
+                          ],
+
+                          if (authState.requestAuthenticatorCode) ...[
+                            const SizedBox(height: 14),
+                            TextField(
+                              controller: _oneTimeCodeController,
+                              autofocus: true,
+                              obscureText: true,
+                              maxLength: 32,
+                              decoration: InputDecoration(
+                                labelText: 'Authenticator or recovery code',
+                                border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                              ),
+                            ),
+                          ],
+
+                          if (_statusMessage != null) ...[
+                            const SizedBox(height: 12),
+                            Container(
+                              padding: const EdgeInsets.all(10),
+                              decoration: BoxDecoration(
+                                color: Colors.blue.shade50,
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: Colors.blue.shade200),
+                              ),
+                              child: Text(_statusMessage!, style: const TextStyle(fontSize: 12, color: AppTheme.primaryNavy)),
+                            ),
+                          ],
+
+                          const SizedBox(height: 16),
+                          ElevatedButton(
+                            onPressed: isBusy
+                                ? null
+                                : (_activeTab == _AuthSurfaceTab.staff ? _handleStaffSubmit : _handleStudentFirebaseSubmit),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: AppTheme.primaryNavy,
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                              elevation: 0,
+                            ),
+                            child: isBusy
+                                ? const SizedBox(
+                                    height: 20,
+                                    width: 20,
+                                    child: CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation<Color>(Colors.white)),
+                                  )
+                                : Text(
+                                    _activeTab == _AuthSurfaceTab.staff
+                                        ? (_staffMethod == _StaffAuthMethod.emailOtp
+                                            ? (_clerkChallenge == null ? 'Send Verification Code' : 'Verify & Sign In')
+                                            : 'Sign In')
+                                        : (_studentSignUpMode ? 'Create Account' : 'Sign In'),
+                                    style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                                  ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -725,9 +932,9 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text('Debug Face Visualizer', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF065F46))),
+                                  Text('Face Recognition Preview', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Color(0xFF065F46))),
                                   SizedBox(height: 2),
-                                  Text('Non-release diagnostic tool', style: TextStyle(fontSize: 11, color: Color(0xFF047857))),
+                                  Text('Test class photo recognition & matching', style: TextStyle(fontSize: 11, color: Color(0xFF047857))),
                                 ],
                               ),
                             ),

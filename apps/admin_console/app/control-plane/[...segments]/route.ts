@@ -43,7 +43,7 @@ async function proxy(request: NextRequest, context: { params: Promise<{ segments
   const target = new URL(`${root}/api/v1/${path}`);
   target.search = request.nextUrl.search;
   const headers = new Headers();
-  for (const name of ["content-type", "accept", "last-event-id", "range"]) {
+  for (const name of ["content-type", "accept", "last-event-id", "range", "idempotency-key", "if-none-match"]) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
@@ -58,6 +58,15 @@ async function proxy(request: NextRequest, context: { params: Promise<{ segments
     headers.set("authorization", `Bearer ${token}`);
   }
 
+  // Bound every non-streaming upstream call: without a deadline a hung
+  // backend holds the browser/admin request open indefinitely. The SSE
+  // stream (events/stream) is exempt — it is intentionally long-lived and
+  // still honours the client-disconnect signal.
+  const isStream = path === "events/stream";
+  const signal = isStream
+    ? request.signal
+    : AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]);
+
   let upstream: Response;
   try {
     const options: RequestInit & { duplex?: "half" } = {
@@ -65,7 +74,7 @@ async function proxy(request: NextRequest, context: { params: Promise<{ segments
       headers,
       cache: "no-store",
       redirect: "manual",
-      signal: request.signal,
+      signal,
       ...(request.body && { body: request.body, duplex: "half" }),
     };
     upstream = await fetch(target, options);
@@ -101,7 +110,7 @@ async function proxy(request: NextRequest, context: { params: Promise<{ segments
   const responseHeaders = new Headers({ "cache-control": "no-store" });
   for (const name of [
     "content-type", "content-disposition", "content-range", "location", "retry-after",
-    "x-export-sha256", "x-export-generated-at",
+    "x-export-sha256", "x-export-generated-at", "x-correlation-id",
   ]) {
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);

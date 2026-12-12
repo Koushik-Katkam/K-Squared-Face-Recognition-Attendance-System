@@ -25,5 +25,7 @@ def test_prometheus_metrics(db_session: Session):
     assert "frs_uptime_seconds" in metrics_output
     assert 'frs_service_status{component="control_plane"} 1' in metrics_output
     assert 'frs_service_status{component="database"} 1' in metrics_output
-    assert "frs_planned_units_invariant_verified 1" in metrics_output
+    # The former hardcoded invariant gauge was removed: a metric that always
+    # reads 1 measures nothing and would page nobody.
+    assert "frs_planned_units_invariant_verified" not in metrics_output
 

@@ -3,7 +3,7 @@
   "info": {
     "title": "K\u00b2 FRS Control Plane",
     "description": "Authoritative API Control Plane for KUCET Classroom Attendance Proposal System.",
-    "version": "1.0.0"
+    "version": "7.1.0"
   },
   "paths": {
     "/api/v1/health/liveness": {
@@ -78,7 +78,7 @@
           "Health & Observability"
         ],
         "summary": "Get Slos And Error Budgets",
-        "description": "Returns authoritative SLI, SLO performance tracking, and error budget accounting.",
+        "description": "Returns authoritative SLI, SLO performance tracking, and error budget accounting (staff only).",
         "operationId": "get_slos_and_error_budgets_api_v1_health_slos_get",
         "responses": {
           "200": {
@@ -91,7 +91,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/v1/health/circuit-breakers": {
@@ -100,7 +105,7 @@
           "Health & Observability"
         ],
         "summary": "Get Circuit Breakers Status",
-        "description": "Returns runtime status and trip counters for all downstream circuit breakers.",
+        "description": "Returns runtime status and trip counters for all downstream circuit breakers (staff only).",
         "operationId": "get_circuit_breakers_status_api_v1_health_circuit_breakers_get",
         "responses": {
           "200": {
@@ -113,7 +118,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
       }
     },
     "/api/v1/health/queue/dead-letter": {
@@ -289,7 +299,7 @@
           "Authentication"
         ],
         "summary": "Get Auth Providers",
-        "description": "Returns non-secret client configuration for Clerk (staff) and Firebase (students).",
+        "description": "Returns non-secret client configuration for Sign-In providers.",
         "operationId": "get_auth_providers_api_v1_auth_providers_get",
         "parameters": [
           {
@@ -316,6 +326,66 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ResponseEnvelope_AuthProvidersConfigResponse_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/auth/google": {
+      "post": {
+        "tags": [
+          "Authentication"
+        ],
+        "summary": "Google Login",
+        "description": "Exchanges a verified Google ID token for a scoped session JWT.",
+        "operationId": "google_login_api_v1_auth_google_post",
+        "parameters": [
+          {
+            "name": "x-correlation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoogleLoginRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseEnvelope_TokenResponse_"
                 }
               }
             }
@@ -8117,6 +8187,69 @@
         }
       }
     },
+    "/api/v1/demo/analyze/stream": {
+      "post": {
+        "tags": [
+          "Universal Demo Testing"
+        ],
+        "summary": "Analyze Demo Image Stream",
+        "description": "Streams real-time SSE progress and final face analysis payload without blocking UI modals.",
+        "operationId": "analyze_demo_image_stream_api_v1_demo_analyze_stream_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-correlation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_analyze_demo_image_stream_api_v1_demo_analyze_stream_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/events/ticket": {
       "post": {
         "tags": [
@@ -8308,6 +8441,263 @@
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sync/key": {
+      "get": {
+        "tags": [
+          "Encrypted Bidirectional Sync"
+        ],
+        "summary": "Get Sync Public Key",
+        "description": "Returns the server's EC P-256 public key descriptor for ECDH-HKDF-AES256GCM sync.",
+        "operationId": "get_sync_public_key_api_v1_sync_key_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-correlation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseEnvelope_SyncKeyResponse_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sync/students/status": {
+      "get": {
+        "tags": [
+          "Encrypted Bidirectional Sync"
+        ],
+        "summary": "Get Student Sync Status",
+        "description": "Lightweight pending update check so mobile can run small updates silently and prompt for large batches.",
+        "operationId": "get_student_sync_status_api_v1_sync_students_status_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "since_cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since Cursor"
+            }
+          },
+          {
+            "name": "x-correlation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseEnvelope_SyncStatusSummaryResponse_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sync/students/push": {
+      "post": {
+        "tags": [
+          "Encrypted Bidirectional Sync"
+        ],
+        "summary": "Push Encrypted Student Deltas",
+        "description": "Decrypts an AEAD-protected delta batch from mobile SQLCipher and commits changes to PostgreSQL.",
+        "operationId": "push_encrypted_student_deltas_api_v1_sync_students_push_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-correlation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EncryptedEnvelopePayload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseEnvelope_EncryptedSyncPushAck_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sync/students/pull": {
+      "post": {
+        "tags": [
+          "Encrypted Bidirectional Sync"
+        ],
+        "summary": "Pull Encrypted Student Deltas",
+        "description": "Returns incremental student upserts/tombstones AEAD-encrypted to the caller's ephemeral P-256 key.",
+        "operationId": "pull_encrypted_student_deltas_api_v1_sync_students_pull_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "x-correlation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Correlation-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EncryptedSyncPullRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResponseEnvelope_EncryptedEnvelopePayload_"
+                }
               }
             }
           },
@@ -9074,6 +9464,22 @@
               }
             ],
             "title": "Firebase Api Key"
+          },
+          "google_enabled": {
+            "type": "boolean",
+            "title": "Google Enabled",
+            "default": false
+          },
+          "google_client_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Google Client Id"
           }
         },
         "type": "object",
@@ -9283,6 +9689,80 @@
           "file"
         ],
         "title": "Body_analyze_demo_image_api_v1_demo_analyze_post"
+      },
+      "Body_analyze_demo_image_stream_api_v1_demo_analyze_stream_post": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          },
+          "match_threshold": {
+            "type": "number",
+            "title": "Match Threshold",
+            "default": 0.363
+          },
+          "margin_threshold": {
+            "type": "number",
+            "title": "Margin Threshold",
+            "default": 0.1
+          },
+          "blur_threshold": {
+            "type": "number",
+            "title": "Blur Threshold",
+            "default": 25.0
+          },
+          "department_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Department Code"
+          },
+          "academic_year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Academic Year"
+          },
+          "cohort_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cohort Mode"
+          },
+          "model_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_analyze_demo_image_stream_api_v1_demo_analyze_stream_post"
       },
       "Body_import_students_csv_api_v1_academic_import_students_csv_post": {
         "properties": {
@@ -10920,6 +11400,117 @@
         "type": "object",
         "title": "DepartmentUpdate"
       },
+      "EncryptedEnvelopePayload": {
+        "properties": {
+          "key_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 8,
+            "title": "Key Id"
+          },
+          "sender_point_b64": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 32,
+            "title": "Sender Point B64"
+          },
+          "salt_b64": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 16,
+            "title": "Salt B64"
+          },
+          "nonce_b64": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 12,
+            "title": "Nonce B64"
+          },
+          "ciphertext_b64": {
+            "type": "string",
+            "minLength": 16,
+            "title": "Ciphertext B64"
+          },
+          "aad": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 3,
+            "title": "Aad"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key_id",
+          "sender_point_b64",
+          "salt_b64",
+          "nonce_b64",
+          "ciphertext_b64",
+          "aad"
+        ],
+        "title": "EncryptedEnvelopePayload"
+      },
+      "EncryptedSyncPullRequest": {
+        "properties": {
+          "client_point_b64": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 32,
+            "title": "Client Point B64"
+          },
+          "since_cursor": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Since Cursor"
+          },
+          "metadata_only": {
+            "type": "boolean",
+            "title": "Metadata Only",
+            "description": "When true, omit portraits and embeddings for fast roll reconciliation.",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "client_point_b64"
+        ],
+        "title": "EncryptedSyncPullRequest"
+      },
+      "EncryptedSyncPushAck": {
+        "properties": {
+          "applied_op_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Applied Op Ids"
+          },
+          "skipped_op_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Skipped Op Ids"
+          },
+          "server_cursor": {
+            "type": "string",
+            "title": "Server Cursor"
+          }
+        },
+        "type": "object",
+        "required": [
+          "applied_op_ids",
+          "skipped_op_ids",
+          "server_cursor"
+        ],
+        "title": "EncryptedSyncPushAck"
+      },
       "EnrollmentCreate": {
         "properties": {
           "student_id": {
@@ -11579,6 +12170,48 @@
           "received_at"
         ],
         "title": "FrameUploadResponse"
+      },
+      "GoogleLoginRequest": {
+        "properties": {
+          "id_token": {
+            "type": "string",
+            "title": "Id Token"
+          },
+          "roll_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Roll Number"
+          },
+          "one_time_code": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "One Time Code"
+          },
+          "remember": {
+            "type": "boolean",
+            "title": "Remember",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "id_token"
+        ],
+        "title": "GoogleLoginRequest"
       },
       "GovernanceSummaryResponse": {
         "properties": {
@@ -12589,6 +13222,62 @@
           "data"
         ],
         "title": "ResponseEnvelope[Dict[str, Any]]"
+      },
+      "ResponseEnvelope_EncryptedEnvelopePayload_": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "data": {
+            "$ref": "#/components/schemas/EncryptedEnvelopePayload"
+          },
+          "correlation_id": {
+            "type": "string",
+            "title": "Correlation Id",
+            "description": "Unique trace correlation ID",
+            "default": "system"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Timestamp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "ResponseEnvelope[EncryptedEnvelopePayload]"
+      },
+      "ResponseEnvelope_EncryptedSyncPushAck_": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "data": {
+            "$ref": "#/components/schemas/EncryptedSyncPushAck"
+          },
+          "correlation_id": {
+            "type": "string",
+            "title": "Correlation Id",
+            "description": "Unique trace correlation ID",
+            "default": "system"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Timestamp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "ResponseEnvelope[EncryptedSyncPushAck]"
       },
       "ResponseEnvelope_EnrollmentResponse_": {
         "properties": {
@@ -13878,6 +14567,62 @@
           "data"
         ],
         "title": "ResponseEnvelope[SubjectResponse]"
+      },
+      "ResponseEnvelope_SyncKeyResponse_": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "data": {
+            "$ref": "#/components/schemas/SyncKeyResponse"
+          },
+          "correlation_id": {
+            "type": "string",
+            "title": "Correlation Id",
+            "description": "Unique trace correlation ID",
+            "default": "system"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Timestamp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "ResponseEnvelope[SyncKeyResponse]"
+      },
+      "ResponseEnvelope_SyncStatusSummaryResponse_": {
+        "properties": {
+          "success": {
+            "type": "boolean",
+            "title": "Success",
+            "default": true
+          },
+          "data": {
+            "$ref": "#/components/schemas/SyncStatusSummaryResponse"
+          },
+          "correlation_id": {
+            "type": "string",
+            "title": "Correlation Id",
+            "description": "Unique trace correlation ID",
+            "default": "system"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Timestamp"
+          }
+        },
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "title": "ResponseEnvelope[SyncStatusSummaryResponse]"
       },
       "ResponseEnvelope_TermResponse_": {
         "properties": {
@@ -15403,6 +16148,73 @@
         },
         "type": "object",
         "title": "SubjectUpdate"
+      },
+      "SyncKeyResponse": {
+        "properties": {
+          "key_id": {
+            "type": "string",
+            "title": "Key Id"
+          },
+          "public_key_point_b64": {
+            "type": "string",
+            "title": "Public Key Point B64"
+          },
+          "algorithm": {
+            "type": "string",
+            "title": "Algorithm"
+          },
+          "server_time": {
+            "type": "string",
+            "title": "Server Time"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key_id",
+          "public_key_point_b64",
+          "algorithm",
+          "server_time"
+        ],
+        "title": "SyncKeyResponse"
+      },
+      "SyncStatusSummaryResponse": {
+        "properties": {
+          "pending_changes": {
+            "type": "integer",
+            "title": "Pending Changes"
+          },
+          "latest_cursor": {
+            "type": "string",
+            "title": "Latest Cursor"
+          },
+          "requires_prompt": {
+            "type": "boolean",
+            "title": "Requires Prompt"
+          },
+          "summary_text": {
+            "type": "string",
+            "title": "Summary Text"
+          },
+          "server_active_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Server Active Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "pending_changes",
+          "latest_cursor",
+          "requires_prompt",
+          "summary_text"
+        ],
+        "title": "SyncStatusSummaryResponse"
       },
       "TermCreate": {
         "properties": {

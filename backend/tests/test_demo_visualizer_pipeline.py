@@ -16,10 +16,20 @@ from app.domain.models.student import Student, EnrollmentProfile, EnrollmentSubm
 from app.domain.enums import EnrollmentSubmissionStatus
 
 
+def _bearer_headers(user) -> dict:
+    """Authorization headers for a seeded user (was copy-pasted into every test)."""
+    from app.core.security import create_access_token
+
+    token = create_access_token(
+        subject=str(user.id),
+        role=user.role.value,
+        additional_claims={"email": user.email, "user_id": user.id},
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
 @pytest.fixture
-def client(db_session, seed_data, monkeypatch):
-    from app.core.config import settings
-    monkeypatch.setattr(settings, "DEMO_SYNTHETIC_GALLERY", True)
+def client(db_session, seed_data):
     app = create_application()
     app.dependency_overrides[get_db] = lambda: db_session
 
@@ -76,24 +86,12 @@ def create_test_face_jpeg_bytes() -> bytes:
 
 
 def test_list_demo_enrolled_students(client: TestClient, db_session, seed_data):
-    """Verifies that the demo endpoint lists all enrolled student identities for authenticated faculty."""
-    from app.core.security import create_access_token
-    token = create_access_token(
-        subject=str(seed_data["faculty_user"].id),
-        role=seed_data["faculty_user"].role.value,
-        additional_claims={"email": seed_data["faculty_user"].email, "user_id": seed_data["faculty_user"].id},
-    )
-    res = client.get("/api/v1/demo/enrolled-students", headers={"Authorization": f"Bearer {token}"})
+    """Verifies that the demo endpoint returns an empty list with no synthetic fixtures."""
+    headers = _bearer_headers(seed_data["faculty_user"])
+    res = client.get("/api/v1/demo/enrolled-students", headers=headers)
     assert res.status_code == 200
     payload = res.json()
-    assert "data" in payload
-    data = payload["data"]
-    assert isinstance(data, list)
-    assert len(data) > 0
-    first = data[0]
-    assert "student_id" in first
-    assert "roll_number" in first
-    assert "full_name" in first
+    assert payload.get("data") == []
 
 
 from unittest.mock import patch
@@ -102,12 +100,7 @@ from app.worker.contracts import DetectionResult
 
 def test_analyze_demo_image_with_synthetic_face(client: TestClient, db_session, seed_data):
     """Verifies that the demo analyze endpoint detects faces, returns normalized boxes, crops, and reconciliation."""
-    from app.core.security import create_access_token
-    token = create_access_token(
-        subject=str(seed_data["faculty_user"].id),
-        role=seed_data["faculty_user"].role.value,
-        additional_claims={"email": seed_data["faculty_user"].email, "user_id": seed_data["faculty_user"].id},
-    )
+    headers = _bearer_headers(seed_data["faculty_user"])
     img_bytes = create_test_face_jpeg_bytes()
     
     mock_detection = [
@@ -123,7 +116,7 @@ def test_analyze_demo_image_with_synthetic_face(client: TestClient, db_session, 
     with patch.object(DetectorAdapter, "detect_faces", return_value=mock_detection):
         res = client.post(
             "/api/v1/demo/analyze",
-            headers={"Authorization": f"Bearer {token}"},
+            headers=headers,
             files={"file": ("group_test.jpg", img_bytes, "image/jpeg")},
             data={"match_threshold": 0.363, "margin_threshold": 0.10, "blur_threshold": 20.0},
         )
@@ -150,18 +143,13 @@ def test_analyze_demo_image_with_synthetic_face(client: TestClient, db_session, 
 
 def test_analyze_demo_image_blank_returns_zero_detections(client: TestClient, db_session, seed_data):
     """Verifies that a blank image with no human faces returns zero detections without errors."""
-    from app.core.security import create_access_token
-    token = create_access_token(
-        subject=str(seed_data["faculty_user"].id),
-        role=seed_data["faculty_user"].role.value,
-        additional_claims={"email": seed_data["faculty_user"].email, "user_id": seed_data["faculty_user"].id},
-    )
+    headers = _bearer_headers(seed_data["faculty_user"])
     blank = Image.new("RGB", (200, 200), color=(128, 128, 128))
     buf = io.BytesIO()
     blank.save(buf, format="JPEG")
     res = client.post(
         "/api/v1/demo/analyze",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=headers,
         files={"file": ("blank.jpg", buf.getvalue(), "image/jpeg")},
     )
     assert res.status_code == 200
@@ -173,52 +161,31 @@ def test_analyze_demo_image_blank_returns_zero_detections(client: TestClient, db
 
 
 def test_demo_privacy_sanitization_for_unauthenticated_callers(client: TestClient, db_session, seed_data):
-    """SEC-02: Public unauthenticated callers must be rejected with 401; authenticated callers receive profiles."""
-    from app.core.security import create_access_token
+    """Unauthenticated and authenticated demo directory requests never leak institutional PII or synthetic fixtures."""
     from app.domain.models.academic import User
     from app.domain.enums import UserRole
 
-    # 1. Unauthenticated request -> must receive HTTP 200 with privacy-masked anonymous records
     res_anon = client.get("/api/v1/demo/enrolled-students")
     assert res_anon.status_code == 200
-    anon_students = res_anon.json()["data"]
-    assert len(anon_students) > 0
-    assert {row["student_id"] for row in anon_students} == {f"synthetic-{year}" for year in range(1, 5)}
-    assert anon_students[0]["photo_url"] is None
+    assert res_anon.json()["data"] == []
 
-    # 2. Authenticated Admin request -> full roll, unmasked name, real ID, and photo_url preserved
     admin = db_session.query(User).filter(User.role == UserRole.ADMIN).first()
-    token = create_access_token(
-        subject=str(admin.id),
-        role=admin.role.value,
-        additional_claims={"email": admin.email, "user_id": admin.id},
-    )
     res_admin = client.get(
         "/api/v1/demo/enrolled-students",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=_bearer_headers(admin),
     )
     assert res_admin.status_code == 200
-    admin_students = res_admin.json()["data"]
-    assert len(admin_students) > 0
-    assert not admin_students[0]["roll_number"].endswith("***")
-    assert not admin_students[0]["full_name"].endswith("***")
-    assert not admin_students[0]["student_id"].startswith("anon_")
+    assert res_admin.json()["data"] == []
 
 
 def test_list_demo_enrolled_students_with_year_and_mixed_filters(client: TestClient, db_session, seed_data):
     """Verifies that demo enrolled students can be queried with year, department, and mixed mode filters."""
-    from app.core.security import create_access_token
-
-    token = create_access_token(
-        subject=str(seed_data["faculty_user"].id),
-        role=seed_data["faculty_user"].role.value,
-        additional_claims={"email": seed_data["faculty_user"].email, "user_id": seed_data["faculty_user"].id},
-    )
+    headers = _bearer_headers(seed_data["faculty_user"])
 
     # 1. Query with Year filter
     res_year = client.get(
         "/api/v1/demo/enrolled-students?academic_year=4",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=headers,
     )
     assert res_year.status_code == 200
     data_yr = res_year.json()["data"]
@@ -228,7 +195,7 @@ def test_list_demo_enrolled_students_with_year_and_mixed_filters(client: TestCli
     # 2. Query with mixed pool mode
     res_mixed = client.get(
         "/api/v1/demo/enrolled-students?cohort_mode=mixed",
-        headers={"Authorization": f"Bearer {token}"},
+        headers=headers,
     )
     assert res_mixed.status_code == 200
     data_mixed = res_mixed.json()["data"]

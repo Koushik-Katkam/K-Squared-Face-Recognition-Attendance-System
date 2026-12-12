@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
 
 class ClerkSignInChallenge {
@@ -28,12 +29,16 @@ class ExternalAuthException implements Exception {
   String toString() => message;
 }
 
-/// Native mobile REST client for Clerk Frontend API (OTP / Password)
-/// and Firebase Identity Toolkit (Student Sign In / Sign Up).
+/// Native mobile REST + Google Sign-In client for staff and student authentication.
 class ExternalAuthService {
   final http.Client _client;
+  final GoogleSignIn Function(String? serverClientId)? _googleSignInFactory;
 
-  ExternalAuthService({http.Client? client}) : _client = client ?? http.Client();
+  ExternalAuthService({
+    http.Client? client,
+    GoogleSignIn Function(String? serverClientId)? googleSignInFactory,
+  })  : _client = client ?? http.Client(),
+        _googleSignInFactory = googleSignInFactory;
 
   String _extractClerkError(http.Response res, String fallback) {
     try {
@@ -56,13 +61,13 @@ class ExternalAuthService {
       if (msg != null && msg.isNotEmpty) {
         switch (msg) {
           case 'EMAIL_EXISTS':
-            return 'This email is already registered with Firebase. Switch to Student Sign In.';
+            return 'This email is already registered. Try signing in instead.';
           case 'EMAIL_NOT_FOUND':
           case 'INVALID_LOGIN_CREDENTIALS':
           case 'INVALID_PASSWORD':
-            return 'Invalid Firebase student email or password.';
+            return 'Invalid email or password.';
           case 'USER_DISABLED':
-            return 'This Firebase student account has been disabled.';
+            return 'This account has been disabled.';
           case 'WEAK_PASSWORD : Password should be at least 6 characters':
             return 'Password must be at least 6 characters.';
           default:
@@ -89,7 +94,7 @@ class ExternalAuthService {
     ).timeout(const Duration(seconds: 12));
 
     if (createRes.statusCode >= 400) {
-      throw ExternalAuthException(_extractClerkError(createRes, 'Clerk rejected this email address.'));
+      throw ExternalAuthException(_extractClerkError(createRes, 'Could not find an invited staff account for this email.'));
     }
 
     final clientToken = createRes.headers['authorization'] ?? '';
@@ -271,13 +276,13 @@ class ExternalAuthService {
     ).timeout(const Duration(seconds: 12));
 
     if (res.statusCode >= 400) {
-      throw ExternalAuthException(_extractFirebaseError(res, 'Firebase student sign-in failed.'));
+      throw ExternalAuthException(_extractFirebaseError(res, 'Student sign-in failed.'));
     }
 
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     final idToken = data['idToken']?.toString() ?? '';
     if (idToken.isEmpty) {
-      throw const ExternalAuthException('Firebase did not return an ID token.');
+      throw const ExternalAuthException('Could not verify your account. Please try again.');
     }
 
     // Confirm email verification status
@@ -319,7 +324,7 @@ class ExternalAuthService {
     ).timeout(const Duration(seconds: 12));
 
     if (res.statusCode >= 400) {
-      throw ExternalAuthException(_extractFirebaseError(res, 'Firebase student sign-up failed.'));
+      throw ExternalAuthException(_extractFirebaseError(res, 'Student registration failed.'));
     }
 
     final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -327,6 +332,72 @@ class ExternalAuthService {
     if (idToken.isNotEmpty) {
       await sendFirebaseVerificationEmail(firebaseApiKey: firebaseApiKey, idToken: idToken);
     }
+  }
+
+  /// Launches the native Google account chooser and returns a verified Google ID token.
+  Future<String> signInWithGoogle({String? serverClientId}) async {
+    final normalizedClientId =
+        (serverClientId != null && serverClientId.trim().isNotEmpty) ? serverClientId.trim() : null;
+    final signIn = _googleSignInFactory != null
+        ? _googleSignInFactory(normalizedClientId)
+        : GoogleSignIn(
+            scopes: const ['email', 'profile'],
+            serverClientId: normalizedClientId,
+          );
+    try {
+      await signIn.signOut();
+    } catch (_) {
+      // Safe when no prior Google session is cached.
+    }
+    final account = await signIn.signIn();
+    if (account == null) {
+      throw const ExternalAuthException('Google sign-in was cancelled.');
+    }
+    final auth = await account.authentication;
+    final idToken = auth.idToken;
+    if (idToken == null || idToken.isEmpty) {
+      throw const ExternalAuthException(
+        'Google could not confirm your identity on this device. Please try again or sign in with email.',
+      );
+    }
+    return idToken;
+  }
+
+  /// Signs out any cached Google session so switching accounts works cleanly.
+  Future<void> signOutGoogle({String? serverClientId}) async {
+    try {
+      final signIn = _googleSignInFactory != null
+          ? _googleSignInFactory(serverClientId)
+          : GoogleSignIn(scopes: const ['email', 'profile'], serverClientId: serverClientId);
+      await signIn.signOut();
+    } catch (_) {}
+  }
+
+  /// Links/exchanges a Google ID token into an authenticated student token when student accounts use email identity linking.
+  Future<String> exchangeGoogleForStudentToken({
+    required String firebaseApiKey,
+    required String googleIdToken,
+  }) async {
+    final res = await _client.post(
+      Uri.parse('https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=$firebaseApiKey'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'postBody': 'id_token=$googleIdToken&providerId=google.com',
+        'requestUri': 'http://localhost',
+        'returnIdpCredential': true,
+        'returnSecureToken': true,
+      }),
+    ).timeout(const Duration(seconds: 12));
+
+    if (res.statusCode >= 400) {
+      throw ExternalAuthException(_extractFirebaseError(res, 'Google sign-in failed.'));
+    }
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final idToken = data['idToken']?.toString() ?? '';
+    if (idToken.isEmpty) {
+      throw const ExternalAuthException('Could not finish Google sign-in. Please try again.');
+    }
+    return idToken;
   }
 
   Future<void> sendFirebaseVerificationEmail({

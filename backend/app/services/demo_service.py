@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 Image.MAX_IMAGE_PIXELS = 40_000_000
 _MAX_DEMO_IMAGE_PIXELS = 40_000_000
@@ -154,40 +154,40 @@ class DemoService:
         return MODEL_REGISTRY.get(cls._ACTIVE_MODEL_ID, MODEL_REGISTRY["option_1"])
 
     @staticmethod
-    def _pil_to_base64_jpeg(pil_img: Image.Image, quality: int = 90) -> str:
-        """Encodes PIL Image into a base64 JPEG data URI."""
-        buf = io.BytesIO()
-        pil_img.save(buf, format="JPEG", quality=quality)
-        b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-        return f"data:image/jpeg;base64,{b64}"
+    def _enhance_crop_for_preview(pil_img: Image.Image, target_min_side: int = 440) -> Image.Image:
+        """Auto-enhances cropped faces via LANCZOS upsampling, tone stretch, and unsharp mask."""
+        rgb = pil_img.convert("RGB")
+        w, h = rgb.size
+        if w <= 0 or h <= 0:
+            return rgb
+        max_side = max(w, h)
+        if max_side < target_min_side:
+            scale = target_min_side / max_side
+            rgb = rgb.resize(
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                Image.Resampling.LANCZOS,
+            )
+        enhanced = ImageOps.autocontrast(rgb, cutoff=1)
+        enhanced = enhanced.filter(ImageFilter.UnsharpMask(radius=1.3, percent=135, threshold=2))
+        return enhanced
 
     @staticmethod
-    def _create_fallback_avatar(name: str, roll_number: str) -> str:
-        """Generates a clean institutional avatar image with initials when disk photo is missing."""
-        img = Image.new("RGB", (128, 128), color=(30, 41, 59))  # Slate dark
-        draw = ImageDraw.Draw(img)
-        initials = "".join([part[0] for part in name.split() if part][:2]).upper() or roll_number[:2]
-        draw.ellipse([8, 8, 120, 120], fill=(51, 65, 85), outline=(99, 102, 241), width=2)
-        draw.text((44, 48), initials, fill=(248, 250, 252))
-        return DemoService._pil_to_base64_jpeg(img)
+    def _pil_to_base64_jpeg(pil_img: Image.Image, quality: int = 93, auto_enhance: bool = False) -> str:
+        """Encodes PIL Image into a base64 JPEG data URI."""
+        out_img = DemoService._enhance_crop_for_preview(pil_img) if auto_enhance else pil_img
+        buf = io.BytesIO()
+        out_img.save(buf, format="JPEG", quality=quality)
+        b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+        return f"data:image/jpeg;base64,{b64}"
 
     @staticmethod
     def list_enrolled_demo_students(
         department_code: Optional[str] = None, academic_year: Optional[int] = None,
         cohort_mode: Optional[str] = None, is_authorized: bool = True, model_id: Optional[str] = None,
     ) -> List[DemoEnrolledStudentSummary]:
-        """Only opt-in synthetic identities exist in the visualizer's gallery."""
-        if not settings.DEMO_SYNTHETIC_GALLERY:
-            return []
-        return [
-            DemoEnrolledStudentSummary(
-                student_id=f"synthetic-{year}", roll_number=f"FIXTURE-{year}",
-                full_name=f"Synthetic fixture {year}", is_active=True, has_reference_photo=False,
-                department_code="FIXTURE", cohort_name="Synthetic gallery", academic_year=year,
-                cohort_mode=cohort_mode,
-            )
-            for year in range(1, 5) if academic_year in (None, year)
-        ]
+        """Demo directory never serves synthetic fixtures or unauthenticated student PII."""
+        _ = (department_code, academic_year, cohort_mode, is_authorized, model_id)
+        return []
 
     @staticmethod
     def _run_demo_detection_and_matching(
@@ -284,9 +284,9 @@ class DemoService:
         ) as q_obs:
             usable_items: List[Dict[str, Any]] = []
             for item in stage_items:
-                crop = Preprocessor.extract_face_crop(image, item["det"].box, margin=0.18)
+                crop = Preprocessor.extract_face_crop(image, item["det"].box, margin=0.22)
                 item["crop"] = crop
-                item["crop_base64"] = DemoService._pil_to_base64_jpeg(crop, quality=85)
+                item["crop_base64"] = DemoService._pil_to_base64_jpeg(crop, quality=94, auto_enhance=True)
                 quality = active_recognizer.assess_quality(crop, min_variance=blur_threshold, min_size=16)
                 item["quality"] = quality
                 item["is_quality_usable"] = bool(quality.is_usable)
@@ -557,7 +557,7 @@ class DemoService:
             if f_idx in winning_faces and candidate.student_id in student_metadata:
                 s_meta = student_metadata[candidate.student_id]
                 if is_authorized:
-                    ref_b64 = DemoService._create_fallback_avatar(s_meta["full_name"], s_meta["roll_number"])
+                    ref_b64 = None
                     display_roll = s_meta["roll_number"]
                     display_name = s_meta["full_name"]
                     display_id = candidate.student_id
@@ -693,7 +693,7 @@ class DemoService:
 
         for s_id, s_meta in student_metadata.items():
             if is_authorized:
-                ref_b64 = DemoService._create_fallback_avatar(s_meta["full_name"], s_meta["roll_number"])
+                ref_b64 = None
                 display_roll = s_meta["roll_number"]
                 display_name = s_meta["full_name"]
                 display_id = s_id
@@ -743,7 +743,7 @@ class DemoService:
         attendance_not_granted_list.sort(key=lambda s: s.roll_number)
 
         return DemoAnalysisResponse(
-            gallery_source="SYNTHETIC_FIXTURES" if settings.DEMO_SYNTHETIC_GALLERY else "EMPTY",
+            gallery_source="EMPTY",
             total_detected_faces=len(extracted_faces),
             total_enrolled_students=len(student_metadata),
             present_count=len(attendance_granted_list),

@@ -32,7 +32,28 @@ class FaceBoxesPainter extends CustomPainter {
       return;
     }
 
-    for (final face in detectedFaces) {
+    final placedPillRects = <Rect>[];
+    final sortedFaces = List<DemoFaceBox>.from(detectedFaces)
+      ..sort((a, b) {
+        final ay = a.box[1];
+        final by = b.box[1];
+        if ((ay - by).abs() > 0.02) return ay.compareTo(by);
+        return a.box[0].compareTo(b.box[0]);
+      });
+
+    final allFaceRects = <Rect>[
+      for (final f in sortedFaces)
+        Rect.fromLTRB(
+          imageRect.left + f.box[0] * imageRect.width,
+          imageRect.top + f.box[1] * imageRect.height,
+          imageRect.left + f.box[2] * imageRect.width,
+          imageRect.top + f.box[3] * imageRect.height,
+        ),
+    ];
+
+    int unknownIdx = 0;
+
+    for (final face in sortedFaces) {
       final box = face.box;
       final x1 = imageRect.left + box[0] * imageRect.width;
       final y1 = imageRect.top + box[1] * imageRect.height;
@@ -45,74 +66,123 @@ class FaceBoxesPainter extends CustomPainter {
           face.status == 'MATCHED' ||
           face.status == 'PRESENT' ||
           face.badgeLabel == 'MATCHED';
-
-      final paint = Paint()
-        ..color = isSelected ? Colors.white : color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = isSelected ? 3.5 : (isMatched ? 2.2 : 1.5);
+      final isLowQuality = face.status == 'LOW_QUALITY' || face.badgeLabel == 'LOW_QUALITY';
+      final isStranger = !isMatched && !isLowQuality;
 
       final rect = Rect.fromLTRB(x1, y1, x2, y2);
-      canvas.drawRRect(RRect.fromRectAndRadius(rect, const Radius.circular(6)), paint);
+      if (isStranger && !isSelected) {
+        final yellowPaint = Paint()
+          ..color = const Color(0xFFFACC15)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.0;
+        canvas.drawRect(rect.inflate(1.2), yellowPaint);
+      }
+
+      final strokeColor = isSelected
+          ? Colors.white
+          : (isMatched
+              ? const Color(0xFF10B981)
+              : (isStranger ? const Color(0xFFEF4444) : color));
+      final paint = Paint()
+        ..color = strokeColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = isSelected ? 2.8 : 1.7;
+
+      canvas.drawRRect(RRect.fromRectAndRadius(rect, const Radius.circular(2.5)), paint);
 
       if (isSelected) {
         final outerPaint = Paint()
-          ..color = color.withValues(alpha: 0.5)
+          ..color = strokeColor.withValues(alpha: 0.5)
           ..style = PaintingStyle.stroke
-          ..strokeWidth = 5.0;
-        canvas.drawRRect(RRect.fromRectAndRadius(rect.inflate(3), const Radius.circular(8)), outerPaint);
+          ..strokeWidth = 4.2;
+        canvas.drawRRect(RRect.fromRectAndRadius(rect.inflate(2.5), const Radius.circular(5)), outerPaint);
       }
 
       if (displayMode == OverlayDisplayMode.boxesOnly) {
         continue;
       }
 
+      String labelText;
+      Color bgColor;
       if (isMatched) {
-        final firstName = (face.fullName ?? 'Student').trim().split(' ').first;
-        final labelText = firstName.length > 9 ? '${firstName.substring(0, 8)}..' : firstName;
-
-        final textSpan = TextSpan(
-          text: labelText,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 9.5,
-            fontWeight: FontWeight.bold,
-          ),
-        );
-        final textPainter = TextPainter(text: textSpan, textDirection: TextDirection.ltr);
-        textPainter.layout();
-
-        final pillW = textPainter.width + 10;
-        const pillH = 15.0;
-        final pillY = (y1 - 16).clamp(imageRect.top, imageRect.bottom - pillH);
-        final pillX = x1.clamp(imageRect.left, imageRect.right - pillW);
-        final pillRect = Rect.fromLTWH(pillX, pillY, pillW, pillH);
-
-        final bgPaint = Paint()..color = const Color(0xFF10B981).withValues(alpha: 0.95);
-        canvas.drawRRect(RRect.fromRectAndRadius(pillRect, const Radius.circular(4)), bgPaint);
-        textPainter.paint(canvas, Offset(pillX + 5, pillY + 1));
+        final cleanRoll = (face.rollNumber ?? '').trim().toUpperCase();
+        final rollSuffix = cleanRoll.length >= 4 ? cleanRoll.substring(cleanRoll.length - 4) : cleanRoll;
+        final rawFirst = (face.fullName ?? 'Student').trim().split(RegExp(r'\s+')).first;
+        final safeFirst = rawFirst.length > 11 ? '${rawFirst.substring(0, 10)}.' : rawFirst;
+        labelText = rollSuffix.isNotEmpty ? '$rollSuffix $safeFirst' : safeFirst;
+        bgColor = const Color(0xFF065F46);
+      } else if (isLowQuality) {
+        unknownIdx++;
+        labelText = isSelected ? 'Blurry #$unknownIdx' : '!$unknownIdx';
+        bgColor = const Color(0xFF92400E);
       } else {
-        const dotSize = 14.0;
-        final dotX = (x2 - dotSize + 2).clamp(imageRect.left, imageRect.right - dotSize);
-        final dotY = (y1 - 6).clamp(imageRect.top, imageRect.bottom - dotSize);
-        final dotRect = Rect.fromLTWH(dotX, dotY, dotSize, dotSize);
+        unknownIdx++;
+        labelText = isSelected ? 'Unknown #$unknownIdx' : '?$unknownIdx';
+        bgColor = const Color(0xFFB91C1C);
+      }
 
-        final dotPaint = Paint()..color = color.withValues(alpha: 0.85);
-        canvas.drawCircle(dotRect.center, dotSize / 2, dotPaint);
+      final textSpan = TextSpan(
+        text: labelText,
+        style: TextStyle(
+          color: Colors.white,
+          fontSize: isMatched ? 7.2 : 6.8,
+          fontWeight: FontWeight.bold,
+          height: 1.05,
+        ),
+      );
+      final textPainter = TextPainter(text: textSpan, textDirection: TextDirection.ltr);
+      textPainter.layout();
 
-        const textSpan = TextSpan(
-          text: '?',
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 8.5,
-            fontWeight: FontWeight.bold,
-          ),
-        );
-        final textPainter = TextPainter(text: textSpan, textDirection: TextDirection.ltr);
-        textPainter.layout();
-        textPainter.paint(
-          canvas,
-          Offset(dotRect.center.dx - textPainter.width / 2, dotRect.center.dy - textPainter.height / 2),
-        );
+      final pillW = textPainter.width + 6;
+      final pillH = textPainter.height + 3;
+      final centerX = x1 + ((x2 - x1 - pillW) / 2);
+
+      final candidateOffsets = <Offset>[
+        Offset(x1, y1 - pillH - 1.5),
+        Offset(centerX, y1 - pillH - 1.5),
+        Offset(x1, y2 + 1.5),
+        Offset(centerX, y2 + 1.5),
+        Offset(x2 + 2, y1),
+        Offset(x1 - pillW - 2, y1),
+      ];
+
+      Rect? chosenRect;
+      // Pass 1: zero overlap with existing pills AND other faces
+      for (final off in candidateOffsets) {
+        final cx = off.dx.clamp(imageRect.left + 1, (imageRect.right - pillW - 1).clamp(imageRect.left + 1, imageRect.right));
+        final cy = off.dy.clamp(imageRect.top + 1, (imageRect.bottom - pillH - 1).clamp(imageRect.top + 1, imageRect.bottom));
+        final trial = Rect.fromLTWH(cx, cy, pillW, pillH);
+        if (!placedPillRects.any((r) => r.overlaps(trial.inflate(0.5))) &&
+            !allFaceRects.any((fr) => fr != rect && fr.overlaps(trial))) {
+          chosenRect = trial;
+          break;
+        }
+      }
+
+      // Pass 2: avoid overlap with existing pills even if close to another box edge
+      if (chosenRect == null) {
+        for (final off in candidateOffsets) {
+          final cx = off.dx.clamp(imageRect.left + 1, (imageRect.right - pillW - 1).clamp(imageRect.left + 1, imageRect.right));
+          final cy = off.dy.clamp(imageRect.top + 1, (imageRect.bottom - pillH - 1).clamp(imageRect.top + 1, imageRect.bottom));
+          final trial = Rect.fromLTWH(cx, cy, pillW, pillH);
+          if (!placedPillRects.any((r) => r.overlaps(trial))) {
+            chosenRect = trial;
+            break;
+          }
+        }
+      }
+
+      if (chosenRect == null && isSelected) {
+        final cx = x1.clamp(imageRect.left + 1, (imageRect.right - pillW - 1).clamp(imageRect.left + 1, imageRect.right));
+        final cy = (y1 - pillH - 1.5).clamp(imageRect.top + 1, (imageRect.bottom - pillH - 1).clamp(imageRect.top + 1, imageRect.bottom));
+        chosenRect = Rect.fromLTWH(cx, cy, pillW, pillH);
+      }
+
+      if (chosenRect != null) {
+        placedPillRects.add(chosenRect);
+        final bgPaint = Paint()..color = bgColor.withValues(alpha: 0.94);
+        canvas.drawRRect(RRect.fromRectAndRadius(chosenRect, const Radius.circular(2.5)), bgPaint);
+        textPainter.paint(canvas, Offset(chosenRect.left + 3, chosenRect.top + 1.5));
       }
     }
   }

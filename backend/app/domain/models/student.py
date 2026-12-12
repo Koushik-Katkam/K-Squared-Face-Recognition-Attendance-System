@@ -34,12 +34,13 @@ class Student(Base):
     roll_number: Mapped[str] = mapped_column(String(50), unique=True, index=True, nullable=False)
     institutional_email: Mapped[Optional[str]] = mapped_column(String(255), unique=True, nullable=True)
     full_name: Mapped[str] = mapped_column(String(100), nullable=False)
-    cohort_id: Mapped[str] = mapped_column(String(36), ForeignKey("cohorts.id"), nullable=False)
+    cohort_id: Mapped[str] = mapped_column(String(36), ForeignKey("cohorts.id"), nullable=False, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     lifecycle_status: Mapped[StudentLifecycleStatus] = mapped_column(
         String(20), default=StudentLifecycleStatus.ACTIVE, nullable=False
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, index=True)
 
     cohort = relationship("Cohort", back_populates="students")
     enrollments: Mapped[List["Enrollment"]] = relationship("Enrollment", back_populates="student")

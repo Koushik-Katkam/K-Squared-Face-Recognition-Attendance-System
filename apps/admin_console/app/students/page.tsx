@@ -676,10 +676,10 @@ export default function StudentsDirectoryPage() {
                     onChange={(e) => setEditAcademicYear(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:ring-2 focus:ring-institutional-navy focus:outline-hidden text-sm bg-white"
                   >
-                    <option value="2023-2027">2023-2027 (3rd Year)</option>
-                    <option value="2024-2028">2024-2028 (2nd Year)</option>
-                    <option value="2022-2026">2022-2026 (4th Year)</option>
-                    <option value="2021-2025">2021-2025 (Graduating)</option>
+                    <option value="2026-2030">2026-2030 (First Year)</option>
+                    <option value="2025-2029">2025-2029 (Second Year)</option>
+                    <option value="2024-2028">2024-2028 (3rd Year)</option>
+                    <option value="2023-2027">2023-2027 (Final Year)</option>
                   </select>
                 </div>
 

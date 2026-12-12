@@ -102,7 +102,8 @@ def create_application() -> FastAPI:
     is_prod = settings.ENVIRONMENT == "production"
     app = FastAPI(
         title=settings.APP_NAME,
-        version="1.0.0",
+        # Aligns with backend/pyproject.toml (7.1.0) and core/telemetry.py APP_VERSION default.
+        version="7.1.0",
         description="Authoritative API Control Plane for KUCET Classroom Attendance Proposal System.",
         docs_url=None if is_prod else "/docs",
         redoc_url=None if is_prod else "/redoc",
@@ -112,22 +113,6 @@ def create_application() -> FastAPI:
 
     if settings.ENVIRONMENT in ["production", "staging"]:
         app.add_middleware(TrustedHostMiddleware, allowed_hosts=settings.ALLOWED_HOSTS)
-
-    # 1. Security Headers & API Availability SLO Middleware
-    @app.middleware("http")
-    async def security_headers_middleware(request: Request, call_next):
-        from app.core.slo import slo_registry
-        response = await call_next(request)
-        if request.url.path.startswith(settings.API_V1_STR):
-            slo_registry.record_event("api_availability", is_bad=(response.status_code >= 500))
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["X-XSS-Protection"] = "1; mode=block"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
-        if settings.ENVIRONMENT == "production":
-            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
-        return response
 
     # 3. Rate Limiting Middleware (Checklist Section 6 & 11)
     app.state.api_rate_limiter = SlidingWindowRateLimiter(requests_per_minute=240, burst_limit=50)
@@ -197,18 +182,34 @@ def create_application() -> FastAPI:
     # 4. Correlation ID Middleware (Checklist Section 7 & 33)
     @app.middleware("http")
     async def correlation_id_middleware(request: Request, call_next):
+        from app.core.logging import correlation_id_ctx
+
         corr_id = request.headers.get("X-Correlation-ID") or f"req-{uuid.uuid4().hex[:12]}"
         request.state.correlation_id = corr_id
-        response = await call_next(request)
+        token = correlation_id_ctx.set(corr_id)
+        try:
+            response = await call_next(request)
+        finally:
+            correlation_id_ctx.reset(token)
         response.headers["X-Correlation-ID"] = corr_id
         return response
 
     # 5. CORS Middleware (R07: Added last in chain to ensure it executes outermost across all responses)
+    _CORS_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+    _CORS_HEADERS = [
+        "Content-Type",
+        "Authorization",
+        "X-Correlation-ID",
+        "Idempotency-Key",
+        "Last-Event-ID",
+        "Range",
+        "If-None-Match",
+    ]
     cors_kwargs = {
         "allow_origins": settings.ALLOWED_ORIGINS,
         "allow_credentials": True,
-        "allow_methods": ["*"],
-        "allow_headers": ["*"],
+        "allow_methods": _CORS_METHODS,
+        "allow_headers": _CORS_HEADERS,
     }
     if settings.ENVIRONMENT not in ["production", "staging"]:
         cors_kwargs["allow_origin_regex"] = r".*"
@@ -218,6 +219,32 @@ def create_application() -> FastAPI:
         **cors_kwargs,
     )
 
+    # 1. Security Headers & API Availability SLO Middleware.
+    # Registered LAST so it is the OUTERMOST middleware: its headers must also
+    # land on responses short-circuited by inner middleware (payload guardrail
+    # 413/415, rate limiter 429) and on TrustedHost rejections. Starlette runs
+    # the last-added middleware first/outermost.
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        from app.core.slo import slo_registry
+
+        response = await call_next(request)
+        if request.url.path.startswith(settings.API_V1_STR):
+            slo_registry.record_event("api_availability", is_bad=(response.status_code >= 500))
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        # JSON control plane: nothing here may be framed or load sub-resources.
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
+        # Authenticated API JSON must never sit in a shared/browser cache unless
+        # an endpoint explicitly sets its own Cache-Control (e.g. SSE streams).
+        if request.url.path.startswith(settings.API_V1_STR) and "Cache-Control" not in response.headers:
+            response.headers["Cache-Control"] = "private, no-store"
+        if settings.ENVIRONMENT == "production":
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        return response
+
     def _create_error_response(request: Request, status_code: int, envelope: ErrorEnvelope) -> JSONResponse:
         origin = request.headers.get("origin")
         headers = {}
@@ -225,8 +252,8 @@ def create_application() -> FastAPI:
         if origin and (origin in settings.ALLOWED_ORIGINS or settings.ENVIRONMENT not in ["production", "staging"]):
             headers["Access-Control-Allow-Origin"] = origin
             headers["Access-Control-Allow-Credentials"] = "true"
-            headers["Access-Control-Allow-Methods"] = "*"
-            headers["Access-Control-Allow-Headers"] = "*"
+            headers["Access-Control-Allow-Methods"] = ", ".join(_CORS_METHODS)
+            headers["Access-Control-Allow-Headers"] = ", ".join(_CORS_HEADERS)
         return JSONResponse(
             status_code=status_code,
             content=envelope.model_dump(mode="json"),

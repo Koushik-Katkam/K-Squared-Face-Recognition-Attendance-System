@@ -85,7 +85,30 @@ services:
       AUTH_REQUIRE_PRIVILEGED_MFA: ${AUTH_REQUIRE_PRIVILEGED_MFA:-false}
       AUTH_MFA_ENCRYPTION_KEY: ${AUTH_MFA_ENCRYPTION_KEY:-}
       CLASS_PACK_SIGNING_PRIVATE_KEY_PEM: ${CLASS_PACK_SIGNING_PRIVATE_KEY_PEM:-}
-      RECEIPT_SIGNING_KEY: ${RECEIPT_SIGNING_KEY:-}
+      # Fail closed in production: without this key readiness reports the
+      # receipt-signing feature unconfigured and no verifiable receipts issue.
+      RECEIPT_SIGNING_KEY: ${RECEIPT_SIGNING_KEY:?CRITICAL_SECURITY_ERROR_RECEIPT_SIGNING_KEY_MUST_BE_SET}
+      # Delegated identity providers (previously dropped silently in prod).
+      USE_CLERK_AUTH: ${USE_CLERK_AUTH:-true}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
+      CLERK_PUBLISHABLE_KEY: ${CLERK_PUBLISHABLE_KEY:-}
+      NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: ${NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY:-}
+      CLERK_FRONTEND_API_URL: ${CLERK_FRONTEND_API_URL:-}
+      CLERK_JWKS_URL: ${CLERK_JWKS_URL:-}
+      CLERK_ISSUER: ${CLERK_ISSUER:-}
+      USE_FIREBASE_AUTH: ${USE_FIREBASE_AUTH:-true}
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
+      FIREBASE_WEB_API_KEY: ${FIREBASE_WEB_API_KEY:-}
+      FIREBASE_CREDENTIALS_PATH: ${FIREBASE_CREDENTIALS_PATH:-}
+      USE_GOOGLE_AUTH: ${USE_GOOGLE_AUTH:-true}
+      GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:-}
+      # Encrypted sync + backup encryption + observability sinks (env-read).
+      SYNC_E2EE_PRIVATE_KEY_PEM: ${SYNC_E2EE_PRIVATE_KEY_PEM:-}
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-}
       PHOTO_CAPTURE_ENABLED: ${PHOTO_CAPTURE_ENABLED:-true}
       CAMPUS_TIMEZONE: ${CAMPUS_TIMEZONE:-Asia/Kolkata}
       PORT: 8000
@@ -99,6 +122,7 @@ services:
       REDACT_SENSITIVE_LOGS: "true"
       MAX_UPLOAD_SIZE_MB: 15
       ALLOWED_HOSTS: '["${APP_DOMAIN:-kucet.ac.in}","kucet.ac.in","backend-api"]'
+      ALLOWED_ORIGINS: '["https://${APP_DOMAIN:-kucet.ac.in}"]'
     volumes:
       - frame_storage_prod:/data/frames
     ports:
@@ -208,6 +232,8 @@ services:
     ports:
       - "80:80"
       - "443:443"
+      # QUIC/HTTP3: Caddy serves HTTP/3 on UDP 443 when the port is published.
+      - "443:443/udp"
     environment:
       APP_DOMAIN: ${APP_DOMAIN:-localhost}
       ACME_EMAIL: ${ACME_EMAIL:-admin@kucet.ac.in}

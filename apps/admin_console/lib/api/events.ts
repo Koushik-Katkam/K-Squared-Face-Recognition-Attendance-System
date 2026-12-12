@@ -48,14 +48,15 @@ export function subscribeToRealtimeEvents(
 
   const scheduleReconnect = (err?: any) => {
     if (onError && err !== undefined) onError(err);
-    if (!closed && retryAttempt < 5) {
-      onStatusChange?.("reconnecting");
-      const delayMs = Math.min(30000, 1000 * Math.pow(2, retryAttempt));
-      retryAttempt += 1;
-      reconnectTimer = setTimeout(connect, delayMs);
-    } else if (retryAttempt >= 5) {
-      onStatusChange?.("offline");
-    }
+    if (closed) return;
+    // Never give up permanently: a dashboard left open through a backend
+    // restart must recover on its own. Retry forever with capped exponential
+    // backoff + jitter until the caller unsubscribes.
+    onStatusChange?.("reconnecting");
+    const backoffMs = Math.min(30000, 1000 * Math.pow(2, retryAttempt));
+    const delayMs = backoffMs + Math.floor(Math.random() * 250);
+    retryAttempt += 1;
+    reconnectTimer = setTimeout(connect, delayMs);
   };
 
   const connect = async () => {

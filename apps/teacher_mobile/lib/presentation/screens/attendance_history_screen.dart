@@ -56,8 +56,8 @@ class _AttendanceHistoryScreenState extends ConsumerState<AttendanceHistoryScree
         SnackBar(
           content: Text(
             result['is_valid'] == true
-                ? 'Receipt HMAC & ledger verified (${result['total_present_records']} present).'
-                : 'Receipt verification warning: signature/ledger mismatch.',
+                ? 'Receipt verified (${result['total_present_records']} present).'
+                : 'Receipt verification warning: record details do not match.',
           ),
           backgroundColor: result['is_valid'] == true ? AppTheme.statusMatched : AppTheme.errorRed,
         ),

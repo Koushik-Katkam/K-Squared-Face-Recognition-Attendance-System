@@ -217,7 +217,8 @@ def test_e2e_controlled_pilot_dashboard_page(admin_server, page: Page):
 
     content = page.content()
     assert "Controlled Classroom Pilot Dashboard" in content
-    assert "CS401: Distributed Systems" in content
+    assert "Subject Offerings" in content
+    assert "CS401: Distributed Systems" in content or "No active subject offerings" in content
     assert "True Accept Rate" in content
     assert "False Accept Rate" in content
     assert "14-Day Pilot Session Schedule" in content

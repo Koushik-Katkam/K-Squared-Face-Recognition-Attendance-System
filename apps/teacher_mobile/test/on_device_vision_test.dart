@@ -1,4 +1,5 @@
 import 'dart:math';
+import 'dart:typed_data';
 import 'dart:ui' show Rect;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
@@ -469,6 +470,46 @@ void main() {
       ]);
 
       expect(kept, equals([1, 2])); // Keeps innerTight (tighter crop) + neighborFace, drops outerLoose & tinyPhantom
+    });
+
+    test('assignFacesOptimal enforces per-student exclusions at 0.65 threshold and across secondary SFace vectors', () {
+      final vA = OnDeviceVisionService.l2Normalize([1.0, 0.0, 0.0]);
+      final gallery = [
+        {'student_id': 's_maneesh', 'roll_number': '24567T0021', 'full_name': 'maneesh', 'portrait_base64': null, 'department': 'CSD', 'vec': vA, 'templates': [vA]},
+      ];
+      final probe = PreEmbeddedProbe(
+        faceIndex: 1,
+        box: const [0.1, 0.1, 0.3, 0.3],
+        widthPx: 80,
+        heightPx: 80,
+        sharpnessScore: 50.0,
+        faceCropBase64: '',
+        embedding: vA,
+        secondaryEmbedding: OnDeviceVisionService.l2Normalize([0.70, 0.714, 0.0]),
+      );
+
+      // Even if secondary SFace matches a saved rejection at ~0.70 (>= 0.65), student is blocked cleanly.
+      final res = OnDeviceVisionService.assignFacesOptimal(
+        probes: [probe],
+        gallery: gallery,
+        secondaryPerStudentNegativeVectors: {
+          's_maneesh': [OnDeviceVisionService.l2Normalize([1.0, 0.0, 0.0])],
+        },
+        matchThreshold: 0.410,
+        marginThreshold: 0.10,
+      );
+      expect(res[0]?.isGranted, isFalse);
+    });
+
+    test('prepareDisplayFrame bakes EXIF orientation and scales down oversized frames cleanly', () async {
+      final raw = img.Image(width: 2400, height: 1200);
+      raw.exif.imageIfd.orientation = 6; // 90 deg CW -> upright should swap dimensions to portrait (<= 2000px max edge)
+      final jpgBytes = Uint8List.fromList(img.encodeJpg(raw, quality: 90));
+
+      final prepared = await OnDeviceVisionService.prepareDisplayFrame(jpgBytes, maxDimension: 1600);
+      expect(prepared.pixelSize.height, 1600);
+      expect(prepared.pixelSize.width, 800);
+      expect(prepared.bytes.isNotEmpty, isTrue);
     });
   });
 }

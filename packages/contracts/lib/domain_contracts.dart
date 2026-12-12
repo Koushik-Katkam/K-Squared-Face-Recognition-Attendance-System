@@ -907,6 +907,9 @@ class DemoFaceBox {
   final double? effectiveThreshold;
   final int? faceWidthPx;
   final int? faceHeightPx;
+  final String? suggestedStudentId;
+  final List<double>? probeVector;
+  final List<double>? secondaryProbeVector;
 
   const DemoFaceBox({
     required this.faceIndex,
@@ -928,6 +931,9 @@ class DemoFaceBox {
     this.effectiveThreshold,
     this.faceWidthPx,
     this.faceHeightPx,
+    this.suggestedStudentId,
+    this.probeVector,
+    this.secondaryProbeVector,
   });
 
   factory DemoFaceBox.fromJson(Map<String, dynamic> json) {
@@ -951,6 +957,7 @@ class DemoFaceBox {
       effectiveThreshold: (json['effective_threshold'] as num?)?.toDouble(),
       faceWidthPx: json['face_width_px'] as int?,
       faceHeightPx: json['face_height_px'] as int?,
+      suggestedStudentId: json['suggested_student_id'] as String?,
     );
   }
 }
@@ -965,6 +972,8 @@ class DemoStudentResult {
   final String? faceCropBase64;
   final String? referencePhotoBase64;
   final String? departmentCode;
+  final List<double>? probeVector;
+  final List<double>? secondaryProbeVector;
 
   const DemoStudentResult({
     required this.studentId,
@@ -976,6 +985,8 @@ class DemoStudentResult {
     this.faceCropBase64,
     this.referencePhotoBase64,
     this.departmentCode,
+    this.probeVector,
+    this.secondaryProbeVector,
   });
 
   factory DemoStudentResult.fromJson(Map<String, dynamic> json) {

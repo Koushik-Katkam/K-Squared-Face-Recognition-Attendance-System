@@ -131,9 +131,11 @@ def get_optional_current_user(
 
 
 def require_roles(allowed_roles: List[UserRole]):
-    """Allow listed institutional roles and their scoped inheritance."""
-    def role_checker(current_user: User = Depends(get_current_user)) -> User:
+    """Allow listed institutional roles (and DEVELOPER only when explicitly included in allowed_roles)."""
+    def role_checker(current_user: User = Depends(get_current_account)) -> User:
         user_role = current_user.role
+        if user_role == UserRole.DEVELOPER and UserRole.DEVELOPER not in allowed_roles:
+            require_institutional_access(current_user)
         is_authorized = user_role in allowed_roles
 
         # SUPER_ADMIN possesses campus-wide institutional authority and satisfies ADMIN, SUB_ADMIN, FACULTY requirements

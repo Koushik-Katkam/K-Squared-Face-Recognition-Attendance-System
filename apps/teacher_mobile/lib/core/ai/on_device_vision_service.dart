@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math';
-import 'dart:ui' show Rect;
+import 'dart:ui' show Rect, Size;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
@@ -12,12 +12,18 @@ import 'package:onnxruntime/onnxruntime.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../data/models/domain_contracts.dart';
 import '../database/local_database_service.dart';
+import 'image_enhancer.dart';
 
 class _PreprocessedFrame {
   final Uint8List jpegBytes;
   final img.Image decoded;
+  final img.Image highRes;
 
-  const _PreprocessedFrame({required this.jpegBytes, required this.decoded});
+  const _PreprocessedFrame({
+    required this.jpegBytes,
+    required this.decoded,
+    required this.highRes,
+  });
 }
 
 class PreEmbeddedProbe {
@@ -373,6 +379,7 @@ class OnDeviceVisionService {
     String? academicYear,
     String? packId,
     bool enableAdaptiveLearning = true,
+    void Function(DemoAnalysisResponse partial, String statusLabel)? onProgress,
   }) async {
     final owner = _localDb.activeAccountId;
     if (owner != null && owner.isNotEmpty && packId != null && packId.isNotEmpty) {
@@ -405,6 +412,9 @@ class OnDeviceVisionService {
           )
         : null;
     final negExcl = await _getNegativeExclusionsCached(namespace: namespace);
+    final secondaryNegExcl = (modelId == 'fusion_dual')
+        ? await _getNegativeExclusionsCached(namespace: 'sface_128d_v1')
+        : null;
 
     return _runRealtimePipeline(
       imageBytes: imageBytes,
@@ -414,11 +424,14 @@ class OnDeviceVisionService {
       secondaryGallery: secondaryGallery,
       globalNegativeVectors: negExcl.global,
       perStudentNegativeVectors: negExcl.perStudent,
+      secondaryGlobalNegativeVectors: secondaryNegExcl?.global,
+      secondaryPerStudentNegativeVectors: secondaryNegExcl?.perStudent,
       modelId: modelId,
       matchThreshold: matchThreshold,
       marginThreshold: marginThreshold,
       blurThreshold: blurThreshold,
       enableAdaptiveLearning: enableAdaptiveLearning,
+      onProgress: onProgress,
     );
   }
 
@@ -452,6 +465,7 @@ class OnDeviceVisionService {
     String academicYear = '1',
     String activeModelId = 'option_1',
     bool isAlreadyFaceCrop = false,
+    bool replacePrimaryEmbeddings = false,
   }) async {
     final totalSw = Stopwatch()..start();
     final extracted = await _extractDualEmbeddingsForSingleFace(
@@ -467,6 +481,7 @@ class OnDeviceVisionService {
       academicYear: academicYear,
       portraitBase64: extracted.faceCropBase64,
       embeddingsByNamespace: extracted.embeddings,
+      replacePrimaryEmbeddings: replacePrimaryEmbeddings,
     );
     debugPrint('[OnDeviceVisionService] Enrolled $rollNumber across ${extracted.embeddings.length} models in ${totalSw.elapsedMilliseconds}ms.');
     return studentId;
@@ -497,6 +512,7 @@ class OnDeviceVisionService {
     }
 
     img.Image portraitCrop;
+    img.Image portraitDisplayCrop;
     if (targetFace != null) {
       final rect = targetFace.boundingBox;
       final cropX = rect.left.clamp(0, decoded.width - 1).toInt();
@@ -504,15 +520,25 @@ class OnDeviceVisionService {
       final cropW = rect.width.clamp(1, decoded.width - cropX).toInt();
       final cropH = rect.height.clamp(1, decoded.height - cropY).toInt();
       portraitCrop = img.copyCrop(decoded, x: cropX, y: cropY, width: cropW, height: cropH);
+      final scaleX = frame.highRes.width / decoded.width;
+      final scaleY = frame.highRes.height / decoded.height;
+      final hiRect = Rect.fromLTRB(
+        rect.left * scaleX,
+        rect.top * scaleY,
+        rect.right * scaleX,
+        rect.bottom * scaleY,
+      );
+      portraitDisplayCrop = _cropWithMargin(frame.highRes, hiRect, marginRatio: 0.25);
     } else if (isAlreadyFaceCrop) {
       portraitCrop = decoded;
+      portraitDisplayCrop = frame.highRes;
     } else {
       throw StateError('No clear face detected in the reference image.');
     }
 
     final isDark = computeMeanLuminance(portraitCrop) < 80.0;
     final sharpness = computeLaplacianSharpness(portraitCrop);
-    final portraitB64 = _encodeCompactCropBase64(portraitCrop);
+    final portraitB64 = _encodeCompactCropBase64(portraitDisplayCrop, maxSide: 640, quality: 94, enhance: true);
 
     const models = ['option_1', 'option_3'];
     final embeddingsByNamespace = <String, List<double>>{};
@@ -617,19 +643,62 @@ class OnDeviceVisionService {
     );
   }
 
-  /// Trains an enrolled student's encrypted SQLCipher template memory using both the verified
-  /// reference image and (when correcting a group-photo mismatch/stranger) the classroom face crop.
+  /// Trains an enrolled student's encrypted SQLCipher template memory using the verified
+  /// reference image and exact classroom probe vector (or fallback crop) while clearing conflicting exclusions.
   Future<int> applyTeacherRecorrection({
     required String targetStudentId,
     Uint8List? classroomCropBytes,
+    List<double>? probeVector,
+    List<double>? secondaryProbeVector,
     Map<String, List<double>>? verifiedReferenceEmbeddings,
     double referenceSharpness = 90.0,
     String activeModelId = 'fusion_dual',
   }) async {
     int storedCount = 0;
+    final primaryNs = resolveNamespace(activeModelId == 'fusion_dual' ? 'option_1' : activeModelId);
+
+    if (probeVector != null && probeVector.isNotEmpty) {
+      await _localDb.clearMatchingNegativeExclusions(
+        targetStudentId: targetStudentId,
+        namespace: primaryNs,
+        vector: probeVector,
+      );
+      final added = await _localDb.recordAdaptiveTemplate(
+        studentId: targetStudentId,
+        namespace: primaryNs,
+        vector: probeVector,
+        qualityScore: 98.0,
+        sourceKind: 'TEACHER_RECORRECT',
+        maxTemplatesPerStudent: 6,
+        maxRedundancyCosine: 0.985,
+      );
+      if (added) storedCount++;
+    }
+    if (secondaryProbeVector != null && secondaryProbeVector.isNotEmpty) {
+      await _localDb.clearMatchingNegativeExclusions(
+        targetStudentId: targetStudentId,
+        namespace: 'sface_128d_v1',
+        vector: secondaryProbeVector,
+      );
+      final added = await _localDb.recordAdaptiveTemplate(
+        studentId: targetStudentId,
+        namespace: 'sface_128d_v1',
+        vector: secondaryProbeVector,
+        qualityScore: 98.0,
+        sourceKind: 'TEACHER_RECORRECT',
+        maxTemplatesPerStudent: 6,
+        maxRedundancyCosine: 0.985,
+      );
+      if (added) storedCount++;
+    }
 
     if (verifiedReferenceEmbeddings != null && verifiedReferenceEmbeddings.isNotEmpty) {
       for (final entry in verifiedReferenceEmbeddings.entries) {
+        await _localDb.clearMatchingNegativeExclusions(
+          targetStudentId: targetStudentId,
+          namespace: entry.key,
+          vector: entry.value,
+        );
         final added = await _localDb.recordAdaptiveTemplate(
           studentId: targetStudentId,
           namespace: entry.key,
@@ -643,13 +712,26 @@ class OnDeviceVisionService {
       }
     }
 
-    if (classroomCropBytes != null && classroomCropBytes.isNotEmpty) {
+    final suppliedNamespaces = <String>{
+      if (probeVector != null && probeVector.isNotEmpty) primaryNs,
+      if (secondaryProbeVector != null && secondaryProbeVector.isNotEmpty) 'sface_128d_v1',
+    };
+    final needsPrimary = !suppliedNamespaces.contains(primaryNs);
+    final needsSecondary = activeModelId == 'fusion_dual' && !suppliedNamespaces.contains('sface_128d_v1');
+
+    if ((needsPrimary || needsSecondary) && classroomCropBytes != null && classroomCropBytes.isNotEmpty) {
       final cropExtracted = await _extractDualEmbeddingsForSingleFace(
         classroomCropBytes,
         activeModelId: activeModelId,
         isAlreadyFaceCrop: true,
       );
       for (final entry in cropExtracted.embeddings.entries) {
+        if (suppliedNamespaces.contains(entry.key)) continue;
+        await _localDb.clearMatchingNegativeExclusions(
+          targetStudentId: targetStudentId,
+          namespace: entry.key,
+          vector: entry.value,
+        );
         final added = await _localDb.recordAdaptiveTemplate(
           studentId: targetStudentId,
           namespace: entry.key,
@@ -667,22 +749,41 @@ class OnDeviceVisionService {
     return storedCount;
   }
 
-  /// Persists a teacher rejection rule when a detected face either does NOT belong in the database
-  /// (`LocalDatabaseService.globalStrangerScope`) or must never match a specific falsely matched student.
+  /// Persists a teacher rejection rule using both exact probe vectors (when available) and face crop embeddings
+  /// so rejected faces never re-match the student across re-scans or angle variants.
   Future<int> markFaceAsNegativeExclusion({
     required Uint8List classroomCropBytes,
     required String scopeStudentId,
+    List<double>? probeVector,
+    List<double>? secondaryProbeVector,
     String? label,
     String activeModelId = 'fusion_dual',
   }) async {
-    final extracted = await _extractDualEmbeddingsForSingleFace(
-      classroomCropBytes,
-      activeModelId: activeModelId,
-      isAlreadyFaceCrop: true,
-    );
+    final toSave = <String, List<double>>{};
+    final primaryNs = resolveNamespace(activeModelId == 'fusion_dual' ? 'option_1' : activeModelId);
+    if (probeVector != null && probeVector.isNotEmpty) {
+      toSave[primaryNs] = probeVector;
+    }
+    if (secondaryProbeVector != null && secondaryProbeVector.isNotEmpty) {
+      toSave['sface_128d_v1'] = secondaryProbeVector;
+    }
+
+    try {
+      final extracted = await _extractDualEmbeddingsForSingleFace(
+        classroomCropBytes,
+        activeModelId: activeModelId,
+        isAlreadyFaceCrop: true,
+      );
+      for (final entry in extracted.embeddings.entries) {
+        toSave.putIfAbsent(entry.key, () => entry.value);
+      }
+    } catch (_) {
+      if (toSave.isEmpty) rethrow;
+    }
+
     int saved = 0;
     bool sawStorageUnavailable = false;
-    for (final entry in extracted.embeddings.entries) {
+    for (final entry in toSave.entries) {
       final ok = await _localDb.recordNegativeExclusion(
         scopeStudentId: scopeStudentId,
         namespace: entry.key,
@@ -702,17 +803,61 @@ class OnDeviceVisionService {
     return saved;
   }
 
+  /// Decodes, bakes EXIF orientation, and caps longest edge to [maxDimension] in a worker Isolate
+  /// so multi-photo gallery selection stays low-RAM and 1:1 aligned with ML Kit bounding boxes.
+  static Future<({Uint8List bytes, Size pixelSize})> prepareDisplayFrame(
+    Uint8List rawBytes, {
+    int maxDimension = 2000,
+    int quality = 92,
+  }) async {
+    return Isolate.run(() {
+      final decodedRaw = img.decodeImage(rawBytes);
+      if (decodedRaw == null) {
+        throw StateError('Unsupported or corrupt image bytes.');
+      }
+      var upright = img.bakeOrientation(decodedRaw);
+      final int maxSide = max(upright.width, upright.height);
+      if (maxSide > maxDimension) {
+        final double scale = maxDimension / maxSide;
+        upright = img.copyResize(
+          upright,
+          width: max(1, (upright.width * scale).round()),
+          height: max(1, (upright.height * scale).round()),
+          interpolation: img.Interpolation.cubic,
+        );
+      }
+      final normalizedBytes = Uint8List.fromList(img.encodeJpg(upright, quality: quality));
+      return (
+        bytes: normalizedBytes,
+        pixelSize: Size(upright.width.toDouble(), upright.height.toDouble()),
+      );
+    });
+  }
+
   /// Shared Isolate image decode + EXIF bake + max-dimension shrink for speed & 1:1 bbox coords.
   static Future<_PreprocessedFrame> _preprocessInIsolate(
     Uint8List rawBytes, {
-    int maxDimension = 1600,
+    int maxDimension = 2000,
+    int highResMaxDimension = 3840,
   }) async {
     final result = await Isolate.run(() {
       final decodedRaw = img.decodeImage(rawBytes);
       if (decodedRaw == null) {
         throw StateError('Unsupported or corrupt image bytes.');
       }
-      var upright = img.bakeOrientation(decodedRaw);
+      var highRes = img.bakeOrientation(decodedRaw);
+      final int hiMax = max(highRes.width, highRes.height);
+      if (hiMax > highResMaxDimension) {
+        final double hiScale = highResMaxDimension / hiMax;
+        highRes = img.copyResize(
+          highRes,
+          width: max(1, (highRes.width * hiScale).round()),
+          height: max(1, (highRes.height * hiScale).round()),
+          interpolation: img.Interpolation.cubic,
+        );
+      }
+
+      var upright = highRes;
       final int maxSide = max(upright.width, upright.height);
       if (maxSide > maxDimension) {
         final double scale = maxDimension / maxSide;
@@ -722,14 +867,14 @@ class OnDeviceVisionService {
           upright,
           width: targetW,
           height: targetH,
-          interpolation: img.Interpolation.linear,
+          interpolation: img.Interpolation.cubic,
         );
       }
       // Encode crisp upright JPEG once so ML Kit & cropper share exact pixel geometry
-      final normalizedJpeg = Uint8List.fromList(img.encodeJpg(upright, quality: 92));
-      return (normalizedJpeg, upright);
+      final normalizedJpeg = Uint8List.fromList(img.encodeJpg(upright, quality: 94));
+      return (normalizedJpeg, upright, highRes);
     });
-    return _PreprocessedFrame(jpegBytes: result.$1, decoded: result.$2);
+    return _PreprocessedFrame(jpegBytes: result.$1, decoded: result.$2, highRes: result.$3);
   }
 
   /// Deduplicates overlapping/nested face detector boxes for the same physical face.
@@ -872,11 +1017,14 @@ class OnDeviceVisionService {
     List<Map<String, dynamic>>? secondaryGallery,
     List<List<double>>? globalNegativeVectors,
     Map<String, List<List<double>>>? perStudentNegativeVectors,
+    List<List<double>>? secondaryGlobalNegativeVectors,
+    Map<String, List<List<double>>>? secondaryPerStudentNegativeVectors,
     required String modelId,
     required double matchThreshold,
     required double marginThreshold,
     double? blurThreshold,
     bool enableAdaptiveLearning = false,
+    void Function(DemoAnalysisResponse partial, String statusLabel)? onProgress,
   }) async {
     while (_analysisLock != null) {
       await _analysisLock;
@@ -886,10 +1034,13 @@ class OnDeviceVisionService {
 
     final sw = Stopwatch()..start();
     try {
-      final frame = await _preprocessInIsolate(imageBytes, maxDimension: 1600);
+      final frame = await _preprocessInIsolate(imageBytes, maxDimension: 2000);
       final decoded = frame.decoded;
+      final highRes = frame.highRes;
       final int imgWidth = decoded.width;
       final int imgHeight = decoded.height;
+      final double hiScaleX = highRes.width / imgWidth;
+      final double hiScaleY = highRes.height / imgHeight;
 
       List<Face> mlFaces = [];
       try {
@@ -930,6 +1081,56 @@ class OnDeviceVisionService {
         );
       }
 
+      if (onProgress != null) {
+        final initialBoxes = <DemoFaceBox>[
+          for (int k = 0; k < mlFaces.length; k++)
+            DemoFaceBox(
+              faceIndex: k + 1,
+              box: [
+                (mlFaces[k].boundingBox.left / imgWidth).clamp(0.0, 1.0),
+                (mlFaces[k].boundingBox.top / imgHeight).clamp(0.0, 1.0),
+                (mlFaces[k].boundingBox.right / imgWidth).clamp(0.0, 1.0),
+                (mlFaces[k].boundingBox.bottom / imgHeight).clamp(0.0, 1.0),
+              ],
+              detectionScore: 0.95,
+              qualityScore: 50.0,
+              qualityReason: 'Scanning face...',
+              similarityScore: 0.0,
+              margin: 0.0,
+              faceCropBase64: '',
+              status: 'SCANNING',
+              attendanceGranted: false,
+              studentId: 'scanning_${k + 1}',
+              fullName: 'Checking...',
+              colorHex: '#3B82F6',
+              badgeLabel: 'Checking...',
+              faceWidthPx: mlFaces[k].boundingBox.width.toInt(),
+              faceHeightPx: mlFaces[k].boundingBox.height.toInt(),
+            ),
+        ];
+        onProgress(
+          DemoAnalysisResponse(
+            totalDetectedFaces: mlFaces.length,
+            totalEnrolledStudents: enrolledList.length,
+            presentCount: 0,
+            absentCount: enrolledList.length,
+            unknownCount: 0,
+            imageWidth: imgWidth,
+            imageHeight: imgHeight,
+            detectedFaces: initialBoxes,
+            attendanceGranted: const [],
+            attendanceNotGranted: const [],
+            unidentifiedFaces: const [],
+            modelId: modelId,
+            modelName: resolveModelName(modelId),
+            embeddingDimension: (modelId == 'option_3' || modelId == 'finetuned_v2') ? 128 : 512,
+            inferenceMs: sw.elapsedMilliseconds,
+          ),
+          'Detected ${mlFaces.length} face${mlFaces.length == 1 ? '' : 's'} · Matching...',
+        );
+        await Future<void>.delayed(Duration.zero);
+      }
+
       final List<Map<String, dynamic>> gallery = preloadedGallery ??
           [
             for (final row in galleryRows)
@@ -953,6 +1154,10 @@ class OnDeviceVisionService {
       final List<img.Image> tightCrops = [];
       int lowLightCount = 0;
 
+      final double maxDetectedFaceWidth = mlFaces.isEmpty
+          ? 0.0
+          : mlFaces.map((f) => f.boundingBox.width).reduce(max);
+
       int faceIdx = 1;
       for (final mlFace in mlFaces) {
         final rect = mlFace.boundingBox;
@@ -975,21 +1180,40 @@ class OnDeviceVisionService {
         final sharpness = computeLaplacianSharpness(tightCrop);
         final meanLuma = computeMeanLuminance(tightCrop);
         final bool isLowLight = meanLuma < 80.0;
-        final faceCropBase64 = _encodeCompactCropBase64(tightCrop);
+        final hiRect = Rect.fromLTRB(
+          rect.left * hiScaleX,
+          rect.top * hiScaleY,
+          rect.right * hiScaleX,
+          rect.bottom * hiScaleY,
+        );
+        final displayCrop = _cropWithMargin(highRes, hiRect, marginRatio: 0.20);
+        final faceCropBase64 = _encodeCompactCropBase64(displayCrop, maxSide: 280, quality: 88, enhance: true);
         final yaw = mlFace.headEulerAngleY;
+        final pitch = mlFace.headEulerAngleX;
+        final rollAngle = mlFace.headEulerAngleZ;
+        final bool hasLeftEye = mlFace.landmarks[FaceLandmarkType.leftEye] != null;
+        final bool hasRightEye = mlFace.landmarks[FaceLandmarkType.rightEye] != null;
+        final bool hasNose = mlFace.landmarks[FaceLandmarkType.noseBase] != null;
+        final int landmarkCount = mlFace.landmarks.values.where((v) => v != null).length;
 
-        // Quality-is-routing pre-filter: reject unreadable extreme profiles, tiny (<16px), or blurry blobs
+        // Quality-is-routing pre-filter: reject extreme angles, texture micro-artifacts, or unaligned blobs
         final double effBlurFloor = blurThreshold ?? 12.0;
         final double absoluteBlurMin = max(5.0, effBlurFloor * 0.6);
-        final bool extremeYaw = (yaw != null && yaw.abs() > 62.0);
-        final bool tooTiny = (rect.width < 16 || rect.height < 16);
+        final bool extremeYaw = (yaw != null && yaw.abs() > 60.0);
+        final bool extremeTilt = (pitch != null && pitch.abs() > 45.0) || (rollAngle != null && rollAngle.abs() > 50.0);
+        final bool tooTiny = (rect.width < 22 || rect.height < 22);
+        final bool microArtifact =
+            maxDetectedFaceWidth >= 180.0 && rect.width < maxDetectedFaceWidth * 0.14 && landmarkCount < 3;
+        final bool missingFaceLandmarks = !(hasLeftEye && hasRightEye) && !(hasNose && (hasLeftEye || hasRightEye));
         final bool blurryTiny =
             sharpness < absoluteBlurMin || (sharpness < effBlurFloor && min(rect.width, rect.height) < 28);
-        final bool skipLowQuality = extremeYaw || tooTiny || blurryTiny;
+        final bool skipLowQuality = extremeYaw || extremeTilt || tooTiny || microArtifact || missingFaceLandmarks || blurryTiny;
         String? skipReason;
         if (skipLowQuality) {
-          if (extremeYaw) {
-            skipReason = 'Extreme side profile (${yaw.toStringAsFixed(0)} deg) skipped';
+          if (extremeYaw || extremeTilt) {
+            skipReason = 'Extreme face angle skipped';
+          } else if (missingFaceLandmarks || microArtifact) {
+            skipReason = 'Partial / unaligned face skipped';
           } else if (blurryTiny) {
             skipReason = 'Blurry & small face (${rect.width.toInt()}x${rect.height.toInt()}px) skipped';
           } else {
@@ -1010,12 +1234,9 @@ class OnDeviceVisionService {
               applyGammaBoost: isLowLight,
             );
           } else if (gallery.isNotEmpty) {
-            if (kReleaseMode) {
-              throw StateError(
-                'ONNXRuntime neural session unavailable for $modelId; pixel fallback is disabled in production builds.',
-              );
-            }
-            probeVec = _computeLuminanceVector(tightCrop, 16);
+            throw StateError(
+              'ONNXRuntime neural session unavailable for $modelId; neural embedding extraction is required.',
+            );
           }
         }
 
@@ -1033,6 +1254,74 @@ class OnDeviceVisionService {
           skipReason: skipReason,
           fallbackCrop: tightCrop,
         ));
+
+        if (onProgress != null && ((faceIdx - 1) % 3 == 0 || faceIdx - 1 == mlFaces.length)) {
+          onProgress(
+            DemoAnalysisResponse(
+              totalDetectedFaces: mlFaces.length,
+              totalEnrolledStudents: enrolledList.length,
+              presentCount: 0,
+              absentCount: enrolledList.length,
+              unknownCount: 0,
+              imageWidth: imgWidth,
+              imageHeight: imgHeight,
+              detectedFaces: [
+                for (int k = 0; k < mlFaces.length; k++)
+                  k < probes.length
+                      ? DemoFaceBox(
+                          faceIndex: probes[k].faceIndex,
+                          box: probes[k].box,
+                          detectionScore: 0.96,
+                          qualityScore: probes[k].sharpnessScore,
+                          qualityReason: 'Enhancing & matching...',
+                          similarityScore: 0.0,
+                          margin: 0.0,
+                          faceCropBase64: probes[k].faceCropBase64,
+                          status: 'SCANNING',
+                          attendanceGranted: false,
+                          studentId: 'scanning_${probes[k].faceIndex}',
+                          fullName: 'Enhanced...',
+                          colorHex: '#3B82F6',
+                          badgeLabel: 'Matching...',
+                          faceWidthPx: probes[k].widthPx,
+                          faceHeightPx: probes[k].heightPx,
+                        )
+                      : DemoFaceBox(
+                          faceIndex: k + 1,
+                          box: [
+                            (mlFaces[k].boundingBox.left / imgWidth).clamp(0.0, 1.0),
+                            (mlFaces[k].boundingBox.top / imgHeight).clamp(0.0, 1.0),
+                            (mlFaces[k].boundingBox.right / imgWidth).clamp(0.0, 1.0),
+                            (mlFaces[k].boundingBox.bottom / imgHeight).clamp(0.0, 1.0),
+                          ],
+                          detectionScore: 0.95,
+                          qualityScore: 50.0,
+                          qualityReason: 'Queued for matching...',
+                          similarityScore: 0.0,
+                          margin: 0.0,
+                          faceCropBase64: '',
+                          status: 'SCANNING',
+                          attendanceGranted: false,
+                          studentId: 'scanning_${k + 1}',
+                          fullName: 'Queued...',
+                          colorHex: '#64748B',
+                          badgeLabel: 'Queued...',
+                          faceWidthPx: mlFaces[k].boundingBox.width.toInt(),
+                          faceHeightPx: mlFaces[k].boundingBox.height.toInt(),
+                        ),
+              ],
+              attendanceGranted: const [],
+              attendanceNotGranted: const [],
+              unidentifiedFaces: const [],
+              modelId: modelId,
+              modelName: resolveModelName(modelId),
+              embeddingDimension: (modelId == 'option_3' || modelId == 'finetuned_v2') ? 128 : 512,
+              inferenceMs: sw.elapsedMilliseconds,
+            ),
+            'Enhancing & matching ${probes.length}/${mlFaces.length} faces...',
+          );
+          await Future<void>.delayed(Duration.zero);
+        }
       }
 
       // Dual-Model Ensemble: cross-verify borderline or blurry ArcFace candidates with OpenCV SFace 128-D
@@ -1091,9 +1380,10 @@ class OnDeviceVisionService {
         secondaryGallery: secondaryGallery,
         globalNegativeVectors: globalNegativeVectors,
         perStudentNegativeVectors: perStudentNegativeVectors,
+        secondaryGlobalNegativeVectors: secondaryGlobalNegativeVectors,
+        secondaryPerStudentNegativeVectors: secondaryPerStudentNegativeVectors,
         matchThreshold: matchThreshold,
         marginThreshold: marginThreshold,
-        useFallbackCosine: ortSession == null,
       );
 
       final List<DemoFaceBox> detectedFaces = [];
@@ -1180,6 +1470,9 @@ class OnDeviceVisionService {
           badgeLabel: badgeLabel,
           faceWidthPx: probe.widthPx,
           faceHeightPx: probe.heightPx,
+          suggestedStudentId: match?.studentId,
+          probeVector: probe.embedding,
+          secondaryProbeVector: probe.secondaryEmbedding,
         ));
 
         if (isGranted && !matchedRolls.contains(roll)) {
@@ -1195,6 +1488,8 @@ class OnDeviceVisionService {
               faceCropBase64: probe.faceCropBase64,
               referencePhotoBase64: portraitB64,
               departmentCode: match.department,
+              probeVector: probe.embedding,
+              secondaryProbeVector: probe.secondaryEmbedding,
             ),
           );
         }
@@ -1220,11 +1515,14 @@ class OnDeviceVisionService {
       }
 
       final unknownCount = max(0, detectedFaces.length - grantedStudents.length);
+      final timeStr = elapsedMs >= 1000
+          ? '${(elapsedMs / 1000).toStringAsFixed(1)}s'
+          : '${elapsedMs}ms';
       final summaryParts = <String>[
-        '${elapsedMs}ms',
-        if (lowLightCount > 0) '$lowLightCount Low-Light',
-        if (dualCheckedCount > 0) '$dualCheckedCount Dual-Checked',
-        if (learnedCount > 0) '+$learnedCount Pose${learnedCount > 1 ? "s" : ""} Learned',
+        timeStr,
+        if (lowLightCount > 0) '$lowLightCount brightened',
+        if (dualCheckedCount > 0) '$dualCheckedCount verified',
+        if (learnedCount > 0) '+$learnedCount learned',
       ];
       final summary = summaryParts.join(' • ');
       debugPrint(
@@ -1272,13 +1570,21 @@ class OnDeviceVisionService {
     return img.copyCrop(src, x: cropX, y: cropY, width: cropR - cropX, height: cropB - cropY);
   }
 
-  static String _encodeCompactCropBase64(img.Image crop, {int maxSide = 160}) {
-    final thumb = (max(crop.width, crop.height) > maxSide)
-        ? (crop.width >= crop.height
-            ? img.copyResize(crop, width: maxSide, interpolation: img.Interpolation.linear)
-            : img.copyResize(crop, height: maxSide, interpolation: img.Interpolation.linear))
+  static String _encodeCompactCropBase64(
+    img.Image crop, {
+    int maxSide = 480,
+    int quality = 94,
+    bool enhance = true,
+  }) {
+    final prepared = enhance
+        ? ImageEnhancer.enhancePortrait(crop, targetMinSide: maxSide)
         : crop;
-    final jpg = img.encodeJpg(thumb, quality: 82);
+    final thumb = (max(prepared.width, prepared.height) > maxSide)
+        ? (prepared.width >= prepared.height
+            ? img.copyResize(prepared, width: maxSide, interpolation: img.Interpolation.cubic)
+            : img.copyResize(prepared, height: maxSide, interpolation: img.Interpolation.cubic))
+        : prepared;
+    final jpg = img.encodeJpg(thumb, quality: quality);
     return 'data:image/jpeg;base64,${base64Encode(jpg)}';
   }
 
@@ -1320,20 +1626,19 @@ class OnDeviceVisionService {
   /// Computes max cosine score across a student's multi-template list (`templates` or `vec`).
   static double _maxTemplateSim(
     List<double> probeVec,
-    Map<String, dynamic> studentRow, {
-    bool useFallbackCosine = false,
-  }) {
+    Map<String, dynamic> studentRow,
+  ) {
     final templates = studentRow['templates'] as List<List<double>>?;
     if (templates != null && templates.isNotEmpty) {
       double best = -1.0;
       for (final t in templates) {
-        final sim = useFallbackCosine ? _cosineSimStatic(probeVec, t) : _dotNormalizedStatic(probeVec, t);
+        final sim = _dotNormalizedStatic(probeVec, t);
         if (sim > best) best = sim;
       }
       return best.clamp(0.0, 1.0);
     }
     final single = studentRow['vec'] as List<double>;
-    final sim = useFallbackCosine ? _cosineSimStatic(probeVec, single) : _dotNormalizedStatic(probeVec, single);
+    final sim = _dotNormalizedStatic(probeVec, single);
     return sim.clamp(0.0, 1.0);
   }
 
@@ -1341,14 +1646,13 @@ class OnDeviceVisionService {
   static List<List<({int galPos, double sim})>> scoreProbesAgainstGallery({
     required List<PreEmbeddedProbe> probes,
     required List<Map<String, dynamic>> gallery,
-    bool useFallbackCosine = false,
   }) {
     final perFaceScores = List<List<({int galPos, double sim})>>.generate(probes.length, (_) => []);
     for (int f = 0; f < probes.length; f++) {
       final probeVec = probes[f].embedding;
       if (probeVec == null) continue;
       for (int g = 0; g < gallery.length; g++) {
-        final sim = _maxTemplateSim(probeVec, gallery[g], useFallbackCosine: useFallbackCosine);
+        final sim = _maxTemplateSim(probeVec, gallery[g]);
         perFaceScores[f].add((galPos: g, sim: sim));
       }
       perFaceScores[f].sort((a, b) => b.sim.compareTo(a.sim));
@@ -1360,7 +1664,6 @@ class OnDeviceVisionService {
   static Future<List<List<({int galPos, double sim})>>> _scoreProbesOffIsolate({
     required List<PreEmbeddedProbe> probes,
     required List<Map<String, dynamic>> gallery,
-    bool useFallbackCosine = false,
   }) async {
     final leanProbes = [
       for (final p in probes)
@@ -1386,7 +1689,6 @@ class OnDeviceVisionService {
       () => scoreProbesAgainstGallery(
         probes: leanProbes,
         gallery: leanGallery,
-        useFallbackCosine: useFallbackCosine,
       ),
     );
   }
@@ -1398,10 +1700,12 @@ class OnDeviceVisionService {
     List<Map<String, dynamic>>? secondaryGallery,
     List<List<double>>? globalNegativeVectors,
     Map<String, List<List<double>>>? perStudentNegativeVectors,
-    double negativeExclusionThreshold = 0.78,
+    List<List<double>>? secondaryGlobalNegativeVectors,
+    Map<String, List<List<double>>>? secondaryPerStudentNegativeVectors,
+    double negativeExclusionThreshold = 0.74,
+    double perStudentExclusionThreshold = 0.65,
     required double matchThreshold,
     required double marginThreshold,
-    bool useFallbackCosine = false,
   }) async {
     if (probes.isEmpty || gallery.isEmpty) return <int, OptimalFaceAssignment>{};
 
@@ -1447,10 +1751,12 @@ class OnDeviceVisionService {
         secondaryGallery: leanSecondary,
         globalNegativeVectors: globalNegativeVectors,
         perStudentNegativeVectors: perStudentNegativeVectors,
+        secondaryGlobalNegativeVectors: secondaryGlobalNegativeVectors,
+        secondaryPerStudentNegativeVectors: secondaryPerStudentNegativeVectors,
         negativeExclusionThreshold: negativeExclusionThreshold,
+        perStudentExclusionThreshold: perStudentExclusionThreshold,
         matchThreshold: matchThreshold,
         marginThreshold: marginThreshold,
-        useFallbackCosine: useFallbackCosine,
       ),
     );
 
@@ -1482,10 +1788,12 @@ class OnDeviceVisionService {
     List<Map<String, dynamic>>? secondaryGallery,
     List<List<double>>? globalNegativeVectors,
     Map<String, List<List<double>>>? perStudentNegativeVectors,
-    double negativeExclusionThreshold = 0.78,
+    List<List<double>>? secondaryGlobalNegativeVectors,
+    Map<String, List<List<double>>>? secondaryPerStudentNegativeVectors,
+    double negativeExclusionThreshold = 0.74,
+    double perStudentExclusionThreshold = 0.65,
     required double matchThreshold,
     required double marginThreshold,
-    bool useFallbackCosine = false,
   }) {
     final results = <int, OptimalFaceAssignment>{};
     if (probes.isEmpty || gallery.isEmpty) return results;
@@ -1510,7 +1818,19 @@ class OnDeviceVisionService {
       bool blockedGlobally = false;
       if (globalNegativeVectors != null && globalNegativeVectors.isNotEmpty) {
         for (final neg in globalNegativeVectors) {
-          final sim = useFallbackCosine ? _cosineSimStatic(probeVec, neg) : _dotNormalizedStatic(probeVec, neg);
+          final sim = _dotNormalizedStatic(probeVec, neg);
+          if (sim >= negativeExclusionThreshold) {
+            blockedGlobally = true;
+            break;
+          }
+        }
+      }
+      if (!blockedGlobally &&
+          secVec != null &&
+          secondaryGlobalNegativeVectors != null &&
+          secondaryGlobalNegativeVectors.isNotEmpty) {
+        for (final neg in secondaryGlobalNegativeVectors) {
+          final sim = _dotNormalizedStatic(secVec, neg);
           if (sim >= negativeExclusionThreshold) {
             blockedGlobally = true;
             break;
@@ -1546,16 +1866,28 @@ class OnDeviceVisionService {
         final negList = perStudentNegativeVectors?[sid];
         if (negList != null && negList.isNotEmpty) {
           for (final neg in negList) {
-            final sim = useFallbackCosine ? _cosineSimStatic(probeVec, neg) : _dotNormalizedStatic(probeVec, neg);
-            if (sim >= negativeExclusionThreshold) {
+            final sim = _dotNormalizedStatic(probeVec, neg);
+            if (sim >= perStudentExclusionThreshold) {
               isStudentExcluded[g] = true;
               break;
             }
           }
         }
+        if (!isStudentExcluded[g] && secVec != null) {
+          final secNegList = secondaryPerStudentNegativeVectors?[sid];
+          if (secNegList != null && secNegList.isNotEmpty) {
+            for (final neg in secNegList) {
+              final sim = _dotNormalizedStatic(secVec, neg);
+              if (sim >= perStudentExclusionThreshold) {
+                isStudentExcluded[g] = true;
+                break;
+              }
+            }
+          }
+        }
         if (isStudentExcluded[g]) continue;
 
-        final pSim = _maxTemplateSim(probeVec, row, useFallbackCosine: useFallbackCosine);
+        final pSim = _maxTemplateSim(probeVec, row);
         pSims[g] = pSim;
         if (pSim > primaryTopVal) {
           primaryTopVal = pSim;
@@ -1564,7 +1896,7 @@ class OnDeviceVisionService {
         if (secVec != null && secByStudent.isNotEmpty) {
           final secRow = secByStudent[sid];
           if (secRow != null) {
-            final sSim = _maxTemplateSim(secVec, secRow, useFallbackCosine: useFallbackCosine);
+            final sSim = _maxTemplateSim(secVec, secRow);
             sSims[g] = sSim;
             if (sSim > secTopVal) {
               secTopVal = sSim;
@@ -1919,41 +2251,5 @@ class OnDeviceVisionService {
       dot += a[i] * b[i];
     }
     return dot;
-  }
-
-  List<double> _computeLuminanceVector(img.Image image, int size) {
-    final resized = img.copyResize(image, width: size, height: size);
-    final vec = <double>[];
-    double sum = 0.0;
-    for (int y = 0; y < size; y++) {
-      for (int x = 0; x < size; x++) {
-        final p = resized.getPixel(x, y);
-        final lum = 0.299 * p.r + 0.587 * p.g + 0.114 * p.b;
-        vec.add(lum);
-        sum += lum;
-      }
-    }
-    final mean = sum / vec.length;
-    double varSum = 0.0;
-    for (int i = 0; i < vec.length; i++) {
-      vec[i] -= mean;
-      varSum += vec[i] * vec[i];
-    }
-    final std = sqrt(varSum / vec.length);
-    if (std > 1e-5) {
-      for (int i = 0; i < vec.length; i++) {
-        vec[i] /= std;
-      }
-    }
-    return vec;
-  }
-
-  static double _cosineSimStatic(List<double> a, List<double> b) {
-    if (a.length != b.length || a.isEmpty) return 0.0;
-    double dot = 0.0;
-    for (int i = 0; i < a.length; i++) {
-      dot += a[i] * b[i];
-    }
-    return dot / a.length;
   }
 }

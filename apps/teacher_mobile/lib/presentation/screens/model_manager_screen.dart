@@ -242,12 +242,12 @@ class _ModelManagerScreenState extends State<ModelManagerScreen> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         const Text(
-                          'Intelligent Auto Mode',
+                          'Smart Auto Mode',
                           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          'Option 1 runs first for broad speed. Ambiguous or distant faces automatically escalate to Option 3 for high-precision resolution.',
+                          'Uses Fast Mode first for speed, and automatically switches to Detailed Mode for unclear or angled faces.',
                           style: theme.textTheme.bodySmall?.copyWith(color: AppTheme.textMutedLight, height: 1.3),
                         ),
                       ],

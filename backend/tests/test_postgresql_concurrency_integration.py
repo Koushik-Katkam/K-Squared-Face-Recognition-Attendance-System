@@ -725,6 +725,7 @@ def test_concurrent_faculty_commit_replays_one_signed_receipt(pg_migrated_db_url
     from sqlalchemy.engine import make_url
     from sqlalchemy.orm import Session
     from app.api.v1.attendance import export_offering_attendance_csv
+    from app.core.config import settings
     from app.core.database import set_rls_session_context
     from app.domain.models.academic import FacultyAssignment
     from app.domain.models.audit import AuditEvent, CommitReceipt
@@ -741,8 +742,9 @@ def test_concurrent_faculty_commit_replays_one_signed_receipt(pg_migrated_db_url
         with Session(owner) as db:
             sess, _, actor, student, _ = _create_minimal_session_and_frames(db, 0)
             sess.state = SessionState.ROSTER_FROZEN
+            today_campus = settings.campus_today()
             db.add(FacultyAssignment(offering_id=sess.offering_id, faculty_id=sess.faculty_id,
-                start_date=sess.session_date, end_date=sess.session_date))
+                start_date=today_campus - timedelta(days=1), end_date=today_campus + timedelta(days=1)))
             roster = RosterSnapshot(session_id=sess.id, snapshot_version=1, total_eligible_students=1)
             db.add(roster)
             db.flush()
