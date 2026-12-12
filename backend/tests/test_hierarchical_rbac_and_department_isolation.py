@@ -21,6 +21,39 @@ from app.domain.models.academic import User, Department, Cohort, Subject, Academ
 from app.domain.models.student import Student
 
 
+def _make_user(email: str, role: UserRole, department_id=None) -> User:
+    return User(
+        id=str(uuid.uuid4()),
+        email=email,
+        hashed_password="hash",
+        role=role,
+        department_id=department_id,
+        is_active=True,
+    )
+
+
+def _make_cohort(department: Department, prefix: str) -> Cohort:
+    return Cohort(
+        id=str(uuid.uuid4()),
+        department_id=department.id,
+        name=f"{prefix}-2023-2027",
+        admission_year=2023,
+        graduation_year=2027,
+        is_active=True,
+    )
+
+
+def _make_student(roll_number: str, full_name: str, email: str, cohort: Cohort) -> Student:
+    return Student(
+        id=str(uuid.uuid4()),
+        roll_number=roll_number,
+        full_name=full_name,
+        institutional_email=email,
+        cohort_id=cohort.id,
+        is_active=True,
+    )
+
+
 @pytest.fixture
 def rbac_fixture(db_session: Session):
     """Sets up a controlled two-department institutional environment (CSE and ECE)."""
@@ -31,86 +64,23 @@ def rbac_fixture(db_session: Session):
     db_session.flush()
 
     # 2. Create Cohorts for CSE and ECE
-    cse_cohort = Cohort(
-        id=str(uuid.uuid4()),
-        department_id=cse_dept.id,
-        name="CSE-2023-2027",
-        admission_year=2023,
-        graduation_year=2027,
-        is_active=True,
-    )
-    ece_cohort = Cohort(
-        id=str(uuid.uuid4()),
-        department_id=ece_dept.id,
-        name="ECE-2023-2027",
-        admission_year=2023,
-        graduation_year=2027,
-        is_active=True,
-    )
+    cse_cohort = _make_cohort(cse_dept, "CSE")
+    ece_cohort = _make_cohort(ece_dept, "ECE")
     db_session.add_all([cse_cohort, ece_cohort])
     db_session.flush()
 
     # 3. Create Students in each cohort
-    cse_student = Student(
-        id=str(uuid.uuid4()),
-        roll_number="CSE001",
-        full_name="CSE Student",
-        institutional_email="cse001@kucet.ac.in",
-        cohort_id=cse_cohort.id,
-        is_active=True,
-    )
-    ece_student = Student(
-        id=str(uuid.uuid4()),
-        roll_number="ECE001",
-        full_name="ECE Student",
-        institutional_email="ece001@kucet.ac.in",
-        cohort_id=ece_cohort.id,
-        is_active=True,
-    )
+    cse_student = _make_student("CSE001", "CSE Student", "cse001@kucet.ac.in", cse_cohort)
+    ece_student = _make_student("ECE001", "ECE Student", "ece001@kucet.ac.in", ece_cohort)
     db_session.add_all([cse_student, ece_student])
     db_session.flush()
 
     # 4. Create Users for each tier
-    super_admin_user = User(
-        id=str(uuid.uuid4()),
-        email="super.admin@kucet.ac.in",
-        hashed_password="hash",
-        role=UserRole.SUPER_ADMIN,
-        department_id=None,
-        is_active=True,
-    )
-    cse_admin_user = User(
-        id=str(uuid.uuid4()),
-        email="hod.cse@kucet.ac.in",
-        hashed_password="hash",
-        role=UserRole.ADMIN,
-        department_id=cse_dept.id,
-        is_active=True,
-    )
-    ece_admin_user = User(
-        id=str(uuid.uuid4()),
-        email="hod.ece@kucet.ac.in",
-        hashed_password="hash",
-        role=UserRole.ADMIN,
-        department_id=ece_dept.id,
-        is_active=True,
-    )
-    student_user = User(
-        id=str(uuid.uuid4()),
-        email="cse001@kucet.ac.in",
-        hashed_password="hash",
-        role=UserRole.STUDENT,
-        department_id=cse_dept.id,
-        is_active=True,
-    )
-    developer_user = User(
-        id=str(uuid.uuid4()),
-        email="developer@frs.kucet.ac.in",
-        hashed_password="hash",
-        role=UserRole.DEVELOPER,
-        department_id=None,
-        is_active=True,
-    )
+    super_admin_user = _make_user("super.admin@kucet.ac.in", UserRole.SUPER_ADMIN)
+    cse_admin_user = _make_user("hod.cse@kucet.ac.in", UserRole.ADMIN, cse_dept.id)
+    ece_admin_user = _make_user("hod.ece@kucet.ac.in", UserRole.ADMIN, ece_dept.id)
+    student_user = _make_user("cse001@kucet.ac.in", UserRole.STUDENT, cse_dept.id)
+    developer_user = _make_user("developer@frs.kucet.ac.in", UserRole.DEVELOPER)
     db_session.add_all([super_admin_user, cse_admin_user, ece_admin_user, student_user, developer_user])
     db_session.commit()
 

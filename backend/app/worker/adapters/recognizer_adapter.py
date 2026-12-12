@@ -16,6 +16,7 @@ from typing import List, Dict, Tuple, Optional
 from PIL import Image
 import numpy as np
 import cv2
+from app.worker.adapters.model_discovery import cpu_session_options, first_existing, model_candidates
 from app.worker.contracts import EmbeddingResult, RetrievalCandidate, QualityResult
 
 logger = logging.getLogger(__name__)
@@ -82,20 +83,15 @@ class RecognizerAdapter:
             if use_finetuned
             else self.DEFAULT_FILENAME
         )
-        candidates = [
-            Path("backend/models") / preferred_filename,
-            Path("models") / preferred_filename,
-            Path(__file__).resolve().parent.parent.parent.parent / "models" / preferred_filename,
-            Path("/app/models") / preferred_filename,
-            Path("backend/models") / self.DEFAULT_FILENAME,
-            Path("models") / self.DEFAULT_FILENAME,
-            Path(__file__).resolve().parent.parent.parent.parent / "models" / self.DEFAULT_FILENAME,
-            Path("/app/models") / self.DEFAULT_FILENAME,
-        ]
-        for p in candidates:
-            resolved = p.resolve()
-            if resolved.is_file():
-                return resolved
+        # Preferred weights first (local/repo/container), then the default
+        # SFace artifact as fallback — same order as before the extraction
+        # to model_discovery.model_candidates.
+        candidates = model_candidates(preferred_filename, include_app=True) + model_candidates(
+            self.DEFAULT_FILENAME, include_app=True
+        )
+        found = first_existing(candidates)
+        if found is not None:
+            return found
         return Path("backend/models") / preferred_filename
 
     def _init_recognizer(self):

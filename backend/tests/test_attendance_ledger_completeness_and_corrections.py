@@ -22,7 +22,7 @@ from app.services.commit_service import CommitService
 from app.services.analytics_service import AnalyticsService
 
 
-def test_decision_matrix_completeness_enforcement(db_session: Session, seed_data):
+def test_decision_matrix_completeness_enforcement(db_session: Session, seed_data, make_session):
     """
     Phase P3: Every eligible student in the frozen roster snapshot must have an explicit
     decision for every conducted unit. Missing matrix cells fail closed.
@@ -32,34 +32,8 @@ def test_decision_matrix_completeness_enforcement(db_session: Session, seed_data
     students = seed_data["students"]  # 3 students
     offering = seed_data["offering"]
 
-    session = AttendanceSession(
-        offering_id=offering.id,
-        faculty_id=faculty.id,
-        state=SessionState.IN_REVIEW,
-        planned_units=2,
-    )
-    db_session.add(session)
-    db_session.flush()
-
-    u1 = AttendanceUnit(session_id=session.id, unit_index=1, is_conducted=True, status=UnitStatus.PENDING)
-    u2 = AttendanceUnit(session_id=session.id, unit_index=2, is_conducted=True, status=UnitStatus.PENDING)
-    db_session.add_all([u1, u2])
-    db_session.flush()
-
-    snapshot = RosterSnapshot(session_id=session.id, snapshot_version=1, total_eligible_students=len(students))
-    db_session.add(snapshot)
-    db_session.flush()
-
-    for s in students:
-        item = SnapshotStudentItem(
-            snapshot_id=snapshot.id,
-            student_id=s.id,
-            roll_number=s.roll_number,
-            full_name=s.full_name,
-            cohort_id=s.cohort_id,
-        )
-        db_session.add(item)
-    db_session.flush()
+    created = make_session(planned_units=2)
+    session = created["session"]
 
     # Cartesian product: 3 students x 2 units = 6 required decisions
     # Test 1: Partial decisions (omitting student 2 for unit 2) -> Fail Closed
@@ -115,7 +89,7 @@ def test_decision_matrix_completeness_enforcement(db_session: Session, seed_data
     assert session.state == SessionState.FINALIZED
 
 
-def test_post_commit_overrides_and_student_appeals(db_session: Session, seed_data):
+def test_post_commit_overrides_and_student_appeals(db_session: Session, seed_data, make_session):
     """
     Phase P3: Verifies audited post-commit adjustments:
     1. Faculty OVERRIDE from ABSENT to PRESENT.
@@ -129,33 +103,9 @@ def test_post_commit_overrides_and_student_appeals(db_session: Session, seed_dat
     students = seed_data["students"]
     offering = seed_data["offering"]
 
-    session = AttendanceSession(
-        offering_id=offering.id,
-        faculty_id=faculty.id,
-        state=SessionState.IN_REVIEW,
-        planned_units=1,
-    )
-    db_session.add(session)
-    db_session.flush()
-
-    u1 = AttendanceUnit(session_id=session.id, unit_index=1, is_conducted=True, status=UnitStatus.PENDING)
-    db_session.add(u1)
-    db_session.flush()
-
-    snapshot = RosterSnapshot(session_id=session.id, snapshot_version=1, total_eligible_students=len(students))
-    db_session.add(snapshot)
-    db_session.flush()
-
-    for s in students:
-        item = SnapshotStudentItem(
-            snapshot_id=snapshot.id,
-            student_id=s.id,
-            roll_number=s.roll_number,
-            full_name=s.full_name,
-            cohort_id=s.cohort_id,
-        )
-        db_session.add(item)
-    db_session.flush()
+    created = make_session()
+    session = created["session"]
+    u1 = created["units"][0]
 
     # Commit initial attendance: Student 0 present, Student 1 absent, Student 2 absent
     initial_decisions = [
@@ -293,25 +243,16 @@ def test_post_commit_overrides_and_student_appeals(db_session: Session, seed_dat
     assert not verification.ledger_records_matched
 
 
-def test_correction_authorization_and_invariants(db_session: Session, seed_data):
+def test_correction_authorization_and_invariants(db_session: Session, seed_data, make_session):
     """Verifies security & validation guards on attendance corrections."""
     faculty = seed_data["faculty"]
     fac_user = seed_data["faculty_user"]
     students = seed_data["students"]
     offering = seed_data["offering"]
 
-    session = AttendanceSession(
-        offering_id=offering.id,
-        faculty_id=faculty.id,
-        state=SessionState.IN_REVIEW,  # Not FINALIZED
-        planned_units=1,
-    )
-    db_session.add(session)
-    db_session.flush()
-
-    u1 = AttendanceUnit(session_id=session.id, unit_index=1, is_conducted=True, status=UnitStatus.PENDING)
-    db_session.add(u1)
-    db_session.flush()
+    created = make_session(with_snapshot=False)  # IN_REVIEW, not FINALIZED
+    session = created["session"]
+    u1 = created["units"][0]
 
     correction_req = AttendanceCorrectionRequest(
         student_id=students[0].id,

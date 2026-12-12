@@ -14,6 +14,8 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+from app.worker.adapters.model_discovery import cpu_session_options, resolve_model_path
+
 ort.disable_telemetry_events()
 
 REFERENCE_5_PTS = np.array(
@@ -60,10 +62,7 @@ class SCRFD500MDetector:
 
     def __init__(self, model_path: Optional[str] = None, num_threads: int = 2):
         self.model_path = self._resolve_path(model_path)
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = num_threads
-        opts.inter_op_num_threads = 1
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts = cpu_session_options(num_threads)
         self.session = ort.InferenceSession(str(self.model_path), opts, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
         self.output_names = [o.name for o in self.session.get_outputs()]
@@ -73,21 +72,11 @@ class SCRFD500MDetector:
             raise ValueError(f"SCRFD model {self.model_path} does not have 9 outputs! Got {len(self.output_names)}")
 
     def _resolve_path(self, explicit_path: Optional[str]) -> Path:
-        if explicit_path:
-            p = Path(explicit_path).resolve()
-            if p.is_file():
-                return p
-        candidates = [
-            Path("backend/models") / self.DEFAULT_FILENAME,
-            Path("models") / self.DEFAULT_FILENAME,
-            Path(__file__).resolve().parent.parent.parent.parent / "models" / self.DEFAULT_FILENAME,
-            Path("D:/K2-local-model-lab/weights") / self.DEFAULT_FILENAME,
-        ]
-        for c in candidates:
-            r = c.resolve()
-            if r.is_file():
-                return r
-        return Path("backend/models") / self.DEFAULT_FILENAME
+        return resolve_model_path(
+            self.DEFAULT_FILENAME,
+            Path(explicit_path) if explicit_path else None,
+            include_lab=True,
+        )
 
     def _generate_anchors(self, height: int, width: int) -> List[np.ndarray]:
         anchors = []
@@ -180,30 +169,17 @@ class ArcFaceMobileNetRecognizer:
         with self.model_path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != self.MODEL_HASH:
                 raise ValueError("MobileFaceNet model does not match the configured artifact digest.")
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = num_threads
-        opts.inter_op_num_threads = 1
-        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts = cpu_session_options(num_threads)
         self.session = ort.InferenceSession(str(self.model_path), opts, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
     def _resolve_path(self, explicit_path: Optional[str]) -> Path:
-        if explicit_path:
-            p = Path(explicit_path).resolve()
-            if p.is_file():
-                return p
-        candidates = [
-            Path("backend/models") / self.DEFAULT_FILENAME,
-            Path("models") / self.DEFAULT_FILENAME,
-            Path(__file__).resolve().parent.parent.parent.parent / "models" / self.DEFAULT_FILENAME,
-            Path("D:/K2-local-model-lab/weights") / self.DEFAULT_FILENAME,
-        ]
-        for c in candidates:
-            r = c.resolve()
-            if r.is_file():
-                return r
-        return Path("backend/models") / self.DEFAULT_FILENAME
+        return resolve_model_path(
+            self.DEFAULT_FILENAME,
+            Path(explicit_path) if explicit_path else None,
+            include_lab=True,
+        )
 
     def align_and_extract(
         self, img_bgr: np.ndarray, kps_5: np.ndarray, bbox: Optional[np.ndarray] = None, score: float = 1.0

@@ -29,7 +29,7 @@ from app.services.governance_service import GovernanceService
 from app.services.review_service import ReviewService
 
 
-def test_cryptographic_receipt_hmac_signing_and_tamper_verification(db_session: Session, seed_data):
+def test_cryptographic_receipt_hmac_signing_and_tamper_verification(db_session: Session, seed_data, make_session):
     """
     Verifies that attendance commits produce HMAC-SHA256 anchored receipts,
     and verify_session_receipt detects tampering with signatures or ledger row counts.
@@ -39,33 +39,9 @@ def test_cryptographic_receipt_hmac_signing_and_tamper_verification(db_session: 
     students = seed_data["students"]
     offering = seed_data["offering"]
 
-    session = AttendanceSession(
-        offering_id=offering.id,
-        faculty_id=faculty.id,
-        state=SessionState.IN_REVIEW,
-        planned_units=1,
-    )
-    db_session.add(session)
-    db_session.flush()
-
-    u1 = AttendanceUnit(session_id=session.id, unit_index=1, is_conducted=True, status=UnitStatus.PENDING)
-    db_session.add(u1)
-    db_session.flush()
-
-    snapshot = RosterSnapshot(session_id=session.id, snapshot_version=1, total_eligible_students=len(students))
-    db_session.add(snapshot)
-    db_session.flush()
-
-    for s in students:
-        item = SnapshotStudentItem(
-            snapshot_id=snapshot.id,
-            student_id=s.id,
-            roll_number=s.roll_number,
-            full_name=s.full_name,
-            cohort_id=s.cohort_id,
-        )
-        db_session.add(item)
-    db_session.flush()
+    created = make_session()
+    session = created["session"]
+    u1 = created["units"][0]
 
     decisions = [
         StudentUnitDecision(student_id=students[0].id, unit_index=1, status=AttendanceStatus.PRESENT_CONFIRMED),
@@ -142,7 +118,7 @@ def test_cryptographic_receipt_hmac_signing_and_tamper_verification(db_session: 
     assert tampered_row_result.ledger_records_matched is False
 
 
-def test_ephemeral_raw_frame_retention_and_purging(db_session: Session, seed_data):
+def test_ephemeral_raw_frame_retention_and_purging(db_session: Session, seed_data, make_session):
     """
     Verifies that raw photo frames on disk are physically unlinked and
     marked PURGED post-finalization, emitting DATA_PURGE_EXECUTED audit event.
@@ -152,15 +128,12 @@ def test_ephemeral_raw_frame_retention_and_purging(db_session: Session, seed_dat
     admin_user = seed_data["admin_user"]
     offering = seed_data["offering"]
 
-    session = AttendanceSession(
-        offering_id=offering.id,
-        faculty_id=faculty.id,
+    session = make_session(
         state=SessionState.FINALIZED,
-        planned_units=1,
         finalized_at=datetime.now(timezone.utc) - timedelta(days=10),  # 10 days ago (past 7-day retention)
-    )
-    db_session.add(session)
-    db_session.flush()
+        with_units=False,
+        with_snapshot=False,
+    )["session"]
 
     batch = CaptureBatch(session_id=session.id)
     db_session.add(batch)
@@ -238,7 +211,7 @@ def test_ephemeral_raw_frame_retention_and_purging(db_session: Session, seed_dat
     assert audit.after_state["freed_bytes"] == purge_resp.freed_bytes
 
 
-def test_student_biometric_consent_and_non_biometric_fallback(db_session: Session, seed_data):
+def test_student_biometric_consent_and_non_biometric_fallback(db_session: Session, seed_data, make_session):
     """
     Verifies that revoking biometric consent deactivates enrollment profile,
     and ReviewService routes the student to non-biometric manual roll-call.
@@ -263,29 +236,8 @@ def test_student_biometric_consent_and_non_biometric_fallback(db_session: Sessio
     db_session.add(profile)
     db_session.flush()
 
-    # Create session with target student
-    session = AttendanceSession(
-        offering_id=offering.id,
-        faculty_id=faculty.id,
-        state=SessionState.IN_REVIEW,
-        planned_units=1,
-    )
-    db_session.add(session)
-    db_session.flush()
-
-    snapshot = RosterSnapshot(session_id=session.id, snapshot_version=1, total_eligible_students=1)
-    db_session.add(snapshot)
-    db_session.flush()
-
-    item = SnapshotStudentItem(
-        snapshot_id=snapshot.id,
-        student_id=target_student.id,
-        roll_number=target_student.roll_number,
-        full_name=target_student.full_name,
-        cohort_id=target_student.cohort_id,
-    )
-    db_session.add(item)
-    db_session.flush()
+    # Create session with target student as its sole roster member
+    session = make_session(students=[target_student], with_units=False)["session"]
 
     # Action 1: Deactivate biometric consent (student opts for non-biometric alternative)
     consent_resp = GovernanceService.toggle_student_biometric_consent(
