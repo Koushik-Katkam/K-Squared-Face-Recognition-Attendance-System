@@ -315,6 +315,54 @@ def get_margin_for_epoch(epoch: int, warmup_epochs: int = 10, m_start: float = 0
     return m_start + alpha * (m_end - m_start)
 
 
+def _compute_open_set_metrics(embeddings: np.ndarray, labels: np.ndarray) -> Dict[str, Optional[float]]:
+    """Compute open-set pairwise cosine verification metrics (EER and TAR@FAR) on a validation split."""
+    n = len(embeddings)
+    if n < 2:
+        return {"eer": None, "tar_at_far_1e2": None, "tar_at_far_1e3": None, "separation_margin": None, "calibrated_threshold": None}
+    norms = np.linalg.norm(embeddings, axis=1, keepdims=True).clip(min=1e-12)
+    normed = embeddings / norms
+    sim = normed @ normed.T
+    tri_i, tri_j = np.triu_indices(n, k=1)
+    scores = sim[tri_i, tri_j]
+    same = labels[tri_i] == labels[tri_j]
+    genuine = scores[same]
+    impostor = scores[~same]
+    if len(genuine) == 0 or len(impostor) == 0:
+        return {"eer": None, "tar_at_far_1e2": None, "tar_at_far_1e3": None, "separation_margin": None, "calibrated_threshold": None}
+
+    thresholds = np.unique(np.concatenate([genuine, impostor]))
+    # Evaluate TAR/FAR across observed similarity thresholds
+    best_eer = 1.0
+    best_diff = 2.0
+    best_thresh = float((np.mean(genuine) + np.mean(impostor)) / 2.0)
+    tar_1e2 = 0.0
+    tar_1e3 = 0.0
+    for thr in thresholds:
+        far = float(np.mean(impostor >= thr))
+        frr = float(np.mean(genuine < thr))
+        tar = 1.0 - frr
+        diff = abs(far - frr)
+        if diff < best_diff:
+            best_diff = diff
+            best_eer = (far + frr) / 2.0
+            best_thresh = float(thr)
+        if far <= 1e-2 and tar > tar_1e2:
+            tar_1e2 = tar
+        if far <= 1e-3 and tar > tar_1e3:
+            tar_1e3 = tar
+
+    return {
+        "eer": float(best_eer),
+        "tar_at_far_1e2": float(tar_1e2),
+        "tar_at_far_1e3": float(tar_1e3),
+        "mean_genuine_sim": float(np.mean(genuine)),
+        "mean_impostor_sim": float(np.mean(impostor)),
+        "separation_margin": float(np.mean(genuine) - np.mean(impostor)),
+        "calibrated_threshold": float(best_thresh),
+    }
+
+
 def train_stage_b(
     epochs: int = 15,
     batch_size: int = 16,
@@ -332,6 +380,8 @@ def train_stage_b(
     embedding_dim: int = 128,
     seed: int = 42,
     resume: bool = False,
+    num_workers: int = 0,
+    use_amp: bool = False,
 ) -> Path:
     if embedding_dim not in (128, 256, 512) or batch_size < 2 or epochs < 1:
         raise ValueError("Choose 128, 256 or 512 dimensions, batch size >=2 and positive epochs")
@@ -415,14 +465,20 @@ def train_stage_b(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-5)
 
     # Fold a singleton tail into the preceding batch instead of passing one example to BatchNorm1d.
+    pin_mem = device.type == "cuda"
+
     def epoch_loader(epoch):
         order = torch.randperm(len(train_dataset), generator=torch.Generator().manual_seed(seed+epoch)).tolist()
         batches = [order[i:i+batch_size] for i in range(0, len(order), batch_size)]
         if len(batches[-1]) == 1:
             batches[-2].extend(batches.pop())
-        return DataLoader(train_dataset, batch_sampler=batches)
+        return DataLoader(train_dataset, batch_sampler=batches, num_workers=num_workers, pin_memory=pin_mem)
 
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False) if len(val_dataset) > 0 else None
+    val_loader = (
+        DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_mem)
+        if len(val_dataset) > 0
+        else None
+    )
 
     safe_output_dir = resolve_safe_path(output_dir, label="output directory")
     safe_output_dir.mkdir(parents=True, exist_ok=True)
@@ -446,6 +502,18 @@ def train_stage_b(
     if start_epoch == epochs:
         return checkpoint_path
 
+    amp_enabled = bool(use_amp and device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled) if hasattr(torch, "amp") else None
+    history: list[dict] = []
+    history_path = safe_output_dir / "training_history.json"
+    best_ckpt_path = safe_output_dir / "k2_ufin_stage_b_best.pt"
+    best_score = -1.0
+    if resume and not synthetic_smoke_test and history_path.is_file():
+        try:
+            history = json.loads(history_path.read_text(encoding="utf-8"))[:start_epoch]
+        except (OSError, json.JSONDecodeError, TypeError):
+            history = []
+
     for epoch in range(start_epoch + 1, epochs + 1):
         train_loader = epoch_loader(epoch)
         t0 = time.perf_counter()
@@ -458,35 +526,51 @@ def train_stage_b(
         total_identities = 0
 
         for batch in train_loader:
-            images = batch["image"].to(device)
-            labels = batch["label"].to(device)
-            spoofs = batch["is_spoof"].to(device)
-            has_pad = batch["has_pad"].to(device)
-            qualities = batch["quality"].unsqueeze(1).to(device)
-            has_qual = batch["has_qual"].to(device)
+            images = batch["image"].to(device, non_blocking=pin_mem)
+            labels = batch["label"].to(device, non_blocking=pin_mem)
+            spoofs = batch["is_spoof"].to(device, non_blocking=pin_mem)
+            has_pad = batch["has_pad"].to(device, non_blocking=pin_mem)
+            qualities = batch["quality"].unsqueeze(1).to(device, non_blocking=pin_mem)
+            has_qual = batch["has_qual"].to(device, non_blocking=pin_mem)
 
             optimizer.zero_grad()
-            embeddings, pred_qualities, pred_pad = model(images)
+            if amp_enabled:
+                with torch.amp.autocast("cuda"):
+                    embeddings, pred_qualities, pred_pad = model(images)
+                    loss = arcface_head(embeddings, labels)
+                    if has_pad.any():
+                        loss = loss + 0.5 * pad_criterion(pred_pad[has_pad], spoofs[has_pad])
+                    if has_qual.any():
+                        loss = loss + 0.2 * quality_criterion(pred_qualities[has_qual], qualities[has_qual])
+                if enable_distill and teacher_model is not None:
+                    teacher_embed = teacher_model(images)
+                    loss = loss + 0.3 * relational_distillation_loss(embeddings.float(), teacher_embed)
+                assert scaler is not None
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                embeddings, pred_qualities, pred_pad = model(images)
 
-            loss = arcface_head(embeddings, labels)
+                loss = arcface_head(embeddings, labels)
 
-            # Masked auxiliary supervision: never train PAD or Quality heads on fabricated labels (NEW-43)
-            if has_pad.any():
-                loss = loss + 0.5 * pad_criterion(pred_pad[has_pad], spoofs[has_pad])
-            if has_qual.any():
-                loss = loss + 0.2 * quality_criterion(pred_qualities[has_qual], qualities[has_qual])
+                # Masked auxiliary supervision: never train PAD or Quality heads on fabricated labels (NEW-43)
+                if has_pad.any():
+                    loss = loss + 0.5 * pad_criterion(pred_pad[has_pad], spoofs[has_pad])
+                if has_qual.any():
+                    loss = loss + 0.2 * quality_criterion(pred_qualities[has_qual], qualities[has_qual])
 
-            if enable_distill and teacher_model is not None:
-                teacher_embed = teacher_model(images)
-                loss = loss + 0.3 * relational_distillation_loss(embeddings, teacher_embed)
+                if enable_distill and teacher_model is not None:
+                    teacher_embed = teacher_model(images)
+                    loss = loss + 0.3 * relational_distillation_loss(embeddings, teacher_embed)
 
-            loss.backward()
-            optimizer.step()
+                loss.backward()
+                optimizer.step()
 
             total_loss += loss.item()
             with torch.no_grad():
                 norm_w = F.normalize(arcface_head.weights, p=2, dim=1)
-                preds = torch.argmax(F.linear(embeddings, norm_w), dim=1)
+                preds = torch.argmax(F.linear(embeddings.float(), norm_w), dim=1)
                 correct_identities += (preds == labels).sum().item()
                 total_identities += len(labels)
 
@@ -494,29 +578,38 @@ def train_stage_b(
         train_acc = (correct_identities / max(1, total_identities)) * 100.0
 
         val_acc_str = "N/A (no disjoint val)"
+        val_acc: Optional[float] = None
+        val_open: Dict[str, Optional[float]] = {}
         if val_loader is not None:
             model.eval()
             val_correct = 0
             val_total = 0
+            val_embs: List[np.ndarray] = []
+            val_lbls: List[np.ndarray] = []
             with torch.no_grad():
                 for val_batch in val_loader:
-                    v_images = val_batch["image"].to(device)
-                    v_labels = val_batch["label"].to(device)
+                    v_images = val_batch["image"].to(device, non_blocking=pin_mem)
+                    v_labels = val_batch["label"].to(device, non_blocking=pin_mem)
                     v_emb, _, _ = model(v_images)
                     norm_w = F.normalize(arcface_head.weights, p=2, dim=1)
                     v_preds = torch.argmax(F.linear(v_emb, norm_w), dim=1)
                     val_correct += (v_preds == v_labels).sum().item()
                     val_total += len(v_labels)
-            val_acc_str = f"{(val_correct / max(1, val_total)) * 100.0:.1f}%"
+                    val_embs.append(v_emb.cpu().numpy())
+                    val_lbls.append(v_labels.cpu().numpy())
+            val_acc = (val_correct / max(1, val_total)) * 100.0
+            val_acc_str = f"{val_acc:.1f}%"
+            if val_embs:
+                val_open = _compute_open_set_metrics(np.concatenate(val_embs, axis=0), np.concatenate(val_lbls, axis=0))
 
+        eer_str = f" | Val EER: {val_open['eer']*100:.2f}%" if val_open.get("eer") is not None else ""
         print(
             f"Epoch {epoch:02d}/{epochs:02d} | Margin: {current_margin:.2f} | "
             f"Loss: {total_loss / max(1, len(train_loader)):.4f} | "
-            f"Train Acc: {train_acc:.1f}% | Val Acc: {val_acc_str} | Time: {time.perf_counter() - t0:.2f}s"
+            f"Train Acc: {train_acc:.1f}% | Val Acc: {val_acc_str}{eer_str} | Time: {time.perf_counter() - t0:.2f}s"
         )
 
-        temporary = checkpoint_path.with_suffix(".tmp")
-        torch.save({
+        payload = {
             "epoch": epoch, "config": config, "is_synthetic_smoke_test": synthetic_smoke_test,
             "model_state_dict": model.state_dict(), "arcface_state_dict": arcface_head.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(), "scheduler_state_dict": scheduler.state_dict(),
@@ -525,8 +618,30 @@ def train_stage_b(
             "training_loss": total_loss/max(1, len(train_loader)), "train_correct": correct_identities,
             "train_count": total_identities, "validation_correct": val_correct if val_loader else None,
             "validation_count": val_total if val_loader else 0,
-        }, temporary)
+            "validation_open_set": val_open,
+        }
+        temporary = checkpoint_path.with_suffix(".tmp")
+        torch.save(payload, temporary)
         os.replace(temporary, checkpoint_path)
+
+        if not synthetic_smoke_test:
+            history.append({
+                "epoch": epoch,
+                "margin": current_margin,
+                "loss": total_loss / max(1, len(train_loader)),
+                "train_acc": train_acc,
+                "val_acc": val_acc,
+                **val_open,
+            })
+            history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+            score = (
+                (1.0 - val_open["eer"]) * 100.0
+                if val_open.get("eer") is not None
+                else (val_acc if val_acc is not None else train_acc)
+            )
+            if score >= best_score:
+                best_score = score
+                torch.save(payload, best_ckpt_path)
     print(f"\n[Checkpoint Saved] -> {checkpoint_path}")
     return checkpoint_path
 
@@ -547,6 +662,8 @@ if __name__ == "__main__":
     parser.add_argument("--teacher-input-range", choices=["rgb255", "normalized"], default="rgb255")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--amp", action="store_true", help="Enable CUDA automatic mixed precision")
     args = parser.parse_args()
 
     train_stage_b(
@@ -560,4 +677,6 @@ if __name__ == "__main__":
         data_dir=args.data_dir,
         teacher_model_path=args.teacher_model,
         synthetic_smoke_test=args.synthetic_smoke_test,
+        num_workers=args.num_workers,
+        use_amp=args.amp,
     )

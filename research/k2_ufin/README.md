@@ -42,6 +42,17 @@ K2_DATASET_BASE_DIR=/private python research/k2_ufin/train_stage_b_scratch.py --
 
 The Stage B checkpoint records the optimizer, learning-rate scheduler, classifier, RNG state, dataset signature and validation counts after each epoch. Use the same arguments with --resume to continue an interrupted run. The default teacher verifies the pinned SFace digest and converts normalized student RGB inputs to the 0–255 range expected by the SFace graph. Alternative teachers require a verified --teacher-sha256 and matching --teacher-input-range.
 
+### Step 3: Prepare Kaggle Datasets & Export Verified Stage B ONNX
+Align and deduplicate multi-source identity folders into `112x112` crops before training:
+```bash
+K2_DATASET_BASE_DIR=/kaggle python research/k2_ufin/prepare_kaggle_dataset.py --sources /kaggle/input/my-faces --output /kaggle/working/prepared_dataset --yunet-model /kaggle/working/models/face_detection_yunet_2023mar.onnx
+```
+Export the trained Stage B checkpoint to a single-file ONNX artifact with 3-input numerical parity checks:
+```bash
+python research/k2_ufin/export_stage_b.py --checkpoint /private/run-b/k2_ufin_stage_b_best.pt --output /private/export-b
+```
+For turnkey Kaggle GPU (`T4 x2`) training, import `kaggle/k2_ufin_kaggle_training.ipynb`.
+
 ### Independent model promotion
 
 YuNet and SFace remain the operational baseline. Freeze the approved operating envelope, classroom workload, score thresholds, margins and acceptance targets before opening the final holdout. Compare a candidate and the baseline on identical authorized captures with independent labels. Record wrong-person assignments, unknown rejection, review workload, latency and confidence intervals. Promotion requires the artifact digest, rights review, reproducible results and the institution's explicit decision. Training and export scripts generate research artifacts only.

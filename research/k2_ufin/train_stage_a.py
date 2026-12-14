@@ -282,7 +282,8 @@ def run(args):
     if not 0 <= args.score_threshold <= 1:
         raise ValueError("Score threshold must be in [0,1]")
     torch.manual_seed(args.seed)
-    torch.use_deterministic_algorithms(True)
+    use_cuda = str(args.device).startswith("cuda")
+    torch.use_deterministic_algorithms(True, warn_only=use_cuda)
     samples, digest = (
         synthetic_samples() if args.synthetic_smoke else read_manifest(args.manifest)
     )

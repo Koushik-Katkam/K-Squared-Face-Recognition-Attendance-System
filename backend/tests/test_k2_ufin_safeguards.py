@@ -282,3 +282,63 @@ def test_invalid_auxiliary_labels_fail_closed(tmp_path, quality, spoof):
     (tmp_path / "labels_manifest.csv").write_text(f"rel_path,quality_score,is_spoof\nidentity/crop.png,{quality},{spoof}\n")
     with pytest.raises(ValueError):
         ufin_train._load_annotations_manifest(tmp_path)
+
+
+def test_export_stage_b_roundtrip_parity_and_sha256(tmp_path):
+    pytest.importorskip("onnxruntime")
+    pytest.importorskip("onnx")
+    from export_stage_b import export_stage_b
+
+    ckpt = ufin_train.train_stage_b(
+        epochs=1,
+        batch_size=8,
+        synthetic_smoke_test=True,
+        embedding_dim=128,
+        output_dir=tmp_path / "ckpts",
+    )
+    report = export_stage_b(ckpt, tmp_path / "exports")
+    exported = tmp_path / "exports" / report["artifact"]
+    assert exported.is_file()
+    assert not (tmp_path / "exports" / f"{report['artifact']}.data").exists()
+    assert len(report["sha256"]) == 64
+    assert report["parity_inputs"] == 3
+    assert max(report["max_abs_error_by_head"]) < 1e-4
+    assert report["production_approved"] is False
+
+
+def test_prepare_kaggle_dataset_aligns_deduplicates_and_trains_real_stage_b(tmp_path):
+    import numpy as np
+    from prepare_kaggle_dataset import prepare_dataset
+
+    src = tmp_path / "raw_src"
+    rng = np.random.default_rng(7)
+    for idx, ident in enumerate(("student_1", "student_2", "single_photo_student")):
+        d = src / ident
+        d.mkdir(parents=True)
+        count = 1 if ident == "single_photo_student" else 3
+        for j in range(count):
+            # Create distinct textured faces so dHash differs per photo
+            arr = rng.integers(0, 256, size=(120, 100, 3), dtype=np.uint8)
+            Image.fromarray(arr).save(d / f"img_{j}.jpg")
+        if idx == 0:
+            # Exact duplicate inside student_1 should be filtered out
+            (d / "dup.jpg").write_bytes((d / "img_0.jpg").read_bytes())
+
+    prepared = tmp_path / "prepared"
+    stats = prepare_dataset([src], prepared, target_size=112, min_images=2, dedup_radius=4)
+    assert stats["identities_written"] == 2
+    assert stats["identities_skipped_min_images"] == 1
+    assert stats["images_skipped_duplicate"] >= 1
+    assert stats["manifest_exact_duplicates"] == 0
+
+    ckpt = ufin_train.train_stage_b(
+        epochs=2,
+        batch_size=4,
+        warmup_epochs=1,
+        data_dir=str(prepared),
+        output_dir=tmp_path / "run_b",
+        embedding_dim=128,
+    )
+    assert ckpt.name == "k2_ufin_stage_b_final.pt"
+    assert (tmp_path / "run_b" / "k2_ufin_stage_b_best.pt").is_file()
+    assert (tmp_path / "run_b" / "training_history.json").is_file()
