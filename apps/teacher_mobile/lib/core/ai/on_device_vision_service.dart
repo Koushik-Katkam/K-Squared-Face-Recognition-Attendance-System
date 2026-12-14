@@ -2102,21 +2102,21 @@ class OnDeviceVisionService {
 
   /// Builds NCHW [1, 3, 112, 112] float32 buffer matching exact backend adapter preprocessing:
   /// - option_1 / ml_kit_v1 / finetuned_v2: RGB normalized to [-1.0, 1.0] via (c / 127.5) - 1.0
-  /// - option_3 (OpenCV SFace): BGR raw [0.0, 255.0] matching cv2.FaceRecognizerSF
+  /// - option_3 (OpenCV SFace): RGB raw [0.0, 255.0] matching cv2.FaceRecognizerSF (swapRB=true)
   static Float32List buildOnnxInputFloats(img.Image face112, String modelId) {
     const int planeSize = 112 * 112;
     final Float32List inputFloats = Float32List(3 * planeSize);
-    // Intentionally raw BGR [0..255] for option_3 to match PostgreSQL/SQLCipher sface_128d_v1 vectors.
-    final bool isOpenCvBgrRaw = (modelId == 'option_3');
+    // OpenCV Zoo SFace expects RGB [0..255] internally (cv2.FaceRecognizerSF uses swapRB=true).
+    final bool isOpenCvRgbRaw = (modelId == 'option_3');
 
     for (int y = 0; y < 112; y++) {
       for (int x = 0; x < 112; x++) {
         final p = face112.getPixel(x, y);
         final idx = y * 112 + x;
-        if (isOpenCvBgrRaw) {
-          inputFloats[idx] = p.b.toDouble();
+        if (isOpenCvRgbRaw) {
+          inputFloats[idx] = p.r.toDouble();
           inputFloats[planeSize + idx] = p.g.toDouble();
-          inputFloats[2 * planeSize + idx] = p.r.toDouble();
+          inputFloats[2 * planeSize + idx] = p.b.toDouble();
         } else {
           inputFloats[idx] = (p.r.toDouble() / 127.5) - 1.0;
           inputFloats[planeSize + idx] = (p.g.toDouble() / 127.5) - 1.0;

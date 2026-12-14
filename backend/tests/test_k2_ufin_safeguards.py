@@ -358,3 +358,89 @@ def test_open_set_metrics_fast_vectorized_scale():
     assert elapsed < 2.0
     assert 0.0 <= metrics["eer"] <= 1.0
     assert 0.0 <= metrics["tar_at_far_1e2"] <= 1.0
+    assert 0.0 <= metrics["fpir_at_eer"] <= 1.0
+    assert 0.0 <= metrics["fnir_at_eer"] <= 1.0
+
+
+def test_prepare_dataset_balanced_qualified_and_disjoint_holdout(tmp_path):
+    import numpy as np
+    from prepare_kaggle_dataset import prepare_dataset
+
+    src_a = tmp_path / "vggface2" / "train"
+    src_b = tmp_path / "casia_webface" / "train"
+    rng = np.random.default_rng(99)
+
+    for src, prefix_ids in ((src_a, ["id_0", "id_1", "id_2"]), (src_b, ["id_0", "id_1", "id_2"])):
+        for ident in prefix_ids:
+            d = src / ident
+            d.mkdir(parents=True)
+            for j in range(3):
+                arr = rng.integers(0, 256, size=(96, 96, 3), dtype=np.uint8)
+                Image.fromarray(arr).save(d / f"f_{j}.jpg")
+
+    out_train = tmp_path / "prepared_train"
+    out_holdout = tmp_path / "prepared_holdout"
+    stats = prepare_dataset(
+        [src_a, src_b],
+        out_train,
+        target_size=112,
+        min_images=3,
+        max_identities=2,
+        holdout_dir=out_holdout,
+        holdout_identities=2,
+        balanced_sources=True,
+        image_format="jpg",
+    )
+    train_dirs = {p.name for p in out_train.iterdir() if p.is_dir()}
+    holdout_dirs = {p.name for p in out_holdout.iterdir() if p.is_dir()}
+
+    assert stats["identities_written"] == 2
+    assert stats["holdout_identities_written"] == 2
+    # Both generic 'train' folders must be dataset-qualified by parent dataset name and sampled evenly.
+    assert any(name.startswith("vggface2_train__") for name in train_dirs)
+    assert any(name.startswith("casia_webface_train__") for name in train_dirs)
+    assert train_dirs.isdisjoint(holdout_dirs)
+    assert stats["source_breakdown"]["vggface2_train"]["train_identities"] == 1
+    assert stats["source_breakdown"]["casia_webface_train"]["train_identities"] == 1
+    assert (out_train / "dataset_composition.json").is_file()
+
+
+def test_stage_b_early_stopping_and_run_summary(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(ufin_train, "_compute_open_set_metrics", lambda *a, **kw: {
+        "eer": 0.40,
+        "tar_at_far_1e2": 0.1,
+        "tar_at_far_1e3": 0.0,
+        "fpir_at_eer": 0.4,
+        "fnir_at_eer": 0.4,
+        "mean_genuine_sim": 0.2,
+        "mean_impostor_sim": 0.1,
+        "separation_margin": 0.1,
+        "calibrated_threshold": 0.15,
+    })
+    import numpy as np
+
+    rng = np.random.default_rng(77)
+    src = tmp_path / "real_mini"
+    for i in range(4):
+        d = src / f"person_{i}"
+        d.mkdir(parents=True)
+        for j in range(4):
+            arr = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+            Image.fromarray(arr).save(d / f"img_{j}.png")
+
+    out_dir = tmp_path / "early_stop_out"
+    ufin_train.train_stage_b(
+        epochs=6,
+        batch_size=4,
+        warmup_epochs=1,
+        data_dir=str(src),
+        output_dir=out_dir,
+        early_stopping_patience=2,
+    )
+    summary = json.loads((out_dir / "run_summary.json").read_text(encoding="utf-8"))
+    # Improves on epoch 1, fails to beat constant mocked score on epochs 2 and 3 -> stops at epoch 3
+    assert summary["epochs_completed"] == 3
+    assert summary["teacher_distillation"] is False
+

@@ -8,16 +8,16 @@ import 'package:frs_teacher_app/core/database/local_database_service.dart';
 
 void main() {
   group('OnDeviceVisionService Preprocessing & Matching Tests', () {
-    test('buildOnnxInputFloats uses BGR [0..255] for option_3 and normalized RGB [-1..1] for option_1/finetuned_v2', () {
+    test('buildOnnxInputFloats uses RGB [0..255] for option_3 (matching cv2.FaceRecognizerSF) and normalized RGB [-1..1] for option_1/finetuned_v2', () {
       final image = img.Image(width: 112, height: 112);
       // Set pixel (0, 0) to R=255, G=128, B=10
       image.setPixelRgb(0, 0, 255, 128, 10);
       const planeSize = 112 * 112;
 
-      final bgrFloats = OnDeviceVisionService.buildOnnxInputFloats(image, 'option_3');
-      expect(bgrFloats[0], closeTo(10.0, 1e-4)); // Plane 0 = B
-      expect(bgrFloats[planeSize], closeTo(128.0, 1e-4)); // Plane 1 = G
-      expect(bgrFloats[2 * planeSize], closeTo(255.0, 1e-4)); // Plane 2 = R
+      final sfaceFloats = OnDeviceVisionService.buildOnnxInputFloats(image, 'option_3');
+      expect(sfaceFloats[0], closeTo(255.0, 1e-4)); // Plane 0 = R
+      expect(sfaceFloats[planeSize], closeTo(128.0, 1e-4)); // Plane 1 = G
+      expect(sfaceFloats[2 * planeSize], closeTo(10.0, 1e-4)); // Plane 2 = B
 
       for (final modelId in ['option_1', 'finetuned_v2']) {
         final rgbFloats = OnDeviceVisionService.buildOnnxInputFloats(image, modelId);

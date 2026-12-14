@@ -111,6 +111,96 @@ def _read_source_labels(source_root: Path) -> dict[str, tuple[str, str]]:
     return labels
 
 
+def _derive_source_tags(safe_sources: Sequence[Path], source_tags: Sequence[str] | None = None) -> list[str]:
+    """Build unique, dataset-qualified source tags without collapsing generic names like 'train'."""
+    if source_tags is not None:
+        if len(source_tags) != len(safe_sources):
+            raise ValueError("source_tags length must match sources length")
+        raw_tags = [_sanitize_identity_name(t) for t in source_tags]
+    else:
+        generic_names = {"train", "training", "val", "validation", "test", "data", "dataset", "images", "imgs", "raw"}
+        raw_tags = []
+        for src in safe_sources:
+            base = _sanitize_identity_name(src.name)
+            if src.name.lower() in generic_names and src.parent != src:
+                parent_tag = _sanitize_identity_name(src.parent.name)
+                raw_tags.append(f"{parent_tag}_{base}")
+            else:
+                raw_tags.append(base)
+    seen_counts: dict[str, int] = {}
+    unique_tags: list[str] = []
+    for tag in raw_tags:
+        count = seen_counts.get(tag, 0) + 1
+        seen_counts[tag] = count
+        unique_tags.append(tag if count == 1 else f"{tag}_s{count}")
+    return unique_tags
+
+
+def _process_identity_candidates(
+    identity: str,
+    candidates: list[tuple[Path, str, tuple[str, str]]],
+    *,
+    target_size: int,
+    min_images: int,
+    max_images_per_id: int,
+    detector,
+    pil_fmt: str,
+    require_alignment: bool,
+    seen_sha: set[str],
+    near_index: NearDuplicateIndex,
+    stats: dict,
+    progress_every: int,
+) -> list[tuple[bytes, int, str, tuple[str, str], bool]] | None:
+    from io import BytesIO
+
+    accepted: list[tuple[bytes, int, str, tuple[str, str], bool]] = []
+    for img_path, src_tag, aux in candidates:
+        if max_images_per_id > 0 and len(accepted) >= max_images_per_id:
+            break
+        stats["_scanned"] += 1
+        if progress_every > 0 and stats["_scanned"] % progress_every == 0:
+            print(
+                f"[Prep] scanned={stats['_scanned']} | identities={stats['identities_written']} | "
+                f"holdout={stats['holdout_identities_written']} | written={stats['images_written']} | "
+                f"dups={stats['images_skipped_duplicate']}",
+                flush=True,
+            )
+        try:
+            with Image.open(img_path) as im:
+                im.load()
+                processed, aligned = _align_image(im, target_size, detector=detector)
+        except (OSError, ValueError):
+            stats["images_skipped_unreadable"] += 1
+            continue
+
+        if require_alignment and not aligned:
+            stats["images_skipped_unaligned"] += 1
+            continue
+
+        buf = BytesIO()
+        if pil_fmt == "JPEG":
+            processed.save(buf, format="JPEG", quality=95)
+        else:
+            processed.save(buf, format="PNG")
+        img_bytes = buf.getvalue()
+        sha = hashlib.sha256(img_bytes).hexdigest()
+        with Image.open(BytesIO(img_bytes)) as encoded_im:
+            dhash = _compute_dhash64_image(encoded_im)
+
+        if sha in seen_sha or next(near_index.matches(dhash), None) is not None:
+            stats["images_skipped_duplicate"] += 1
+            continue
+
+        seen_sha.add(sha)
+        near_index.add(dhash)
+        accepted.append((img_bytes, len(accepted), src_tag, aux, aligned))
+
+    if len(accepted) < min_images:
+        stats["identities_skipped_min_images"] += 1
+        return None
+    return accepted
+
+
 def prepare_dataset(
     sources: Sequence[str | Path],
     output_dir: str | Path,
@@ -124,10 +214,22 @@ def prepare_dataset(
     yunet_sha256: str | None = None,
     image_format: str = "png",
     progress_every: int = 500,
+    source_tags: Sequence[str] | None = None,
+    qualify_single_source: bool = False,
+    balanced_sources: bool = True,
+    require_alignment: bool = False,
+    holdout_dir: str | Path | None = None,
+    holdout_identities: int = 0,
+    seed: int = 42,
 ) -> dict:
     """Curate, align, and deduplicate facial identity folders for Stage B training."""
+    import random
+    import statistics
+
     if target_size < 64 or min_images < 1:
         raise ValueError("target_size must be >= 64 and min_images >= 1")
+    if holdout_identities < 0 or (holdout_identities > 0 and holdout_dir is None):
+        raise ValueError("holdout_dir must be specified when holdout_identities > 0")
     fmt = image_format.lower()
     if fmt not in ("png", "jpg", "jpeg"):
         raise ValueError("image_format must be 'png' or 'jpg'")
@@ -141,82 +243,131 @@ def prepare_dataset(
 
     safe_output = resolve_safe_path(output_dir, label="output dataset")
     safe_output.mkdir(parents=True, exist_ok=True)
+    safe_holdout: Path | None = None
+    if holdout_dir is not None and holdout_identities > 0:
+        safe_holdout = resolve_safe_path(holdout_dir, label="holdout evaluation dataset")
+        safe_holdout.mkdir(parents=True, exist_ok=True)
 
     detector = _load_yunet_detector(Path(yunet_model), yunet_sha256) if yunet_model else None
+    resolved_tags = _derive_source_tags(safe_sources, source_tags=source_tags)
+    use_prefix = len(safe_sources) > 1 or qualify_single_source or source_tags is not None
 
-    # Gather candidate files grouped by sanitized identity name across all source roots.
-    grouped: dict[str, list[tuple[Path, str, tuple[str, str]]]] = {}
+    # Gather eligible raw candidates grouped by dataset-qualified identity, skipping sparse dirs upfront.
+    per_source_identities: list[list[tuple[str, str, list[tuple[Path, str, tuple[str, str]]]]]] = []
+    skipped_raw_min = 0
     for src_idx, src in enumerate(safe_sources):
-        prefix = _sanitize_identity_name(src.name) if len(safe_sources) > 1 else ""
+        tag = resolved_tags[src_idx]
         src_labels = _read_source_labels(src)
+        source_bucket: dict[str, list[tuple[Path, str, tuple[str, str]]]] = {}
         for id_dir in sorted(p for p in src.iterdir() if p.is_dir()):
             safe_id = _sanitize_identity_name(id_dir.name)
-            merged_id = f"{prefix}__{safe_id}" if prefix else safe_id
-            for img_path in sorted(id_dir.iterdir()):
-                if not img_path.is_file() or img_path.suffix.lower() not in VALID_EXTS:
-                    continue
+            merged_id = f"{tag}__{safe_id}" if use_prefix else safe_id
+            imgs = sorted(p for p in id_dir.iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS)
+            if len(imgs) < min_images:
+                skipped_raw_min += 1
+                continue
+            entries = source_bucket.setdefault(merged_id, [])
+            for img_path in imgs:
                 rel = f"{id_dir.name}/{img_path.name}"
-                grouped.setdefault(merged_id, []).append(
-                    (img_path, f"s{src_idx}", src_labels.get(rel, ("", "")))
-                )
+                entries.append((img_path, tag, src_labels.get(rel, ("", ""))))
+        items = [(ident, tag, cands) for ident, cands in sorted(source_bucket.items())]
+        if balanced_sources:
+            rng = random.Random(seed + src_idx)
+            rng.shuffle(items)
+        per_source_identities.append(items)
+
+    # Interleave identities across datasets round-robin so no source starves the identity cap.
+    ordered_identities: list[tuple[str, str, list[tuple[Path, str, tuple[str, str]]]]] = []
+    if balanced_sources and len(per_source_identities) > 1:
+        max_len = max((len(lst) for lst in per_source_identities), default=0)
+        for idx in range(max_len):
+            for lst in per_source_identities:
+                if idx < len(lst):
+                    ordered_identities.append(lst[idx])
+    else:
+        for lst in per_source_identities:
+            ordered_identities.extend(lst)
 
     seen_sha: set[str] = set()
     near_index = NearDuplicateIndex(radius=dedup_radius)
     stats = {
         "identities_written": 0,
-        "identities_skipped_min_images": 0,
+        "holdout_identities_written": 0,
+        "identities_skipped_min_images": skipped_raw_min,
         "images_written": 0,
+        "holdout_images_written": 0,
         "images_aligned_with_yunet": 0,
+        "images_skipped_unaligned": 0,
         "images_skipped_unreadable": 0,
         "images_skipped_duplicate": 0,
+        "min_images_threshold": min_images,
+        "require_alignment": require_alignment,
+        "source_breakdown": {tag: {"train_identities": 0, "train_images": 0, "holdout_identities": 0, "holdout_images": 0} for tag in resolved_tags},
+        "_scanned": 0,
     }
     label_rows: list[tuple[str, str, str]] = []
+    holdout_label_rows: list[tuple[str, str, str]] = []
+    counts_per_train_id: list[int] = []
 
-    processed_count = 0
-    for identity, candidates in sorted(grouped.items()):
+    # Step 1: Reserve untouched holdout identities first (never seen in train/val), balanced across sources.
+    holdout_written = 0
+    cursor = 0
+    if safe_holdout is not None and holdout_identities > 0:
+        while cursor < len(ordered_identities) and holdout_written < holdout_identities:
+            identity, src_tag, candidates = ordered_identities[cursor]
+            cursor += 1
+            accepted = _process_identity_candidates(
+                identity,
+                candidates,
+                target_size=target_size,
+                min_images=min_images,
+                max_images_per_id=max_images_per_id,
+                detector=detector,
+                pil_fmt=pil_fmt,
+                require_alignment=require_alignment,
+                seen_sha=seen_sha,
+                near_index=near_index,
+                stats=stats,
+                progress_every=progress_every,
+            )
+            if accepted is None:
+                continue
+            id_out = (safe_holdout / identity).resolve()
+            if not id_out.is_relative_to(safe_holdout):
+                raise ValueError("Holdout identity directory escaped output root")
+            id_out.mkdir(parents=True, exist_ok=True)
+            for img_bytes, idx, tag, aux, aligned in accepted:
+                fname = f"{tag}_{idx:04d}.{ext}"
+                (id_out / fname).write_bytes(img_bytes)
+                stats["holdout_images_written"] += 1
+                if aligned:
+                    stats["images_aligned_with_yunet"] += 1
+                if aux[0] or aux[1]:
+                    holdout_label_rows.append((f"{identity}/{fname}", aux[0], aux[1]))
+            stats["holdout_identities_written"] += 1
+            stats["source_breakdown"][src_tag]["holdout_identities"] += 1
+            stats["source_breakdown"][src_tag]["holdout_images"] += len(accepted)
+            holdout_written += 1
+
+    # Step 2: Populate training/validation identities from remaining disjoint identities.
+    for identity, src_tag, candidates in ordered_identities[cursor:]:
         if max_identities > 0 and stats["identities_written"] >= max_identities:
             break
-        accepted: list[tuple[bytes, int, str, tuple[str, str], bool]] = []
-        for img_path, src_tag, aux in candidates:
-            if max_images_per_id > 0 and len(accepted) >= max_images_per_id:
-                break
-            processed_count += 1
-            if progress_every > 0 and processed_count % progress_every == 0:
-                print(
-                    f"[Prep] scanned={processed_count} | identities={stats['identities_written']} | "
-                    f"written={stats['images_written']} | dups={stats['images_skipped_duplicate']}",
-                    flush=True,
-                )
-            try:
-                with Image.open(img_path) as im:
-                    im.load()
-                    processed, aligned = _align_image(im, target_size, detector=detector)
-            except (OSError, ValueError):
-                stats["images_skipped_unreadable"] += 1
-                continue
-
-            from io import BytesIO
-
-            buf = BytesIO()
-            if pil_fmt == "JPEG":
-                processed.save(buf, format="JPEG", quality=95)
-            else:
-                processed.save(buf, format="PNG")
-            img_bytes = buf.getvalue()
-            sha = hashlib.sha256(img_bytes).hexdigest()
-            with Image.open(BytesIO(img_bytes)) as encoded_im:
-                dhash = _compute_dhash64_image(encoded_im)
-
-            if sha in seen_sha or next(near_index.matches(dhash), None) is not None:
-                stats["images_skipped_duplicate"] += 1
-                continue
-
-            seen_sha.add(sha)
-            near_index.add(dhash)
-            accepted.append((img_bytes, len(accepted), src_tag, aux, aligned))
-
-        if len(accepted) < min_images:
-            stats["identities_skipped_min_images"] += 1
+        accepted = _process_identity_candidates(
+            identity,
+            candidates,
+            target_size=target_size,
+            min_images=min_images,
+            max_images_per_id=max_images_per_id,
+            detector=detector,
+            pil_fmt=pil_fmt,
+            require_alignment=require_alignment,
+            seen_sha=seen_sha,
+            near_index=near_index,
+            stats=stats,
+            progress_every=progress_every,
+        )
+        if accepted is None:
             continue
 
         id_out = (safe_output / identity).resolve()
@@ -224,8 +375,8 @@ def prepare_dataset(
             raise ValueError("Identity directory escaped output root")
         id_out.mkdir(parents=True, exist_ok=True)
 
-        for img_bytes, idx, src_tag, aux, aligned in accepted:
-            fname = f"{src_tag}_{idx:04d}.{ext}"
+        for img_bytes, idx, tag, aux, aligned in accepted:
+            fname = f"{tag}_{idx:04d}.{ext}"
             (id_out / fname).write_bytes(img_bytes)
             stats["images_written"] += 1
             if aligned:
@@ -234,15 +385,31 @@ def prepare_dataset(
                 label_rows.append((f"{identity}/{fname}", aux[0], aux[1]))
 
         stats["identities_written"] += 1
+        counts_per_train_id.append(len(accepted))
+        stats["source_breakdown"][src_tag]["train_identities"] += 1
+        stats["source_breakdown"][src_tag]["train_images"] += len(accepted)
 
+    stats.pop("_scanned", None)
     if stats["identities_written"] == 0:
         raise ValueError("No identities satisfied min_images and deduplication filters.")
+
+    stats["images_per_identity"] = {
+        "min": min(counts_per_train_id),
+        "median": float(statistics.median(counts_per_train_id)),
+        "mean": round(float(statistics.mean(counts_per_train_id)), 2),
+        "max": max(counts_per_train_id),
+    }
 
     if label_rows:
         with open(safe_output / "labels_manifest.csv", "w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(["rel_path", "quality_score", "is_spoof"])
             writer.writerows(label_rows)
+    if safe_holdout is not None and holdout_label_rows:
+        with open(safe_holdout / "labels_manifest.csv", "w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["rel_path", "quality_score", "is_spoof"])
+            writer.writerows(holdout_label_rows)
 
     manifest = build_dataset_manifest(
         safe_output,
@@ -252,12 +419,25 @@ def prepare_dataset(
     stats["manifest_path"] = str(safe_output / "dataset_manifest.json")
     stats["manifest_exact_duplicates"] = manifest["exact_duplicate_count"]
     stats["manifest_near_duplicates"] = manifest["near_duplicate_count"]
+
+    if safe_holdout is not None and stats["holdout_identities_written"] > 0:
+        holdout_manifest = build_dataset_manifest(
+            safe_holdout,
+            near_dup_hamming_threshold=dedup_radius,
+            output_manifest_path=safe_holdout / "dataset_manifest.json",
+        )
+        stats["holdout_manifest_path"] = str(safe_holdout / "dataset_manifest.json")
+        stats["holdout_exact_duplicates"] = holdout_manifest["exact_duplicate_count"]
+        stats["holdout_near_duplicates"] = holdout_manifest["near_duplicate_count"]
+
+    (safe_output / "dataset_composition.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
     return stats
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sources", nargs="+", required=True, help="One or more <id>/<image> dataset roots")
+    parser.add_argument("--source-tags", nargs="+", default=None, help="Optional dataset-qualified prefix tags matching --sources")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--target-size", type=int, default=112)
     parser.add_argument("--min-images", type=int, default=2)
@@ -267,6 +447,10 @@ if __name__ == "__main__":
     parser.add_argument("--yunet-model", type=Path, default=None)
     parser.add_argument("--yunet-sha256", type=str, default=None)
     parser.add_argument("--image-format", choices=("png", "jpg"), default="png")
+    parser.add_argument("--require-alignment", action="store_true", help="Quarantine faces where YuNet 5-pt alignment fails")
+    parser.add_argument("--holdout-dir", type=Path, default=None, help="Optional disjoint identity holdout evaluation directory")
+    parser.add_argument("--holdout-identities", type=int, default=0, help="Number of unseen identities reserved in --holdout-dir")
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     result = prepare_dataset(
         args.sources,
@@ -279,5 +463,10 @@ if __name__ == "__main__":
         yunet_model=args.yunet_model,
         yunet_sha256=args.yunet_sha256,
         image_format=args.image_format,
+        source_tags=args.source_tags,
+        require_alignment=args.require_alignment,
+        holdout_dir=args.holdout_dir,
+        holdout_identities=args.holdout_identities,
+        seed=args.seed,
     )
     print(json.dumps(result, indent=2))

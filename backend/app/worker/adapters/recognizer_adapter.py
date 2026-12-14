@@ -218,7 +218,7 @@ class RecognizerAdapter:
         """
         if self._ort_session is not None and self.is_finetuned:
             try:
-                crop = face_crop.resize((112, 112), Image.Resampling.BILINEAR)
+                crop = face_crop.convert("RGB").resize((112, 112), Image.Resampling.BILINEAR)
                 rgb = np.array(crop, dtype=np.float32)
                 tensor = (rgb / 127.5 - 1.0).transpose(2, 0, 1)[None, ...]
                 raw_feature = self._ort_session.run([self._ort_output], {self._ort_input: tensor})[0]

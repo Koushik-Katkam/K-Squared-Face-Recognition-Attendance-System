@@ -348,11 +348,58 @@ def _compute_open_set_metrics(embeddings: np.ndarray, labels: np.ndarray) -> Dic
     best_thresh = float(sorted_scores[distinct[eer_idx]])
     tar_1e2 = float(tars[fars <= 1e-2].max()) if np.any(fars <= 1e-2) else 0.0
     tar_1e3 = float(tars[fars <= 1e-3].max()) if np.any(fars <= 1e-3) else 0.0
+    far_1e2_idx = np.nonzero(fars <= 1e-2)[0]
+    thresh_1e2 = float(sorted_scores[distinct[far_1e2_idx[-1]]]) if len(far_1e2_idx) > 0 else best_thresh
+
+    # Open-set identification split (ISO/IEC 19795-1 style FPIR & FNIR) when >= 4 multi-sample classes exist.
+    fpir_eer: Optional[float] = None
+    fnir_eer: Optional[float] = None
+    fpir_1e2: Optional[float] = None
+    fnir_1e2: Optional[float] = None
+    multi_ids = []
+    for uid in sorted(set(labels.tolist())):
+        idxs = np.nonzero(labels == uid)[0]
+        if len(idxs) >= 2:
+            multi_ids.append((uid, idxs))
+    if len(multi_ids) >= 4:
+        split_cls = len(multi_ids) // 2
+        enrolled = multi_ids[:split_cls]
+        unknown = multi_ids[split_cls:]
+        centroids = []
+        gen_embs = []
+        gen_targets = []
+        for cls_pos, (_, idxs) in enumerate(enrolled):
+            g_cnt = max(1, len(idxs) // 2)
+            c = normed[idxs[:g_cnt]].mean(axis=0)
+            c = c / max(1e-12, float(np.linalg.norm(c)))
+            centroids.append(c)
+            for p_idx in idxs[g_cnt:]:
+                gen_embs.append(normed[p_idx])
+                gen_targets.append(cls_pos)
+        unk_idx = np.concatenate([idxs for _, idxs in unknown])
+        if centroids and gen_embs and len(unk_idx) > 0:
+            c_mat = np.stack(centroids, axis=0)
+            g_probe = np.stack(gen_embs, axis=0)
+            u_probe = normed[unk_idx]
+            g_sims = g_probe @ c_mat.T
+            u_sims = u_probe @ c_mat.T
+            g_top_idx = np.argmax(g_sims, axis=1)
+            g_top_sim = g_sims[np.arange(len(g_probe)), g_top_idx]
+            u_top_sim = np.max(u_sims, axis=1)
+            t_arr = np.asarray(gen_targets)
+            fpir_eer = float(np.mean(u_top_sim >= best_thresh))
+            fnir_eer = float(np.mean((g_top_sim < best_thresh) | (g_top_idx != t_arr)))
+            fpir_1e2 = float(np.mean(u_top_sim >= thresh_1e2))
+            fnir_1e2 = float(np.mean((g_top_sim < thresh_1e2) | (g_top_idx != t_arr)))
 
     return {
         "eer": best_eer,
         "tar_at_far_1e2": tar_1e2,
         "tar_at_far_1e3": tar_1e3,
+        "fpir_at_eer": fpir_eer,
+        "fnir_at_eer": fnir_eer,
+        "fpir_at_far_1e2": fpir_1e2,
+        "fnir_at_far_1e2": fnir_1e2,
         "mean_genuine_sim": float(np.mean(genuine)),
         "mean_impostor_sim": float(np.mean(impostor)),
         "separation_margin": float(np.mean(genuine) - np.mean(impostor)),
@@ -379,6 +426,7 @@ def train_stage_b(
     resume: bool = False,
     num_workers: int = 0,
     use_amp: bool = False,
+    early_stopping_patience: int = 0,
 ) -> Path:
     if embedding_dim not in (128, 256, 512) or batch_size < 2 or epochs < 1:
         raise ValueError("Choose 128, 256 or 512 dimensions, batch size >=2 and positive epochs")
@@ -503,18 +551,28 @@ def train_stage_b(
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled) if hasattr(torch, "amp") else None
     history: list[dict] = []
     history_path = safe_output_dir / "training_history.json"
+    summary_path = safe_output_dir / "run_summary.json"
     best_ckpt_path = safe_output_dir / "k2_ufin_stage_b_best.pt"
     best_score = -1.0
+    epochs_without_improve = 0
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     if resume and not synthetic_smoke_test and history_path.is_file():
         try:
             history = json.loads(history_path.read_text(encoding="utf-8"))[:start_epoch]
+            for h in history:
+                h_score = (1.0 - h["eer"]) * 100.0 if h.get("eer") is not None else (h.get("val_acc") if h.get("val_acc") is not None else h.get("train_acc", -1.0))
+                best_score = max(best_score, h_score)
         except (OSError, json.JSONDecodeError, TypeError):
             history = []
 
     if not synthetic_smoke_test:
+        pad_train = sum(1 for row in train_dataset.samples if row[3])  # type: ignore[attr-defined]
+        qual_train = sum(1 for row in train_dataset.samples if row[5])  # type: ignore[attr-defined]
         print(
             f"[Training] Device={device} | AMP={amp_enabled} | Classes={num_classes} | "
-            f"Train={len(train_dataset)} | Val={len(val_dataset)} | Epochs={epochs}",
+            f"Train={len(train_dataset)} | Val={len(val_dataset)} | Epochs={epochs} | "
+            f"PAD_labels={pad_train}/{len(train_dataset)} | Qual_labels={qual_train}/{len(train_dataset)}",
             flush=True,
         )
 
@@ -629,12 +687,14 @@ def train_stage_b(
         os.replace(temporary, checkpoint_path)
 
         if not synthetic_smoke_test:
+            peak_vram_mb = round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 2) if device.type == "cuda" else 0.0
             history.append({
                 "epoch": epoch,
                 "margin": current_margin,
                 "loss": total_loss / max(1, len(train_loader)),
                 "train_acc": train_acc,
                 "val_acc": val_acc,
+                "peak_vram_mb": peak_vram_mb,
                 **val_open,
             })
             history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
@@ -643,9 +703,46 @@ def train_stage_b(
                 if val_open.get("eer") is not None
                 else (val_acc if val_acc is not None else train_acc)
             )
-            if score >= best_score:
+            if score > best_score:
                 best_score = score
+                epochs_without_improve = 0
                 torch.save(payload, best_ckpt_path)
+            else:
+                epochs_without_improve += 1
+            if early_stopping_patience > 0 and epochs_without_improve >= early_stopping_patience:
+                print(
+                    f"[Early Stopping] No validation improvement for {early_stopping_patience} epochs (best score={best_score:.4f}).",
+                    flush=True,
+                )
+                break
+
+    if not synthetic_smoke_test:
+        pad_train = sum(1 for row in train_dataset.samples if row[3])  # type: ignore[attr-defined]
+        qual_train = sum(1 for row in train_dataset.samples if row[5])  # type: ignore[attr-defined]
+        pad_val = sum(1 for row in val_dataset.samples if row[3])  # type: ignore[attr-defined]
+        qual_val = sum(1 for row in val_dataset.samples if row[5])  # type: ignore[attr-defined]
+        summary = {
+            "device": str(device),
+            "amp": amp_enabled,
+            "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+            "peak_vram_mb": round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 2) if device.type == "cuda" else 0.0,
+            "classes": num_classes,
+            "train_samples": len(train_dataset),
+            "val_samples": len(val_dataset),
+            "epochs_completed": len(history),
+            "teacher_distillation": bool(enable_distill and teacher_model is not None),
+            "teacher_sha256": teacher_model.sha256 if teacher_model else None,
+            "teacher_input_range": teacher_input_range if teacher_model else None,
+            "annotation_coverage": {
+                "train_pad_annotated": pad_train,
+                "train_qual_annotated": qual_train,
+                "val_pad_annotated": pad_val,
+                "val_qual_annotated": qual_val,
+            },
+            "best_score": best_score,
+            "last_epoch": history[-1] if history else None,
+        }
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"\n[Checkpoint Saved] -> {checkpoint_path}")
     return checkpoint_path
 
@@ -668,6 +765,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--amp", action="store_true", help="Enable CUDA automatic mixed precision")
+    parser.add_argument("--early-stopping-patience", type=int, default=0)
     args = parser.parse_args()
 
     train_stage_b(
@@ -683,4 +781,5 @@ if __name__ == "__main__":
         synthetic_smoke_test=args.synthetic_smoke_test,
         num_workers=args.num_workers,
         use_amp=args.amp,
+        early_stopping_patience=args.early_stopping_patience,
     )

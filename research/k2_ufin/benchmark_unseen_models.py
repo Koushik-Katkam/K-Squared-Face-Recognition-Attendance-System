@@ -99,8 +99,41 @@ def _evaluate_pair_metrics(gallery_embs: np.ndarray, gallery_labels: np.ndarray,
     frrs = 1.0 - tars
     eer_idx = int(np.argmin(np.abs(fars - frrs)))
     eer = float((fars[eer_idx] + frrs[eer_idx]) / 2.0)
+    eer_thresh = float(sorted_scores[distinct[eer_idx]])
     tar_1e2 = float(tars[fars <= 1e-2].max()) if np.any(fars <= 1e-2) else 0.0
     tar_1e3 = float(tars[fars <= 1e-3].max()) if np.any(fars <= 1e-3) else 0.0
+    far_1e2_idx = np.nonzero(fars <= 1e-2)[0]
+    thresh_1e2 = float(sorted_scores[distinct[far_1e2_idx[-1]]]) if len(far_1e2_idx) > 0 else eer_thresh
+
+    # Open-set identification check (FPIR / FNIR) by treating tail 30% of sorted identities as unknown strangers.
+    fpir_eer = None
+    fnir_eer = None
+    fpir_1e2 = None
+    fnir_1e2 = None
+    if len(unique_ids) >= 4:
+        enrolled_cnt = max(2, round(len(unique_ids) * 0.7))
+        enrolled_set = set(unique_ids[:enrolled_cnt])
+        enrolled_mask = np.isin(gallery_labels, list(enrolled_set))
+        enr_ids = [uid for uid in unique_ids if uid in enrolled_set]
+        enr_mat = centroid_mat[[unique_ids.index(uid) for uid in enr_ids]]
+
+        p_enr_mask = np.isin(probe_labels, enr_ids)
+        p_unk_mask = ~p_enr_mask
+        if np.any(enrolled_mask) and np.any(p_enr_mask) and np.any(p_unk_mask):
+            enr_probes = probe_embs[p_enr_mask]
+            enr_targets = np.array([enr_ids.index(lbl) for lbl in probe_labels[p_enr_mask]])
+            unk_probes = probe_embs[p_unk_mask]
+
+            g_sims = enr_probes @ enr_mat.T
+            u_sims = unk_probes @ enr_mat.T
+            g_top_idx = np.argmax(g_sims, axis=1)
+            g_top_sim = g_sims[np.arange(len(enr_probes)), g_top_idx]
+            u_top_sim = np.max(u_sims, axis=1)
+
+            fpir_eer = float(np.mean(u_top_sim >= eer_thresh))
+            fnir_eer = float(np.mean((g_top_sim < eer_thresh) | (g_top_idx != enr_targets)))
+            fpir_1e2 = float(np.mean(u_top_sim >= thresh_1e2))
+            fnir_1e2 = float(np.mean((g_top_sim < thresh_1e2) | (g_top_idx != enr_targets)))
 
     return {
         "centroid_top1_acc": centroid_top1,
@@ -108,12 +141,47 @@ def _evaluate_pair_metrics(gallery_embs: np.ndarray, gallery_labels: np.ndarray,
         "eer": eer,
         "tar_at_far_1e2": tar_1e2,
         "tar_at_far_1e3": tar_1e3,
+        "fpir_at_eer": fpir_eer,
+        "fnir_at_eer": fnir_eer,
+        "fpir_at_far_1e2": fpir_1e2,
+        "fnir_at_far_1e2": fnir_1e2,
         "mean_genuine_sim": float(np.mean(genuine)),
         "mean_impostor_sim": float(np.mean(impostor)),
         "separation_margin": float(np.mean(genuine) - np.mean(impostor)),
-        "calibrated_threshold": float(sorted_scores[distinct[eer_idx]]),
+        "calibrated_threshold": eer_thresh,
         "pairs_evaluated": len(scores),
     }
+
+
+def _load_holdout_folder(holdout_root: Path, yunet_path: Path | None = None):
+    """Load an untouched prepared <id>/<img_aligned> holdout dataset into Gallery & Probe splits."""
+    detector = cv2.FaceDetectorYN.create(str(yunet_path), "", (320, 320), 0.5, 0.3, 50) if yunet_path and yunet_path.is_file() else None
+    splits = {"Gallery": [], "Probe": []}
+    for id_dir in sorted(p for p in holdout_root.iterdir() if p.is_dir()):
+        imgs = sorted(p for p in id_dir.iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS)
+        if len(imgs) < 2:
+            continue
+        mid = len(imgs) // 2
+        for split_name, slice_imgs in (("Gallery", imgs[:mid]), ("Probe", imgs[mid:])):
+            for img_path in slice_imgs:
+                bgr = cv2.imread(str(img_path))
+                if bgr is None:
+                    continue
+                if bgr.shape[0] == 112 and bgr.shape[1] == 112:
+                    splits[split_name].append((id_dir.name, bgr, None, bgr))
+                elif detector is not None:
+                    h, w = bgr.shape[:2]
+                    detector.setInputSize((w, h))
+                    _, faces = detector.detect(bgr)
+                    if faces is not None and len(faces) > 0:
+                        face = faces[int(np.argmax(faces[:, -1]))]
+                        kps = face[4:14].reshape((5, 2)).astype(np.float32)
+                        splits[split_name].append((id_dir.name, bgr, face, _align_5pt(bgr, kps)))
+                        continue
+                    splits[split_name].append((id_dir.name, bgr, None, cv2.resize(bgr, (112, 112))))
+                else:
+                    splits[split_name].append((id_dir.name, bgr, None, cv2.resize(bgr, (112, 112))))
+    return splits
 
 
 def _run_model(name: str, model_path: Path, mode: str, splits: dict) -> dict:
@@ -139,6 +207,10 @@ def _run_model(name: str, model_path: Path, mode: str, splits: dict) -> dict:
             if mode == "sface_cv2":
                 crop = sface_cv.alignCrop(bgr, face_row) if face_row is not None else aligned
                 feat = sface_cv.feature(crop).reshape(-1).astype(np.float32)
+            elif mode == "sface_ort_rgb":
+                rgb = cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB).astype(np.float32)
+                tensor = rgb.transpose(2, 0, 1)[None, ...]
+                feat = sess.run([out_name], {in_name: tensor})[0].reshape(-1).astype(np.float32)
             else:
                 rgb = cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB).astype(np.float32)
                 tensor = ((rgb / 127.5) - 1.0).transpose(2, 0, 1)[None, ...]
@@ -172,24 +244,42 @@ def _run_model(name: str, model_path: Path, mode: str, splits: dict) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--icfd", type=Path, default=Path("kaggle/__pycache__/data/icfd_samples/ICFD_Samples"))
+    parser.add_argument("--holdout", type=Path, default=None, help="Optional disjoint prepared holdout <id>/<img_aligned> root")
     parser.add_argument("--yunet", type=Path, default=Path("backend/models/face_detection_yunet_2023mar.onnx"))
+    parser.add_argument("--sface", type=Path, default=Path("backend/models/face_recognition_sface_2021dec.onnx"))
     parser.add_argument("--k2-ufin", type=Path, default=Path("research/k2_ufin/runs/vggface2_480id/k2_ufin_stage_b_128d.onnx"))
+    parser.add_argument("--extra", action="append", default=[], help="Additional Label=path.onnx pairs to benchmark")
+    parser.add_argument("--output-json", type=Path, default=None)
     args = parser.parse_args()
 
-    splits = _load_icfd_detections(args.icfd, args.yunet)
-    print(f"ICFD_Samples loaded: Gallery={len(splits['Gallery'])} | Probe={len(splits['Probe'])}")
+    if args.holdout is not None:
+        splits = _load_holdout_folder(args.holdout, args.yunet)
+        dataset_label = f"Holdout ({args.holdout.name})"
+    else:
+        splits = _load_icfd_detections(args.icfd, args.yunet)
+        dataset_label = "ICFD_Samples"
+    print(f"{dataset_label} loaded: Gallery={len(splits['Gallery'])} | Probe={len(splits['Probe'])}")
 
     candidates = [
         ("MobileFaceNet (w600k)", Path("backend/models/mobilefacenet_w600k.onnx"), "arcface_rgb"),
-        ("SFace (OpenCV Zoo)", Path("backend/models/face_recognition_sface_2021dec.onnx"), "sface_cv2"),
+        ("SFace (OpenCV Zoo)", args.sface, "sface_cv2"),
+        ("SFace (ORT RGB [0..255])", args.sface, "sface_ort_rgb"),
         ("KUCET Finetuned SFace", Path("backend/models/kucet_frs_sface_finetuned.onnx"), "arcface_rgb"),
-        ("K2-UFIN Scratch (VGGFace2-480)", args.k2_ufin, "arcface_rgb"),
+        ("K2-UFIN Candidate", args.k2_ufin, "arcface_rgb"),
     ]
+    for spec in args.extra:
+        if "=" in spec:
+            lbl, raw_p = spec.split("=", 1)
+            candidates.append((lbl.strip(), Path(raw_p.strip()), "arcface_rgb"))
+
     results = []
     for name, path, mode in candidates:
         if path.is_file():
             results.append(_run_model(name, path, mode, splits))
-    print(json.dumps(results, indent=2))
+    rendered = json.dumps(results, indent=2)
+    print(rendered)
+    if args.output_json is not None:
+        args.output_json.write_text(rendered, encoding="utf-8")
 
 
 if __name__ == "__main__":
