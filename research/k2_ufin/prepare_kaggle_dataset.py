@@ -5,8 +5,10 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -252,28 +254,54 @@ def prepare_dataset(
     resolved_tags = _derive_source_tags(safe_sources, source_tags=source_tags)
     use_prefix = len(safe_sources) > 1 or qualify_single_source or source_tags is not None
 
-    # Gather eligible raw candidates grouped by dataset-qualified identity, skipping sparse dirs upfront.
+    # Gather eligible raw candidates grouped by dataset-qualified identity, using concurrent os.scandir.
     per_source_identities: list[list[tuple[str, str, list[tuple[Path, str, tuple[str, str]]]]]] = []
     skipped_raw_min = 0
+    eligible_cap_per_source = (max_identities + holdout_identities) * 2 if max_identities > 0 else 0
+
+    def _scan_one_identity(args_tuple: tuple[Path, str, dict[str, tuple[str, str]]]):
+        id_dir, tag, src_labels = args_tuple
+        img_names: list[str] = []
+        with os.scandir(id_dir) as it:
+            for entry in it:
+                if entry.is_file(follow_symlinks=False) and os.path.splitext(entry.name)[1].lower() in VALID_EXTS:
+                    img_names.append(entry.name)
+        if len(img_names) < min_images:
+            return None
+        img_names.sort()
+        safe_id = _sanitize_identity_name(id_dir.name)
+        merged_id = f"{tag}__{safe_id}" if use_prefix else safe_id
+        cands = [
+            (id_dir / fname, tag, src_labels.get(f"{id_dir.name}/{fname}", ("", "")))
+            for fname in img_names
+        ]
+        return merged_id, tag, cands
+
     for src_idx, src in enumerate(safe_sources):
         tag = resolved_tags[src_idx]
         src_labels = _read_source_labels(src)
-        source_bucket: dict[str, list[tuple[Path, str, tuple[str, str]]]] = {}
-        for id_dir in sorted(p for p in src.iterdir() if p.is_dir()):
-            safe_id = _sanitize_identity_name(id_dir.name)
-            merged_id = f"{tag}__{safe_id}" if use_prefix else safe_id
-            imgs = sorted(p for p in id_dir.iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS)
-            if len(imgs) < min_images:
-                skipped_raw_min += 1
-                continue
-            entries = source_bucket.setdefault(merged_id, [])
-            for img_path in imgs:
-                rel = f"{id_dir.name}/{img_path.name}"
-                entries.append((img_path, tag, src_labels.get(rel, ("", ""))))
-        items = [(ident, tag, cands) for ident, cands in sorted(source_bucket.items())]
+        with os.scandir(src) as it:
+            id_dirs = sorted(
+                (Path(entry.path) for entry in it if entry.is_dir(follow_symlinks=False)),
+                key=lambda p: p.name,
+            )
         if balanced_sources:
-            rng = random.Random(seed + src_idx)
-            rng.shuffle(items)
+            random.Random(seed + src_idx).shuffle(id_dirs)
+
+        print(f"[Prep] Indexing {len(id_dirs)} folders from source '{tag}'...", flush=True)
+        items: list[tuple[str, str, list[tuple[Path, str, tuple[str, str]]]]] = []
+        chunk_size = 256
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            for start in range(0, len(id_dirs), chunk_size):
+                if eligible_cap_per_source > 0 and len(items) >= eligible_cap_per_source:
+                    break
+                chunk = [(d, tag, src_labels) for d in id_dirs[start : start + chunk_size]]
+                for res in pool.map(_scan_one_identity, chunk):
+                    if res is None:
+                        skipped_raw_min += 1
+                    else:
+                        items.append(res)
+        print(f"[Prep] Indexed source '{tag}': eligible={len(items)} (skipped_sparse={skipped_raw_min})", flush=True)
         per_source_identities.append(items)
 
     # Interleave identities across datasets round-robin so no source starves the identity cap.
