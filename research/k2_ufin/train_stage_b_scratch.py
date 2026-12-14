@@ -331,35 +331,30 @@ def _compute_open_set_metrics(embeddings: np.ndarray, labels: np.ndarray) -> Dic
     if len(genuine) == 0 or len(impostor) == 0:
         return {"eer": None, "tar_at_far_1e2": None, "tar_at_far_1e3": None, "separation_margin": None, "calibrated_threshold": None}
 
-    thresholds = np.unique(np.concatenate([genuine, impostor]))
-    # Evaluate TAR/FAR across observed similarity thresholds
-    best_eer = 1.0
-    best_diff = 2.0
-    best_thresh = float((np.mean(genuine) + np.mean(impostor)) / 2.0)
-    tar_1e2 = 0.0
-    tar_1e3 = 0.0
-    for thr in thresholds:
-        far = float(np.mean(impostor >= thr))
-        frr = float(np.mean(genuine < thr))
-        tar = 1.0 - frr
-        diff = abs(far - frr)
-        if diff < best_diff:
-            best_diff = diff
-            best_eer = (far + frr) / 2.0
-            best_thresh = float(thr)
-        if far <= 1e-2 and tar > tar_1e2:
-            tar_1e2 = tar
-        if far <= 1e-3 and tar > tar_1e3:
-            tar_1e3 = tar
+    # Vectorized exact ROC sweep in O(P log P) so large validation splits finish in milliseconds.
+    order = np.argsort(scores, kind="mergesort")[::-1]
+    sorted_scores = scores[order]
+    sorted_same = same[order]
+    tp_cum = np.cumsum(sorted_same, dtype=np.float64)
+    fp_cum = np.cumsum(~sorted_same, dtype=np.float64)
+    distinct = np.r_[np.nonzero(np.diff(sorted_scores))[0], len(sorted_scores) - 1]
+    tars = tp_cum[distinct] / len(genuine)
+    fars = fp_cum[distinct] / len(impostor)
+    frrs = 1.0 - tars
+    eer_idx = int(np.argmin(np.abs(fars - frrs)))
+    best_eer = float((fars[eer_idx] + frrs[eer_idx]) / 2.0)
+    best_thresh = float(sorted_scores[distinct[eer_idx]])
+    tar_1e2 = float(tars[fars <= 1e-2].max()) if np.any(fars <= 1e-2) else 0.0
+    tar_1e3 = float(tars[fars <= 1e-3].max()) if np.any(fars <= 1e-3) else 0.0
 
     return {
-        "eer": float(best_eer),
-        "tar_at_far_1e2": float(tar_1e2),
-        "tar_at_far_1e3": float(tar_1e3),
+        "eer": best_eer,
+        "tar_at_far_1e2": tar_1e2,
+        "tar_at_far_1e3": tar_1e3,
         "mean_genuine_sim": float(np.mean(genuine)),
         "mean_impostor_sim": float(np.mean(impostor)),
         "separation_margin": float(np.mean(genuine) - np.mean(impostor)),
-        "calibrated_threshold": float(best_thresh),
+        "calibrated_threshold": best_thresh,
     }
 
 
@@ -513,6 +508,13 @@ def train_stage_b(
             history = json.loads(history_path.read_text(encoding="utf-8"))[:start_epoch]
         except (OSError, json.JSONDecodeError, TypeError):
             history = []
+
+    if not synthetic_smoke_test:
+        print(
+            f"[Training] Device={device} | AMP={amp_enabled} | Classes={num_classes} | "
+            f"Train={len(train_dataset)} | Val={len(val_dataset)} | Epochs={epochs}",
+            flush=True,
+        )
 
     for epoch in range(start_epoch + 1, epochs + 1):
         train_loader = epoch_loader(epoch)

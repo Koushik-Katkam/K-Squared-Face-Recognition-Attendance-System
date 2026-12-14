@@ -343,3 +343,18 @@ def test_prepare_kaggle_dataset_aligns_deduplicates_and_trains_real_stage_b(tmp_
     assert ckpt.name == "k2_ufin_stage_b_final.pt"
     assert (tmp_path / "run_b" / "k2_ufin_stage_b_best.pt").is_file()
     assert (tmp_path / "run_b" / "training_history.json").is_file()
+
+
+def test_open_set_metrics_fast_vectorized_scale():
+    import time
+    import numpy as np
+
+    rng = np.random.default_rng(123)
+    embs = rng.normal(size=(1500, 128)).astype(np.float32)
+    labels = np.repeat(np.arange(300), 5)
+    t0 = time.perf_counter()
+    metrics = ufin_train._compute_open_set_metrics(embs, labels)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0
+    assert 0.0 <= metrics["eer"] <= 1.0
+    assert 0.0 <= metrics["tar_at_far_1e2"] <= 1.0
