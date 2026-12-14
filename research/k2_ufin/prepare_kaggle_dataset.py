@@ -118,13 +118,21 @@ def prepare_dataset(
     target_size: int = 112,
     min_images: int = 2,
     max_images_per_id: int = 0,
+    max_identities: int = 0,
     dedup_radius: int = 4,
     yunet_model: str | Path | None = None,
     yunet_sha256: str | None = None,
+    image_format: str = "png",
+    progress_every: int = 500,
 ) -> dict:
     """Curate, align, and deduplicate facial identity folders for Stage B training."""
     if target_size < 64 or min_images < 1:
         raise ValueError("target_size must be >= 64 and min_images >= 1")
+    fmt = image_format.lower()
+    if fmt not in ("png", "jpg", "jpeg"):
+        raise ValueError("image_format must be 'png' or 'jpg'")
+    pil_fmt = "PNG" if fmt == "png" else "JPEG"
+    ext = "png" if fmt == "png" else "jpg"
 
     safe_sources = [resolve_safe_path(src, label="source dataset") for src in sources]
     for src in safe_sources:
@@ -164,11 +172,21 @@ def prepare_dataset(
     }
     label_rows: list[tuple[str, str, str]] = []
 
+    processed_count = 0
     for identity, candidates in sorted(grouped.items()):
+        if max_identities > 0 and stats["identities_written"] >= max_identities:
+            break
         accepted: list[tuple[bytes, int, str, tuple[str, str], bool]] = []
         for img_path, src_tag, aux in candidates:
             if max_images_per_id > 0 and len(accepted) >= max_images_per_id:
                 break
+            processed_count += 1
+            if progress_every > 0 and processed_count % progress_every == 0:
+                print(
+                    f"[Prep] scanned={processed_count} | identities={stats['identities_written']} | "
+                    f"written={stats['images_written']} | dups={stats['images_skipped_duplicate']}",
+                    flush=True,
+                )
             try:
                 with Image.open(img_path) as im:
                     im.load()
@@ -180,9 +198,12 @@ def prepare_dataset(
             from io import BytesIO
 
             buf = BytesIO()
-            processed.save(buf, format="PNG")
-            png_bytes = buf.getvalue()
-            sha = hashlib.sha256(png_bytes).hexdigest()
+            if pil_fmt == "JPEG":
+                processed.save(buf, format="JPEG", quality=95)
+            else:
+                processed.save(buf, format="PNG")
+            img_bytes = buf.getvalue()
+            sha = hashlib.sha256(img_bytes).hexdigest()
             dhash = _compute_dhash64_image(processed)
 
             if sha in seen_sha or next(near_index.matches(dhash), None) is not None:
@@ -191,7 +212,7 @@ def prepare_dataset(
 
             seen_sha.add(sha)
             near_index.add(dhash)
-            accepted.append((png_bytes, len(accepted), src_tag, aux, aligned))
+            accepted.append((img_bytes, len(accepted), src_tag, aux, aligned))
 
         if len(accepted) < min_images:
             stats["identities_skipped_min_images"] += 1
@@ -202,9 +223,9 @@ def prepare_dataset(
             raise ValueError("Identity directory escaped output root")
         id_out.mkdir(parents=True, exist_ok=True)
 
-        for png_bytes, idx, src_tag, aux, aligned in accepted:
-            fname = f"{src_tag}_{idx:04d}.png"
-            (id_out / fname).write_bytes(png_bytes)
+        for img_bytes, idx, src_tag, aux, aligned in accepted:
+            fname = f"{src_tag}_{idx:04d}.{ext}"
+            (id_out / fname).write_bytes(img_bytes)
             stats["images_written"] += 1
             if aligned:
                 stats["images_aligned_with_yunet"] += 1
@@ -240,9 +261,11 @@ if __name__ == "__main__":
     parser.add_argument("--target-size", type=int, default=112)
     parser.add_argument("--min-images", type=int, default=2)
     parser.add_argument("--max-images-per-id", type=int, default=0)
+    parser.add_argument("--max-identities", type=int, default=0)
     parser.add_argument("--dedup-radius", type=int, default=4)
     parser.add_argument("--yunet-model", type=Path, default=None)
     parser.add_argument("--yunet-sha256", type=str, default=None)
+    parser.add_argument("--image-format", choices=("png", "jpg"), default="png")
     args = parser.parse_args()
     result = prepare_dataset(
         args.sources,
@@ -250,8 +273,10 @@ if __name__ == "__main__":
         target_size=args.target_size,
         min_images=args.min_images,
         max_images_per_id=args.max_images_per_id,
+        max_identities=args.max_identities,
         dedup_radius=args.dedup_radius,
         yunet_model=args.yunet_model,
         yunet_sha256=args.yunet_sha256,
+        image_format=args.image_format,
     )
     print(json.dumps(result, indent=2))
