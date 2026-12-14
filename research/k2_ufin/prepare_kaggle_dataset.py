@@ -204,7 +204,8 @@ def prepare_dataset(
                 processed.save(buf, format="PNG")
             img_bytes = buf.getvalue()
             sha = hashlib.sha256(img_bytes).hexdigest()
-            dhash = _compute_dhash64_image(processed)
+            with Image.open(BytesIO(img_bytes)) as encoded_im:
+                dhash = _compute_dhash64_image(encoded_im)
 
             if sha in seen_sha or next(near_index.matches(dhash), None) is not None:
                 stats["images_skipped_duplicate"] += 1

@@ -325,11 +325,12 @@ def test_prepare_kaggle_dataset_aligns_deduplicates_and_trains_real_stage_b(tmp_
             (d / "dup.jpg").write_bytes((d / "img_0.jpg").read_bytes())
 
     prepared = tmp_path / "prepared"
-    stats = prepare_dataset([src], prepared, target_size=112, min_images=2, dedup_radius=4)
+    stats = prepare_dataset([src], prepared, target_size=112, min_images=2, dedup_radius=4, image_format="jpg")
     assert stats["identities_written"] == 2
     assert stats["identities_skipped_min_images"] == 1
     assert stats["images_skipped_duplicate"] >= 1
     assert stats["manifest_exact_duplicates"] == 0
+    assert stats["manifest_near_duplicates"] == 0
 
     ckpt = ufin_train.train_stage_b(
         epochs=2,
