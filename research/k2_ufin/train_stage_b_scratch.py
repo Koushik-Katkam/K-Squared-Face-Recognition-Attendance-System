@@ -102,7 +102,9 @@ class ONNXTeacherModel:
         opts.log_severity_level = 3
         opts.intra_op_num_threads = max(1, torch.get_num_threads())
         self.session = ort.InferenceSession(str(safe_model_path), opts, providers=providers)
-        self.input_name = self.session.get_inputs()[0].name
+        input_meta = self.session.get_inputs()[0]
+        self.input_name = input_meta.name
+        self.dynamic_batch = not (isinstance(input_meta.shape[0], int) and input_meta.shape[0] == 1)
         self.output_name = self.session.get_outputs()[0].name
 
     def __call__(self, images_tensor: torch.Tensor) -> torch.Tensor:
@@ -110,7 +112,7 @@ class ONNXTeacherModel:
         if self.input_range == "rgb255":
             img_np = (img_np + 1.0) * 127.5
         batch_size = img_np.shape[0]
-        if batch_size == 1:
+        if batch_size == 1 or self.dynamic_batch:
             outputs = self.session.run([self.output_name], {self.input_name: img_np})[0]
         else:
             outs = [
