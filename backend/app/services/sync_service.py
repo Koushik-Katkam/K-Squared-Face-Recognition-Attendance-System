@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import re
 from typing import Any, Dict, List, Optional
 import uuid
@@ -18,19 +19,22 @@ from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.config import settings
 from app.core.errors import BusinessRuleViolationError, PermissionDeniedError
 from app.core.sync_crypto import EncryptedEnvelope, SyncCryptoAuthority
 from app.domain.enums import AuditAction, EnrollmentSubmissionStatus, StudentLifecycleStatus, UserRole
 from app.domain.models.academic import Cohort, Department, User
 from app.domain.models.audit import AuditEvent
 from app.domain.models.student import (
-    BiometricConsentRevision,
+    BiometricDeletionRecord,
     EnrollmentProfile,
     EnrollmentSubmission,
     Student,
 )
 from app.schemas.events import EventMessage, RealtimeEventType
+from app.services.consent_service import consenting_students
 from app.services.event_broadcaster import broadcaster
+from app.services.governance_service import GovernanceService
 from app.services.storage_service import CloudinaryStorageService
 
 logger = logging.getLogger(__name__)
@@ -42,6 +46,22 @@ ALLOWED_SYNC_ROLES = {
     UserRole.FACULTY,
     UserRole.DEVELOPER,
 }
+
+# Destructive student archival and biometric portrait/template mutations require enrollment authority.
+ENROLLMENT_SYNC_ROLES = {
+    UserRole.SUPER_ADMIN,
+    UserRole.ADMIN,
+    UserRole.SUB_ADMIN,
+}
+
+APPROVED_EMBEDDING_DIMS: Dict[str, int] = {
+    "mobilefacenet_512d_v1": 512,
+    "sface_128d_v1": 128,
+    "kucet_frs_sface_finetuned_v2": 128,
+    "kucet_frs_sface_finetuned_v3": 128,
+}
+
+_MAX_PULL_LIMIT = 500
 
 _MAX_PORTRAIT_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling per portrait
 
@@ -186,6 +206,56 @@ class SyncService:
                 message="Institutional faculty or administrator access is required for directory sync.",
                 reason_code="SYNC_ACCESS_DENIED",
             )
+        if user.role == UserRole.DEVELOPER and settings.ENVIRONMENT in ("production", "staging"):
+            raise PermissionDeniedError(
+                message="Developer accounts are not permitted to access biometric sync endpoints in production or staging.",
+                reason_code="SYNC_ACCESS_DENIED",
+            )
+
+    @staticmethod
+    def _ensure_enrollment_officer(user: User, action_desc: str) -> None:
+        if user.role not in ENROLLMENT_SYNC_ROLES:
+            raise PermissionDeniedError(
+                message=f"Authorized enrollment officer or administrator role is required for {action_desc}.",
+                reason_code="SYNC_ENROLLMENT_AUTH_REQUIRED",
+            )
+
+    @staticmethod
+    def _validate_sync_embedding(ns: Any, vec: Any) -> tuple[str, List[float]]:
+        if not isinstance(ns, str) or ns not in APPROVED_EMBEDDING_DIMS:
+            raise BusinessRuleViolationError(
+                f"Unsupported biometric embedding namespace: {ns!r}.",
+                reason_code="INVALID_BIOMETRIC_NAMESPACE",
+            )
+        expected_dim = APPROVED_EMBEDDING_DIMS[ns]
+        if not isinstance(vec, list) or len(vec) != expected_dim:
+            raise BusinessRuleViolationError(
+                f"Embedding vector for {ns} must contain exactly {expected_dim} finite dimensions.",
+                reason_code="INVALID_BIOMETRIC_DIMENSION",
+            )
+        floats: List[float] = []
+        sq_sum = 0.0
+        for val in vec:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise BusinessRuleViolationError(
+                    f"Embedding vector for {ns} contains non-numeric coordinates.",
+                    reason_code="INVALID_BIOMETRIC_TEMPLATE",
+                )
+            fval = float(val)
+            if not math.isfinite(fval):
+                raise BusinessRuleViolationError(
+                    f"Embedding vector for {ns} contains non-finite values.",
+                    reason_code="INVALID_BIOMETRIC_TEMPLATE",
+                )
+            floats.append(fval)
+            sq_sum += fval * fval
+        norm = math.sqrt(sq_sum)
+        if norm < 0.90 or norm > 1.10:
+            raise BusinessRuleViolationError(
+                f"Embedding vector for {ns} failed L2 unit-norm bounds ({norm:.4f}).",
+                reason_code="INVALID_BIOMETRIC_TEMPLATE",
+            )
+        return ns, [round(x / norm, 6) for x in floats]
 
     @staticmethod
     def _infer_batch_spec(
@@ -233,7 +303,9 @@ class SyncService:
     ) -> Cohort:
         parsed_roll = parse_kucet_roll(roll_number)
         # Non-global roles must stay strictly inside their assigned department.
-        is_global = user.role in (UserRole.SUPER_ADMIN, UserRole.DEVELOPER)
+        is_global = user.role == UserRole.SUPER_ADMIN or (
+            user.role == UserRole.DEVELOPER and settings.ENVIRONMENT not in ("production", "staging")
+        )
         if not is_global:
             if not user.department_id:
                 raise PermissionDeniedError(
@@ -327,7 +399,9 @@ class SyncService:
 
     @staticmethod
     def _enforce_student_scope(db: Session, student: Student, user: User) -> None:
-        if user.role in (UserRole.SUPER_ADMIN, UserRole.DEVELOPER):
+        if user.role == UserRole.SUPER_ADMIN or (
+            user.role == UserRole.DEVELOPER and settings.ENVIRONMENT not in ("production", "staging")
+        ):
             return
         cohort = db.get(Cohort, student.cohort_id)
         if not cohort or not user.department_id or cohort.department_id != user.department_id:
@@ -370,7 +444,7 @@ class SyncService:
         applied_op_ids: List[str] = []
         skipped_op_ids: List[str] = []
         newly_uploaded_urls: List[str] = []
-        old_urls_to_delete: List[str] = []
+        queued_deletion_ids: List[str] = []
         touched_student_ids: List[str] = []
         now = _utc_now()
 
@@ -384,7 +458,7 @@ class SyncService:
                 applied_op_ids=applied_op_ids,
                 skipped_op_ids=skipped_op_ids,
                 newly_uploaded_urls=newly_uploaded_urls,
-                old_urls_to_delete=old_urls_to_delete,
+                queued_deletion_ids=queued_deletion_ids,
                 touched_student_ids=touched_student_ids,
             )
 
@@ -413,11 +487,12 @@ class SyncService:
                     pass
             raise
 
-        for stale_url in old_urls_to_delete:
-            try:
-                CloudinaryStorageService.delete_image(stale_url)
-            except Exception:
-                pass
+        if queued_deletion_ids:
+            GovernanceService.process_pending_biometric_deletions(
+                db,
+                limit=len(queued_deletion_ids),
+                record_ids=queued_deletion_ids,
+            )
         # Cursor contract (pull/status/push agree): the cursor is the greatest
         # Student.updated_at actually returned/touched, NEVER wall-clock now.
         # Returning `now` lets a row that commits mid-request with an earlier
@@ -446,9 +521,11 @@ class SyncService:
         applied_op_ids: List[str],
         skipped_op_ids: List[str],
         newly_uploaded_urls: List[str],
-        old_urls_to_delete: List[str],
+        queued_deletion_ids: List[str],
         touched_student_ids: Optional[List[str]] = None,
     ) -> None:
+        consented_ids = set(db.scalars(consenting_students()).all())
+
         for op in ops:
             if not isinstance(op, dict):
                 continue
@@ -461,6 +538,7 @@ class SyncService:
                 continue
 
             if action == "DELETE":
+                SyncService._ensure_enrollment_officer(user, "student withdrawal and biometric deletion")
                 sid = str(op.get("student_id") or "").strip()
                 student = None
                 if sid:
@@ -482,9 +560,12 @@ class SyncService:
                     select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == student.roll_number)
                 ).all():
                     sub.status = EnrollmentSubmissionStatus.WITHDRAWN
-                    if sub.photo_storage_path and sub.photo_storage_path != "[DELETED]":
-                        old_urls_to_delete.append(sub.photo_storage_path)
-                        sub.photo_storage_path = "[DELETED]"
+                    if sub.photo_storage_path and not _is_purged_marker(sub.photo_storage_path):
+                        GovernanceService.queue_portrait_deletion(db, sub, student, user)
+                        if (sub.photo_storage_path or "").startswith("[PENDING_PURGE_"):
+                            queued_deletion_ids.append(
+                                sub.photo_storage_path.removeprefix("[PENDING_PURGE_").removesuffix("]")
+                            )
                 db.add(
                     AuditEvent(
                         session_id=None,
@@ -506,6 +587,15 @@ class SyncService:
             if not roll or not full_name:
                 skipped_op_ids.append(op_id)
                 continue
+
+            portrait_b64 = op.get("portrait_base64")
+            explicit_photo = op.get("explicit_photo_upload") is True
+            has_portrait_payload = isinstance(portrait_b64, str) and bool(portrait_b64.strip())
+            explicit_clear = op.get("clear_portrait") is True and not has_portrait_payload
+            raw_embeddings = op.get("embeddings")
+            has_embeddings_payload = isinstance(raw_embeddings, dict) and bool(raw_embeddings)
+            if has_portrait_payload or explicit_photo or explicit_clear or has_embeddings_payload:
+                SyncService._ensure_enrollment_officer(user, "biometric portrait or template sync")
 
             dept_code = str(op.get("department") or "").strip()
             academic_year = str(op.get("academic_year") or "").strip()
@@ -537,7 +627,7 @@ class SyncService:
                 existing_cohort = db.get(Cohort, student.cohort_id) if student.cohort_id else None
                 existing_dept = existing_cohort.department.code if existing_cohort and existing_cohort.department else "ALL"
                 parsed_roll = parse_kucet_roll(roll)
-                inferred_dept = parsed_roll[3] if (parsed_roll is not None and user.role in (UserRole.SUPER_ADMIN, UserRole.DEVELOPER)) else None
+                inferred_dept = parsed_roll[3] if (parsed_roll is not None and user.role == UserRole.SUPER_ADMIN) else None
                 eff_dept = dept_code if (dept_code and dept_code.upper() != "ALL") else (inferred_dept or existing_dept)
                 if (
                     (dept_code and dept_code.upper() != "ALL")
@@ -574,10 +664,7 @@ class SyncService:
                 db.add(student)
                 db.flush()
 
-            portrait_b64 = op.get("portrait_base64")
-            explicit_photo = op.get("explicit_photo_upload") is True
-            has_portrait_payload = isinstance(portrait_b64, str) and bool(portrait_b64.strip())
-            explicit_clear = op.get("clear_portrait") is True and not has_portrait_payload
+            has_valid_consent = student.id in consented_ids
             portrait_rejected_by_tombstone = False
             uploaded_clean_jpg: Optional[bytes] = None
             if has_portrait_payload:
@@ -622,15 +709,31 @@ class SyncService:
                                 )
                                 if storage_url and storage_url.startswith("http"):
                                     newly_uploaded_urls.append(storage_url)
+                            target_status = (
+                                EnrollmentSubmissionStatus.APPROVED
+                                if has_valid_consent
+                                else EnrollmentSubmissionStatus.PENDING_REVIEW
+                            )
                             if sub:
                                 old_path = sub.photo_storage_path
                                 sub.full_name = full_name
                                 sub.photo_storage_path = storage_url
                                 sub.photo_sha256 = photo_sha
                                 sub.photo_mime = "image/jpeg"
-                                sub.status = EnrollmentSubmissionStatus.APPROVED
-                                if not already_stored_remote and old_path and old_path != storage_url and old_path != "[DELETED]":
-                                    old_urls_to_delete.append(old_path)
+                                sub.status = target_status
+                                sub.consent_acknowledged = has_valid_consent
+                                if not already_stored_remote and old_path and old_path != storage_url and not _is_purged_marker(old_path):
+                                    rep_rec = BiometricDeletionRecord(
+                                        student_id=student.id,
+                                        roll_number=student.roll_number,
+                                        target_type="ENROLLMENT_PORTRAIT_REPLACED",
+                                        target_id=sub.id,
+                                        storage_path=old_path,
+                                        requested_by_user_id=user.id,
+                                    )
+                                    db.add(rep_rec)
+                                    db.flush([rep_rec])
+                                    queued_deletion_ids.append(rep_rec.id)
                             else:
                                 cohort = db.get(Cohort, student.cohort_id)
                                 dept = db.get(Department, cohort.department_id) if cohort else None
@@ -646,9 +749,9 @@ class SyncService:
                                         photo_storage_path=storage_url,
                                         photo_sha256=photo_sha,
                                         photo_mime="image/jpeg",
-                                        status=EnrollmentSubmissionStatus.APPROVED,
-                                        consent_acknowledged=True,
-                                        consent_revision=1,
+                                        status=target_status,
+                                        consent_acknowledged=has_valid_consent,
+                                        consent_revision=1 if has_valid_consent else 0,
                                     )
                                 )
                                 db.flush()
@@ -659,17 +762,21 @@ class SyncService:
                 for sub in db.scalars(
                     select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == roll)
                 ).all():
-                    if sub.photo_storage_path and sub.photo_storage_path != "[DELETED]":
-                        old_urls_to_delete.append(sub.photo_storage_path)
-                    sub.photo_storage_path = "[DELETED]"
+                    if sub.photo_storage_path and not _is_purged_marker(sub.photo_storage_path):
+                        GovernanceService.queue_portrait_deletion(db, sub, student, user)
+                        if (sub.photo_storage_path or "").startswith("[PENDING_PURGE_"):
+                            queued_deletion_ids.append(
+                                sub.photo_storage_path.removeprefix("[PENDING_PURGE_").removesuffix("]")
+                            )
                     sub.status = EnrollmentSubmissionStatus.RECAPTURE_REQUIRED
                 for prof in db.scalars(
                     select(EnrollmentProfile).where(EnrollmentProfile.student_id == student.id)
                 ).all():
                     prof.is_active = False
 
-            embeddings = dict(op.get("embeddings")) if isinstance(op.get("embeddings"), dict) else {}
-            if explicit_photo and uploaded_clean_jpg is not None and not portrait_rejected_by_tombstone and not explicit_clear:
+            embeddings = dict(raw_embeddings) if isinstance(raw_embeddings, dict) else {}
+            server_computed_hashes: Dict[str, str] = {}
+            if explicit_photo and uploaded_clean_jpg is not None and has_valid_consent and not portrait_rejected_by_tombstone and not explicit_clear:
                 if "mobilefacenet_512d_v1" not in embeddings or "sface_128d_v1" not in embeddings:
                     try:
                         import cv2
@@ -688,27 +795,29 @@ class SyncService:
                             scrfd = SCRFD500MDetector()
                             boxes, _, kpss, _ = scrfd.detect(cv_clean, target_size=640, score_thresh=0.25)
                             if len(boxes) > 0 and len(kpss) > 0:
-                                arc_vec = ArcFaceMobileNetRecognizer().align_and_extract(cv_clean, kpss[0]).tolist()
+                                arc_rec = ArcFaceMobileNetRecognizer()
+                                arc_vec = arc_rec.align_and_extract(cv_clean, kpss[0]).tolist()
                                 if arc_vec:
                                     embeddings["mobilefacenet_512d_v1"] = [round(float(x), 6) for x in arc_vec]
+                                    server_computed_hashes["mobilefacenet_512d_v1"] = arc_rec.MODEL_HASH
                         if "sface_128d_v1" not in embeddings:
                             rec = RecognizerAdapter(strict_mode=False)
                             dets = DetectorAdapter(strict_mode=True).detect_faces(pil_clean)
                             if dets and getattr(dets[0], "raw_face", None) is not None:
                                 sf_vec = rec.align_and_compute_embedding(cv_clean, dets[0].raw_face).vector
                             else:
-                                cw, ch = pil_clean.size
                                 sf_vec = rec.compute_embedding(Preprocessor.extract_face_crop(pil_clean, (0.0, 0.0, 1.0, 1.0), margin=0.05)).vector
                             if sf_vec:
                                 embeddings["sface_128d_v1"] = [round(float(x), 6) for x in sf_vec]
+                                server_computed_hashes["sface_128d_v1"] = rec.model_hash
                     except Exception:
                         pass
 
-            if not portrait_rejected_by_tombstone and not explicit_clear and embeddings:
-                for ns, vec in embeddings.items():
-                    if not isinstance(ns, str) or not isinstance(vec, list) or not vec:
-                        continue
-                    floats = [float(x) for x in vec]
+            if has_valid_consent and not portrait_rejected_by_tombstone and not explicit_clear and embeddings:
+                for raw_ns, raw_vec in embeddings.items():
+                    ns, floats = SyncService._validate_sync_embedding(raw_ns, raw_vec)
+                    is_server_verified = ns in server_computed_hashes
+                    artifact_id = server_computed_hashes[ns] if is_server_verified else f"unverified-sync-{ns}"
                     existing_prof = db.scalar(
                         select(EnrollmentProfile).where(
                             EnrollmentProfile.student_id == student.id,
@@ -718,20 +827,22 @@ class SyncService:
                     if existing_prof:
                         existing_prof.vector_data = floats
                         existing_prof.embedding_dimension = len(floats)
-                        existing_prof.is_active = True
+                        existing_prof.model_artifact_id = artifact_id
+                        existing_prof.provenance_verified = is_server_verified
+                        existing_prof.is_active = is_server_verified
                         existing_prof.profile_version += 1
                     else:
                         db.add(
                             EnrollmentProfile(
                                 id=str(uuid.uuid4()),
                                 student_id=student.id,
-                                model_artifact_id=f"mobile-sync-{ns}",
+                                model_artifact_id=artifact_id,
                                 embedding_namespace=ns,
                                 embedding_dimension=len(floats),
-                                provenance_verified=True,
+                                provenance_verified=is_server_verified,
                                 vector_data=floats,
                                 profile_version=1,
-                                is_active=True,
+                                is_active=is_server_verified,
                             )
                         )
 
@@ -758,9 +869,16 @@ class SyncService:
         client_point_b64: str,
         since_cursor: Optional[str],
         metadata_only: bool = False,
+        limit: int = 200,
     ) -> EncryptedEnvelope:
         SyncService._ensure_staff_actor(user)
+        if user.role == UserRole.DEVELOPER and not metadata_only:
+            raise PermissionDeniedError(
+                message="Developer accounts are restricted to metadata_only directory pulls.",
+                reason_code="SYNC_BIOMETRIC_EXPORT_DENIED",
+            )
         now = _utc_now()
+        bounded_limit = max(1, min(int(limit), _MAX_PULL_LIMIT))
 
         stmt = (
             select(Student)
@@ -778,18 +896,17 @@ class SyncService:
             parsed_since = datetime.fromisoformat(since_cursor.strip().replace("Z", "+00:00"))
             stmt = stmt.where(Student.updated_at > parsed_since)
 
-        students = list(db.scalars(stmt).all())
+        fetched = list(db.scalars(stmt.limit(bounded_limit + 1)).all())
+        has_more = len(fetched) > bounded_limit
+        students = fetched[:bounded_limit]
         rolls = [s.roll_number for s in students]
         student_ids = [s.id for s in students]
         subs_by_roll: Dict[str, EnrollmentSubmission] = {}
-        consent_by_sid: Dict[str, bool] = {}
+        consented_ids: set[str] = set()
         if student_ids:
-            for cons in db.scalars(
-                select(BiometricConsentRevision)
-                .where(BiometricConsentRevision.student_id.in_(student_ids))
-                .order_by(BiometricConsentRevision.revision.asc())
-            ).all():
-                consent_by_sid[cons.student_id] = bool(cons.granted)
+            consented_ids = set(
+                db.scalars(select(Student.id).where(Student.id.in_(student_ids), Student.id.in_(consenting_students()))).all()
+            )
         if rolls:
             for sub in db.scalars(
                 select(EnrollmentSubmission)
@@ -803,7 +920,7 @@ class SyncService:
             for s in students:
                 if not s.is_active or s.lifecycle_status == StudentLifecycleStatus.WITHDRAWN:
                     continue
-                if consent_by_sid.get(s.id) is False:
+                if s.id not in consented_ids:
                     continue
                 sub = subs_by_roll.get(s.roll_number)
                 if sub and sub.status == EnrollmentSubmissionStatus.APPROVED:
@@ -843,16 +960,16 @@ class SyncService:
 
             dept_code = s.cohort.department.code if s.cohort and s.cohort.department else "ALL"
             ay_name = s.cohort.name if s.cohort else "ALL"
-            consent_withdrawn = consent_by_sid.get(s.id) is False
+            has_valid_consent = s.id in consented_ids
             emb_map: Dict[str, List[float]] = {}
-            if not metadata_only and not consent_withdrawn:
+            if not metadata_only and has_valid_consent:
                 for p in s.profiles:
-                    if p.is_active and p.vector_data:
+                    if p.is_active and p.provenance_verified and p.vector_data:
                         emb_map[p.embedding_namespace] = p.vector_data
 
-            portrait_b64: Optional[str] = None if (metadata_only or consent_withdrawn) else portraits_by_roll.get(s.roll_number)
-            portrait_deleted = consent_withdrawn
-            portrait_fetch_failed = (not consent_withdrawn) and (s.roll_number in failed_fetch_rolls)
+            portrait_b64: Optional[str] = None if (metadata_only or not has_valid_consent) else portraits_by_roll.get(s.roll_number)
+            portrait_deleted = not has_valid_consent
+            portrait_fetch_failed = has_valid_consent and (s.roll_number in failed_fetch_rolls)
             sub = subs_by_roll.get(s.roll_number)
             if sub:
                 raw_path = (sub.photo_storage_path or "").strip()
@@ -896,6 +1013,7 @@ class SyncService:
         bundle_bytes = json.dumps(
             {
                 "server_cursor": server_cursor,
+                "has_more": has_more,
                 "upserts": upserts,
                 "deletes": deletes,
             },

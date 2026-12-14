@@ -37,7 +37,7 @@ def get_sync_public_key(
     correlation_id: str = Depends(get_correlation_id),
 ):
     """Returns the server's EC P-256 public key descriptor for ECDH-HKDF-AES256GCM sync."""
-    _ = current_user
+    SyncService._ensure_staff_actor(current_user)
     desc = SyncCryptoAuthority.get_public_key_descriptor()
     return ResponseEnvelope(
         data=SyncKeyResponse(
@@ -109,6 +109,7 @@ def pull_encrypted_student_deltas(
             client_point_b64=payload.client_point_b64,
             since_cursor=payload.since_cursor,
             metadata_only=payload.metadata_only,
+            limit=payload.limit,
         )
         return ResponseEnvelope(
             data=EncryptedEnvelopePayload(

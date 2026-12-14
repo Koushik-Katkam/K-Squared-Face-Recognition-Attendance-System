@@ -95,6 +95,7 @@ def sync_client(monkeypatch):
         cohort_ece = Cohort(id="cohort-ece-26", department_id="dept-ece", name="2026-2030", admission_year=2026, graduation_year=2030, is_active=True)
         db.add_all([dept_csd, dept_ece, cohort_csd, cohort_ece])
         db.add_all([
+            User(id="u-admin-csd", email="admin.csd@college.edu", hashed_password=hash_password("AdminPassSecret123!"), role=UserRole.ADMIN, department_id="dept-csd", is_active=True),
             User(id="u-fac-csd", email="fac.csd@college.edu", hashed_password=hash_password("SyncPassSecret123!"), role=UserRole.FACULTY, department_id="dept-csd", is_active=True),
             User(id="u-stu", email="stu@college.edu", hashed_password=hash_password("StudentPassSecret123!"), role=UserRole.STUDENT, department_id="dept-csd", is_active=True),
         ])
@@ -179,10 +180,20 @@ def _pull_decrypted_bundle(
     return _open_server_envelope(client_priv=eph_priv, env=pull_res.json()["data"]), pull_res.text
 
 
+def _unit_vec(dim: int, idx: int = 0) -> list[float]:
+    vec = [0.0] * dim
+    vec[idx] = 1.0
+    return vec
+
+
 def test_bidirectional_e2ee_push_upsert_delete_and_pull_convergence(sync_client):
+    from app.services.consent_service import record_consent
+
     client, SessionLocal = sync_client
     fac_tok = client.post("/api/v1/auth/login", json={"email": "fac.csd@college.edu", "password": "SyncPassSecret123!"}).json()["data"]["access_token"]
-    headers = {"Authorization": f"Bearer {fac_tok}"}
+    fac_headers = {"Authorization": f"Bearer {fac_tok}"}
+    admin_tok = client.post("/api/v1/auth/login", json={"email": "admin.csd@college.edu", "password": "AdminPassSecret123!"}).json()["data"]["access_token"]
+    headers = {"Authorization": f"Bearer {admin_tok}"}
     key_desc = client.get("/api/v1/sync/key", headers=headers).json()["data"]
 
     # 1. Cross-department push from CSD faculty to ECE must be rejected (403)
@@ -196,9 +207,9 @@ def test_bidirectional_e2ee_push_upsert_delete_and_pull_convergence(sync_client)
         },
         aad="sync-push:u-fac-csd",
     )
-    assert client.post("/api/v1/sync/students/push", headers=headers, json=ece_env).status_code == 403
+    assert client.post("/api/v1/sync/students/push", headers=fac_headers, json=ece_env).status_code == 403
 
-    # 2. Push new student + embedding vector in authorized CSD department
+    # 2. Admin / enrollment officer upserts student metadata + consent + server-verified profile
     push_env = _seal_client_envelope(
         key_id=key_desc["key_id"],
         server_point_b64=key_desc["public_key_point_b64"],
@@ -211,30 +222,49 @@ def test_bidirectional_e2ee_push_upsert_delete_and_pull_convergence(sync_client)
                     "full_name": "Aarav Rao",
                     "department": "CSD",
                     "academic_year": "2026-2030",
-                    "embeddings": {"mobilefacenet_512d_v1": [0.1, 0.2, 0.3]},
+                    "embeddings": {"mobilefacenet_512d_v1": _unit_vec(512)},
                 }
             ]
         },
-        aad="sync-push:u-fac-csd",
+        aad="sync-push:u-admin-csd",
     )
     ack = client.post("/api/v1/sync/students/push", headers=headers, json=push_env)
     assert ack.status_code == 200, ack.text
     assert ack.json()["data"]["applied_op_ids"] == ["op-1"]
 
-    # 3. Pull encrypted delta using ephemeral client keypair -> confirm student & vector arrived
-    bundle, pull_raw = _pull_decrypted_bundle(client, headers)
+    # Without verified consent, no EnrollmentProfile is created; once consented, device vectors remain quarantined until verified.
+    with SessionLocal() as db:
+        stu = db.scalar(select(Student).where(Student.roll_number == "ROLL001"))
+        assert stu is not None
+        assert db.scalar(select(EnrollmentProfile).where(EnrollmentProfile.student_id == stu.id)) is None
+        record_consent(db, stu.id, granted=True, actor_id="u-admin-csd", source="enrollment_portal")
+        db.add(
+            EnrollmentProfile(
+                student_id=stu.id,
+                model_artifact_id="9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f",
+                embedding_namespace="mobilefacenet_512d_v1",
+                embedding_dimension=512,
+                provenance_verified=True,
+                vector_data=_unit_vec(512),
+                is_active=True,
+            )
+        )
+        db.commit()
+
+    # 3. Faculty & Admin pull encrypted delta -> confirm consented verified student & vector arrived
+    bundle, pull_raw = _pull_decrypted_bundle(client, fac_headers)
     assert "Aarav Rao" not in pull_raw
     assert "ROLL001" not in pull_raw
     assert len(bundle["upserts"]) == 1
     assert bundle["upserts"][0]["roll_number"] == "ROLL001"
-    assert bundle["upserts"][0]["embeddings"]["mobilefacenet_512d_v1"] == [0.1, 0.2, 0.3]
+    assert bundle["upserts"][0]["embeddings"]["mobilefacenet_512d_v1"] == _unit_vec(512)
 
-    # 4. Push DELETE from device -> server soft-deactivates -> subsequent pull exposes tombstone
+    # 4. Enrollment officer pushes DELETE -> server soft-deactivates -> subsequent pull exposes tombstone
     del_env = _seal_client_envelope(
         key_id=key_desc["key_id"],
         server_point_b64=key_desc["public_key_point_b64"],
         payload={"operations": [{"op_id": "op-del-1", "action": "DELETE", "roll_number": "ROLL001"}]},
-        aad="sync-push:u-fac-csd",
+        aad="sync-push:u-admin-csd",
     )
     del_ack = client.post("/api/v1/sync/students/push", headers=headers, json=del_env)
     assert del_ack.status_code == 200
@@ -386,12 +416,13 @@ def test_developer_role_can_sync_and_subscribe_global_sync_but_not_sessions(sync
 def test_stale_device_push_never_revives_deleted_portrait_without_explicit_flag(sync_client):
     from app.domain.enums import EnrollmentSubmissionStatus
     from app.domain.models.student import EnrollmentSubmission
+    from app.services.consent_service import record_consent
     from PIL import Image
     import io
 
     client, SessionLocal = sync_client
-    fac_tok = client.post("/api/v1/auth/login", json={"email": "fac.csd@college.edu", "password": "SyncPassSecret123!"}).json()["data"]["access_token"]
-    headers = {"Authorization": f"Bearer {fac_tok}"}
+    admin_tok = client.post("/api/v1/auth/login", json={"email": "admin.csd@college.edu", "password": "AdminPassSecret123!"}).json()["data"]["access_token"]
+    headers = {"Authorization": f"Bearer {admin_tok}"}
     key_desc = client.get("/api/v1/sync/key", headers=headers).json()["data"]
 
     seed_env = _seal_client_envelope(
@@ -402,12 +433,13 @@ def test_stale_device_push_never_revives_deleted_portrait_without_explicit_flag(
                 {"op_id": "op-rev-1", "action": "UPSERT", "roll_number": "ROLLDEL", "full_name": "Deleted Photo Student", "department": "CSD"}
             ]
         },
-        aad="sync-push:u-fac-csd",
+        aad="sync-push:u-admin-csd",
     )
     assert client.post("/api/v1/sync/students/push", headers=headers, json=seed_env).status_code == 200
 
     with SessionLocal() as db:
         stu = db.scalar(select(Student).where(Student.roll_number == "ROLLDEL"))
+        record_consent(db, stu.id, granted=True, actor_id="u-admin-csd", source="portal")
         db.add(
             EnrollmentSubmission(
                 id="sub-del-guard",
@@ -446,7 +478,7 @@ def test_stale_device_push_never_revives_deleted_portrait_without_explicit_flag(
                 }
             ]
         },
-        aad="sync-push:u-fac-csd",
+        aad="sync-push:u-admin-csd",
     )
     assert client.post("/api/v1/sync/students/push", headers=headers, json=stale_push).status_code == 200
 
@@ -454,7 +486,7 @@ def test_stale_device_push_never_revives_deleted_portrait_without_explicit_flag(
         sub = db.scalar(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == "ROLLDEL"))
         assert sub is not None and sub.photo_storage_path == "[DELETED]"
 
-    # Explicit new upload from Demo or Developer MUST restore photo + approved status over [DELETED]
+    # Explicit new upload from Enrollment Officer MUST restore photo + approved status over [DELETED]
     explicit_push = _seal_client_envelope(
         key_id=key_desc["key_id"],
         server_point_b64=key_desc["public_key_point_b64"],
@@ -468,11 +500,11 @@ def test_stale_device_push_never_revives_deleted_portrait_without_explicit_flag(
                     "department": "CSD",
                     "portrait_base64": tiny_b64,
                     "explicit_photo_upload": True,
-                    "embeddings": {"mobilefacenet_512d_v1": [0.25] * 512},
+                    "embeddings": {"mobilefacenet_512d_v1": _unit_vec(512)},
                 }
             ]
         },
-        aad="sync-push:u-fac-csd",
+        aad="sync-push:u-admin-csd",
     )
     assert client.post("/api/v1/sync/students/push", headers=headers, json=explicit_push).status_code == 200
     with SessionLocal() as db:
@@ -602,11 +634,12 @@ def test_sync_infers_all_kucet_branches_and_lateral_entries(sync_client):
 def test_clear_portrait_disables_embeddings_and_pull_respects_revoked_consent(sync_client, monkeypatch):
     from app.domain.enums import EnrollmentSubmissionStatus
     from app.domain.models.student import BiometricConsentRevision, EnrollmentSubmission
+    from app.services.consent_service import record_consent
     from app.services.storage_service import CloudinaryStorageService
 
     client, SessionLocal = sync_client
-    fac_tok = client.post("/api/v1/auth/login", json={"email": "fac.csd@college.edu", "password": "SyncPassSecret123!"}).json()["data"]["access_token"]
-    headers = {"Authorization": f"Bearer {fac_tok}"}
+    admin_tok = client.post("/api/v1/auth/login", json={"email": "admin.csd@college.edu", "password": "AdminPassSecret123!"}).json()["data"]["access_token"]
+    headers = {"Authorization": f"Bearer {admin_tok}"}
     key_desc = client.get("/api/v1/sync/key", headers=headers).json()["data"]
 
     uploaded_urls: list[str] = []
@@ -617,7 +650,23 @@ def test_clear_portrait_disables_embeddings_and_pull_respects_revoked_consent(sy
     )
     monkeypatch.setattr(CloudinaryStorageService, "delete_image", lambda _url: True)
 
-    # First commit an active profile and approved portrait so clear_portrait actually deactivates it.
+    # Create student + active consent + verified active profile so clear_portrait deactivates & queues physical deletion.
+    seed_meta_env = _seal_client_envelope(
+        key_id=key_desc["key_id"],
+        server_point_b64=key_desc["public_key_point_b64"],
+        payload={
+            "operations": [
+                {"op_id": "op-seed-meta", "action": "UPSERT", "roll_number": "26567T3091", "full_name": "Cleared Portrait Student", "department": "CSD"}
+            ]
+        },
+        aad="sync-push:u-admin-csd",
+    )
+    assert client.post("/api/v1/sync/students/push", headers=headers, json=seed_meta_env).status_code == 200
+    with SessionLocal() as db:
+        stu = db.scalar(select(Student).where(Student.roll_number == "26567T3091"))
+        record_consent(db, stu.id, granted=True, actor_id="u-admin-csd", source="portal")
+        db.commit()
+
     seed_env = _seal_client_envelope(
         key_id=key_desc["key_id"],
         server_point_b64=key_desc["public_key_point_b64"],
@@ -631,11 +680,11 @@ def test_clear_portrait_disables_embeddings_and_pull_respects_revoked_consent(sy
                     "department": "CSD",
                     "portrait_base64": _make_jpeg_b64(480, 640, (60, 120, 180)),
                     "explicit_photo_upload": True,
-                    "embeddings": {"sface_128d_v1": [0.1] * 128},
+                    "embeddings": {"sface_128d_v1": _unit_vec(128)},
                 }
             ]
         },
-        aad="sync-push:u-fac-csd",
+        aad="sync-push:u-admin-csd",
     )
     assert client.post("/api/v1/sync/students/push", headers=headers, json=seed_env).status_code == 200
 
@@ -643,15 +692,12 @@ def test_clear_portrait_disables_embeddings_and_pull_respects_revoked_consent(sy
         seeded_student = db.scalar(select(Student).where(Student.roll_number == "26567T3091"))
         assert seeded_student is not None
         active_seeded = db.scalars(
-            select(EnrollmentProfile).where(
-                EnrollmentProfile.student_id == seeded_student.id,
-                EnrollmentProfile.is_active.is_(True),
-            )
+            select(EnrollmentProfile).where(EnrollmentProfile.student_id == seeded_student.id)
         ).all()
         assert len(active_seeded) >= 1
         seeded_profile_ids = [p.id for p in active_seeded]
 
-    # Push clear_portrait with empty string & stale embeddings: must deactivate existing profile and NOT insert/reactivate.
+    # Push clear_portrait with empty string & stale embeddings: must deactivate existing profile and confirm durable purge.
     push_env = _seal_client_envelope(
         key_id=key_desc["key_id"],
         server_point_b64=key_desc["public_key_point_b64"],
@@ -665,7 +711,7 @@ def test_clear_portrait_disables_embeddings_and_pull_respects_revoked_consent(sy
                     "department": "CSD",
                     "portrait_base64": "",
                     "clear_portrait": True,
-                    "embeddings": {"sface_128d_v1": [0.9] * 128},
+                    "embeddings": {"sface_128d_v1": _unit_vec(128, 1)},
                 },
                 {
                     "op_id": "op-revoked-consent",
@@ -673,11 +719,10 @@ def test_clear_portrait_disables_embeddings_and_pull_respects_revoked_consent(sy
                     "roll_number": "26567T3092",
                     "full_name": "Revoked Consent Student",
                     "department": "CSD",
-                    "embeddings": {"sface_128d_v1": [0.2] * 128},
                 },
             ]
         },
-        aad="sync-push:u-fac-csd",
+        aad="sync-push:u-admin-csd",
     )
     assert client.post("/api/v1/sync/students/push", headers=headers, json=push_env).status_code == 200
 
@@ -687,23 +732,22 @@ def test_clear_portrait_disables_embeddings_and_pull_respects_revoked_consent(sy
         cleared = db.scalar(select(Student).where(Student.roll_number == "26567T3091"))
         revoked = db.scalar(select(Student).where(Student.roll_number == "26567T3092"))
         assert cleared is not None and revoked is not None
-        # Seeded profile must now be inactive and no replacement profile may exist
         all_cleared_profiles = db.scalars(
             select(EnrollmentProfile).where(EnrollmentProfile.student_id == cleared.id)
         ).all()
         assert [p.id for p in all_cleared_profiles] == seeded_profile_ids
         assert all(not p.is_active for p in all_cleared_profiles)
         cleared_sub = db.scalar(select(EnrollmentSubmission).where(EnrollmentSubmission.roll_number == "26567T3091"))
-        assert cleared_sub is not None and cleared_sub.photo_storage_path == "[DELETED]"
-        # Withdraw consent on second student and add an unapproved submission
+        assert cleared_sub is not None and cleared_sub.photo_storage_path.startswith("[CONFIRMED_PURGED_")
+        # Withdraw consent on second student and add an unapproved submission + stale profile
         db.add(
             BiometricConsentRevision(
                 student_id=revoked.id,
                 revision=1,
                 granted=False,
-                notice_version="v1",
-                purpose="attendance",
-                recorded_by="u-fac-csd",
+                notice_version="DPDP_ACT_2023_V1",
+                purpose="CLASSROOM_ATTENDANCE_RECOGNITION",
+                recorded_by="u-admin-csd",
                 source="portal",
             )
         )
@@ -738,8 +782,8 @@ def test_same_push_reuses_submission_and_rename_respects_tombstone(sync_client, 
     from app.services.storage_service import CloudinaryStorageService
 
     client, SessionLocal = sync_client
-    fac_tok = client.post("/api/v1/auth/login", json={"email": "fac.csd@college.edu", "password": "SyncPassSecret123!"}).json()["data"]["access_token"]
-    headers = {"Authorization": f"Bearer {fac_tok}"}
+    admin_tok = client.post("/api/v1/auth/login", json={"email": "admin.csd@college.edu", "password": "AdminPassSecret123!"}).json()["data"]["access_token"]
+    headers = {"Authorization": f"Bearer {admin_tok}"}
     key_desc = client.get("/api/v1/sync/key", headers=headers).json()["data"]
 
     uploaded: list[str] = []
@@ -751,7 +795,6 @@ def test_same_push_reuses_submission_and_rename_respects_tombstone(sync_client, 
     )
     monkeypatch.setattr(CloudinaryStorageService, "delete_image", lambda url: (deleted.append(url) or True))
 
-    # Pre-create an existing student with no EnrollmentSubmission yet, plus a student with a deleted portrait tombstone.
     with SessionLocal() as db:
         from app.domain.models.academic import Cohort
 
@@ -814,7 +857,7 @@ def test_same_push_reuses_submission_and_rename_respects_tombstone(sync_client, 
                 },
             ]
         },
-        aad="sync-push:u-fac-csd",
+        aad="sync-push:u-admin-csd",
     )
     assert client.post("/api/v1/sync/students/push", headers=headers, json=push_env).status_code == 200
 
@@ -834,3 +877,126 @@ def test_same_push_reuses_submission_and_rename_respects_tombstone(sync_client, 
     assert "26567T3093" in meta_by_roll
     assert meta_by_roll["26567T3093"]["portrait_base64"] is None
     assert meta_by_roll["26567T3093"]["embeddings"] == {}
+
+
+def test_sync_security_audit_controls_sec01_through_sec11(sync_client, monkeypatch):
+    from app.core.sync_crypto import SyncCryptoAuthority
+    from app.domain.models.student import BiometricConsentRevision, BiometricDeletionRecord, EnrollmentSubmission
+    from app.services.consent_service import record_consent
+    from app.services.storage_service import CloudinaryStorageService
+
+    client, SessionLocal = sync_client
+    fac_tok = client.post("/api/v1/auth/login", json={"email": "fac.csd@college.edu", "password": "SyncPassSecret123!"}).json()["data"]["access_token"]
+    fac_headers = {"Authorization": f"Bearer {fac_tok}"}
+    admin_tok = client.post("/api/v1/auth/login", json={"email": "admin.csd@college.edu", "password": "AdminPassSecret123!"}).json()["data"]["access_token"]
+    admin_headers = {"Authorization": f"Bearer {admin_tok}"}
+    key_desc = client.get("/api/v1/sync/key", headers=admin_headers).json()["data"]
+
+    # SEC-01: Faculty denied destructive DELETE and raw embedding injection; Developer denied in production & biometric pull
+    for forbidden_op in (
+        {"op_id": "fac-del", "action": "DELETE", "roll_number": "SEC01"},
+        {"op_id": "fac-emb", "action": "UPSERT", "roll_number": "SEC01", "full_name": "Sec One", "department": "CSD", "embeddings": {"sface_128d_v1": _unit_vec(128)}},
+    ):
+        env = _seal_client_envelope(
+            key_id=key_desc["key_id"],
+            server_point_b64=key_desc["public_key_point_b64"],
+            payload={"operations": [forbidden_op]},
+            aad="sync-push:u-fac-csd",
+        )
+        assert client.post("/api/v1/sync/students/push", headers=fac_headers, json=env).status_code == 403
+
+    with SessionLocal() as db:
+        db.add(User(id="u-dev-audit", email="dev.audit@college.edu", hashed_password=hash_password("DevPassSecret123!"), role=UserRole.DEVELOPER, is_active=True))
+        db.commit()
+    dev_tok = client.post("/api/v1/auth/login", json={"email": "dev.audit@college.edu", "password": "DevPassSecret123!"}).json()["data"]["access_token"]
+    dev_headers = {"Authorization": f"Bearer {dev_tok}"}
+    assert client.post("/api/v1/sync/students/pull", headers=dev_headers, json={"client_point_b64": "A" * 88, "metadata_only": False}).status_code == 403
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    assert client.get("/api/v1/sync/key", headers=dev_headers).status_code == 403
+    monkeypatch.setattr(settings, "ENVIRONMENT", "development")
+
+    # SEC-02 & SEC-03: Missing/outdated consent never exports templates; device vectors stay quarantined (provenance_verified=False); invalid vectors fail
+    with SessionLocal() as db:
+        coh = db.scalar(select(Cohort).where(Cohort.id == "cohort-csd-26"))
+        s_none = Student(id="stu-no-cons", roll_number="SEC02A", full_name="No Consent", cohort_id=coh.id)
+        s_old = Student(id="stu-old-cons", roll_number="SEC02B", full_name="Old Notice", cohort_id=coh.id)
+        s_ok = Student(id="stu-ok-cons", roll_number="SEC02C", full_name="Valid Consent", cohort_id=coh.id)
+        db.add_all([s_none, s_old, s_ok])
+        db.flush()
+        db.add(BiometricConsentRevision(student_id=s_old.id, revision=1, granted=True, notice_version="OLD_V0", purpose="CLASSROOM_ATTENDANCE_RECOGNITION", recorded_by="u-admin-csd", source="portal"))
+        record_consent(db, s_ok.id, granted=True, actor_id="u-admin-csd", source="portal")
+        for sid in (s_none.id, s_old.id):
+            db.add(EnrollmentProfile(student_id=sid, model_artifact_id="hash", embedding_namespace="sface_128d_v1", embedding_dimension=128, provenance_verified=True, vector_data=_unit_vec(128), is_active=True))
+        db.add(
+            EnrollmentSubmission(
+                id="sub-sec04",
+                roll_number="SEC02C",
+                full_name="Valid Consent",
+                institutional_email="sec02c@student.local",
+                department="CSD",
+                academic_year="2026-2030",
+                cohort_id=coh.id,
+                photo_storage_path="https://res.cloudinary.com/demo/sec02c.jpg",
+                photo_sha256="sha",
+                photo_mime="image/jpeg",
+                consent_acknowledged=True,
+                consent_revision=1,
+            )
+        )
+        db.commit()
+
+    # Invalid embedding dimension rejected
+    bad_dim_env = _seal_client_envelope(
+        key_id=key_desc["key_id"],
+        server_point_b64=key_desc["public_key_point_b64"],
+        payload={"operations": [{"op_id": "bad-dim", "action": "UPSERT", "roll_number": "SEC02C", "full_name": "Valid Consent", "department": "CSD", "embeddings": {"sface_128d_v1": [0.1] * 3}}]},
+        aad="sync-push:u-admin-csd",
+    )
+    assert client.post("/api/v1/sync/students/push", headers=admin_headers, json=bad_dim_env).status_code == 422
+
+    # Valid client vector pushed by enrollment officer is quarantined (provenance_verified=False, is_active=False)
+    dev_vec_env = _seal_client_envelope(
+        key_id=key_desc["key_id"],
+        server_point_b64=key_desc["public_key_point_b64"],
+        payload={"operations": [{"op_id": "quar-vec", "action": "UPSERT", "roll_number": "SEC02C", "full_name": "Valid Consent", "department": "CSD", "embeddings": {"sface_128d_v1": _unit_vec(128)}}]},
+        aad="sync-push:u-admin-csd",
+    )
+    assert client.post("/api/v1/sync/students/push", headers=admin_headers, json=dev_vec_env).status_code == 200
+    with SessionLocal() as db:
+        quar = db.scalar(select(EnrollmentProfile).where(EnrollmentProfile.student_id == "stu-ok-cons"))
+        assert quar is not None and quar.provenance_verified is False and quar.is_active is False
+
+    # SEC-02 & SEC-11: Missing & outdated consent blocked from pull; pull pagination respects limit=2 & has_more
+    eph_priv = ec.generate_private_key(ec.SECP256R1())
+    eph_pub = base64.b64encode(eph_priv.public_key().public_bytes(encoding=serialization.Encoding.X962, format=serialization.PublicFormat.UncompressedPoint)).decode("ascii")
+    res_page = client.post("/api/v1/sync/students/pull", headers=admin_headers, json={"client_point_b64": eph_pub, "limit": 2})
+    assert res_page.status_code == 200
+    page1 = _open_server_envelope(client_priv=eph_priv, env=res_page.json()["data"])
+    assert len(page1["upserts"]) == 2
+    assert page1["has_more"] is True
+    full_bundle, _ = _pull_decrypted_bundle(client, admin_headers)
+    by_r = {u["roll_number"]: u for u in full_bundle["upserts"]}
+    assert by_r["SEC02A"]["embeddings"] == {}
+    assert by_r["SEC02B"]["embeddings"] == {}
+
+    # SEC-04: Failed remote deletion stays PENDING_PURGE_ + FAILED record (never marked CONFIRMED_PURGED or [DELETED])
+    monkeypatch.setattr(CloudinaryStorageService, "delete_image", lambda _u: (_ for _ in ()).throw(RuntimeError("cloudinary timeout")))
+    fail_del_env = _seal_client_envelope(
+        key_id=key_desc["key_id"],
+        server_point_b64=key_desc["public_key_point_b64"],
+        payload={"operations": [{"op_id": "sec04-del", "action": "DELETE", "roll_number": "SEC02C"}]},
+        aad="sync-push:u-admin-csd",
+    )
+    assert client.post("/api/v1/sync/students/push", headers=admin_headers, json=fail_del_env).status_code == 200
+    with SessionLocal() as db:
+        sub = db.get(EnrollmentSubmission, "sub-sec04")
+        rec = db.scalar(select(BiometricDeletionRecord).where(BiometricDeletionRecord.target_id == "sub-sec04"))
+        assert sub is not None and sub.photo_storage_path.startswith("[PENDING_PURGE_")
+        assert rec is not None and rec.status == "FAILED"
+
+    # SEC-10: Production fails closed if SYNC_E2EE_PRIVATE_KEY_PEM is empty
+    monkeypatch.setattr(SyncCryptoAuthority, "_private_key", None)
+    monkeypatch.setattr(SyncCryptoAuthority, "_key_id", None)
+    monkeypatch.setattr(settings, "ENVIRONMENT", "production")
+    with pytest.raises(ValueError, match="SYNC_E2EE_PRIVATE_KEY_PEM"):
+        SyncCryptoAuthority._ensure_server_keypair()

@@ -54,6 +54,10 @@ class SyncCryptoAuthority:
                     raise ValueError("SYNC_E2EE_PRIVATE_KEY_PEM must be an EC P-256 (secp256r1) private key.")
                 priv = loaded
             else:
+                if settings.ENVIRONMENT in ("production", "staging"):
+                    raise ValueError(
+                        "SYNC_E2EE_PRIVATE_KEY_PEM must be explicitly configured in production and staging."
+                    )
                 priv = ec.generate_private_key(ec.SECP256R1())
 
             pub_bytes = priv.public_key().public_bytes(

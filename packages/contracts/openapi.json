@@ -11474,6 +11474,14 @@
             "title": "Metadata Only",
             "description": "When true, omit portraits and embeddings for fast roll reconciliation.",
             "default": false
+          },
+          "limit": {
+            "type": "integer",
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "description": "Maximum number of student records per pull page.",
+            "default": 200
           }
         },
         "type": "object",

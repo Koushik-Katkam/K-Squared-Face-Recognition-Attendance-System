@@ -26,6 +26,7 @@ class EncryptedSyncPullRequest(BaseModel):
     client_point_b64: str = Field(..., min_length=32, max_length=256)
     since_cursor: Optional[str] = Field(None, max_length=64)
     metadata_only: bool = Field(False, description="When true, omit portraits and embeddings for fast roll reconciliation.")
+    limit: int = Field(200, ge=1, le=500, description="Maximum number of student records per pull page.")
 
 
 class EncryptedSyncPushAck(BaseModel):
