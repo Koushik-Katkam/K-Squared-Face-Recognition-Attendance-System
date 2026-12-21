@@ -33,6 +33,8 @@ class ExternalAuthException implements Exception {
 class ExternalAuthService {
   final http.Client _client;
   final GoogleSignIn Function(String? serverClientId)? _googleSignInFactory;
+  String? _initializedGoogleClientId;
+  bool _googleInitialized = false;
 
   ExternalAuthService({
     http.Client? client,
@@ -334,26 +336,38 @@ class ExternalAuthService {
     }
   }
 
+  Future<GoogleSignIn> _getInitializedGoogleSignIn(String? normalizedClientId) async {
+    final signIn = _googleSignInFactory != null
+        ? _googleSignInFactory(normalizedClientId)
+        : GoogleSignIn.instance;
+    if (!_googleInitialized || _initializedGoogleClientId != normalizedClientId) {
+      await signIn.initialize(serverClientId: normalizedClientId);
+      _googleInitialized = true;
+      _initializedGoogleClientId = normalizedClientId;
+    }
+    return signIn;
+  }
+
   /// Launches the native Google account chooser and returns a verified Google ID token.
   Future<String> signInWithGoogle({String? serverClientId}) async {
     final normalizedClientId =
         (serverClientId != null && serverClientId.trim().isNotEmpty) ? serverClientId.trim() : null;
-    final signIn = _googleSignInFactory != null
-        ? _googleSignInFactory(normalizedClientId)
-        : GoogleSignIn(
-            scopes: const ['email', 'profile'],
-            serverClientId: normalizedClientId,
-          );
+    final signIn = await _getInitializedGoogleSignIn(normalizedClientId);
     try {
       await signIn.signOut();
     } catch (_) {
       // Safe when no prior Google session is cached.
     }
-    final account = await signIn.signIn();
-    if (account == null) {
-      throw const ExternalAuthException('Google sign-in was cancelled.');
+    final GoogleSignInAccount account;
+    try {
+      account = await signIn.authenticate(scopeHint: const ['email', 'profile']);
+    } on GoogleSignInException catch (exc) {
+      if (exc.code == GoogleSignInExceptionCode.canceled) {
+        throw const ExternalAuthException('Google sign-in was cancelled.');
+      }
+      throw ExternalAuthException(exc.description ?? 'Google sign-in failed. Please try again.');
     }
-    final auth = await account.authentication;
+    final auth = account.authentication;
     final idToken = auth.idToken;
     if (idToken == null || idToken.isEmpty) {
       throw const ExternalAuthException(
@@ -366,9 +380,9 @@ class ExternalAuthService {
   /// Signs out any cached Google session so switching accounts works cleanly.
   Future<void> signOutGoogle({String? serverClientId}) async {
     try {
-      final signIn = _googleSignInFactory != null
-          ? _googleSignInFactory(serverClientId)
-          : GoogleSignIn(scopes: const ['email', 'profile'], serverClientId: serverClientId);
+      final normalizedClientId =
+          (serverClientId != null && serverClientId.trim().isNotEmpty) ? serverClientId.trim() : null;
+      final signIn = await _getInitializedGoogleSignIn(normalizedClientId);
       await signIn.signOut();
     } catch (_) {}
   }

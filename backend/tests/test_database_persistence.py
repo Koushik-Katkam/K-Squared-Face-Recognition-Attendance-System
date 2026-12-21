@@ -61,12 +61,28 @@ def test_sqlite_forbidden_in_staging_fail_closed():
 
 def test_postgresql_allowed_in_production():
     """Confirms valid PostgreSQL connection schemes are accepted in production."""
+    import base64
+
     prod_settings = Settings(
         ENVIRONMENT="production",
         DATABASE_URL="postgresql+psycopg2://user:password@pg-primary:5432/frs_k2",
         SECRET_KEY="a_valid_cryptographically_strong_production_secret_32_bytes_long",
+        AUTH_MFA_ENCRYPTION_KEY=base64.urlsafe_b64encode(b"m" * 32).decode("ascii"),
     )
     assert prod_settings.DATABASE_URL.startswith("postgresql+psycopg2://")
+    assert prod_settings.AUTH_REQUIRE_PRIVILEGED_MFA is True
+
+
+def test_production_requires_mfa_key_by_default():
+    """Production defaults AUTH_REQUIRE_PRIVILEGED_MFA=True and fails closed without MFA key."""
+    with pytest.raises(ValidationError) as exc_info:
+        Settings(
+            ENVIRONMENT="production",
+            DATABASE_URL="postgresql+psycopg2://user:password@pg-primary:5432/frs_k2",
+            SECRET_KEY="a_valid_cryptographically_strong_production_secret_32_bytes_long",
+            AUTH_MFA_ENCRYPTION_KEY="",
+        )
+    assert "AUTH_MFA_ENCRYPTION_KEY" in str(exc_info.value)
 
 
 def test_invalid_scheme_in_production_rejected():
@@ -95,9 +111,9 @@ def test_wildcard_allowed_hosts_forbidden_in_production():
 def test_sync_database_url_property_translation():
     """Ensures async URL schemes (e.g. asyncpg) are transparently translated for sync engines."""
     settings = Settings(
-        DATABASE_URL="postgresql+asyncpg://app_user:s3cr3t@dbhost:5432/frs_k2"
+        DATABASE_URL="postgresql+asyncpg://app_user:s3cr3t@dbhost:5432/frs_k2"  # secret-scan: ignore
     )
-    assert settings.sync_database_url == "postgresql+psycopg2://app_user:s3cr3t@dbhost:5432/frs_k2"
+    assert settings.sync_database_url == "postgresql+psycopg2://app_user:s3cr3t@dbhost:5432/frs_k2"  # secret-scan: ignore
 
     sqlite_async_settings = Settings(
         DATABASE_URL="sqlite+aiosqlite:///local.db"
@@ -111,7 +127,7 @@ def test_sync_database_url_property_translation():
 
 def test_mask_database_url_masks_password():
     """Ensures database passwords never appear in logs, traces, or metrics."""
-    raw_url = "postgresql+psycopg2://deploy_admin:super_secret_password_123@db.internal:5432/frs_prod"
+    raw_url = "postgresql+psycopg2://deploy_admin:super_secret_password_123@db.internal:5432/frs_prod"  # secret-scan: ignore
     masked = mask_database_url(raw_url)
     assert "super_secret_password_123" not in masked
     assert "deploy_admin:****@db.internal:5432/frs_prod" in masked

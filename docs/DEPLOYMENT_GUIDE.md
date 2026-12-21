@@ -66,7 +66,7 @@ SECRET_KEY=institutional_cryptographic_secret_minimum_32_chars
 RECEIPT_SIGNING_KEY=institutional_hmac_sha256_signing_key
 AUTH_REQUIRE_PRIVILEGED_MFA=true
 AUTH_MFA_ENCRYPTION_KEY=32_byte_urlsafe_base64_fernet_key
-CLASS_PACK_SIGNING_PRIVATE_KEY_PEM="-----BEGIN EC PRIVATE KEY-----..."
+CLASS_PACK_SIGNING_PRIVATE_KEY_PEM="<paste_ec_p256_private_key_pem_here>"
 
 # Institutional Attendance Policy & Kill Switches
 CAMPUS_TIMEZONE=Asia/Kolkata
