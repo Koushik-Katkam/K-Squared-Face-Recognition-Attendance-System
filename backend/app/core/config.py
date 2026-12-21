@@ -290,6 +290,8 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_boundaries(self):
         """Validate deployment security settings before starting the API."""
+        if self.ENVIRONMENT == "production" and "AUTH_REQUIRE_PRIVILEGED_MFA" not in self.model_fields_set:
+            self.AUTH_REQUIRE_PRIVILEGED_MFA = True
         mfa_key = self.AUTH_MFA_ENCRYPTION_KEY.get_secret_value()
         if mfa_key or self.AUTH_REQUIRE_PRIVILEGED_MFA:
             try:

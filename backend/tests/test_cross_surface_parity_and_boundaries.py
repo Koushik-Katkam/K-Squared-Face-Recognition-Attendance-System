@@ -283,7 +283,7 @@ def test_strict_local_storage_ignores_cloudinary_and_uses_opaque_portrait_keys(t
     monkeypatch.setattr(settings, "CLOUDINARY_CLOUD_NAME", None)
     monkeypatch.setattr(settings, "CLOUDINARY_API_KEY", None)
     monkeypatch.setattr(settings, "CLOUDINARY_API_SECRET", None)
-    monkeypatch.setattr(settings, "CLOUDINARY_URL", "cloudinary://key999:sec888@campuscloud")
+    monkeypatch.setattr(settings, "CLOUDINARY_URL", "cloudinary://key999:sec888@campuscloud")  # secret-scan: ignore
     assert settings.resolved_cloudinary_credentials() == ("campuscloud", "key999", "sec888")
 
 

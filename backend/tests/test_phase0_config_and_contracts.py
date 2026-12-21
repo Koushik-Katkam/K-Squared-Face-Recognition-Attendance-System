@@ -24,12 +24,16 @@ def test_production_and_staging_reject_insecure_secret_key():
 
 
 def test_production_scrubs_dev_hosts_and_origins():
+    import base64
+
     cfg = Settings(
         ENVIRONMENT="production",
         DATABASE_URL="postgresql://user:pass@db.example.com:5432/k2",
         SECRET_KEY="A" * 40,
+        AUTH_MFA_ENCRYPTION_KEY=base64.urlsafe_b64encode(b"m" * 32).decode("ascii"),
     )
     assert cfg.DEMO_ENABLED is False
+    assert cfg.AUTH_REQUIRE_PRIVILEGED_MFA is True
     assert all("localhost" not in o and "ngrok-free.dev" not in o for o in cfg.ALLOWED_ORIGINS)
     assert all("localhost" not in h and "ngrok-free.dev" not in h for h in cfg.ALLOWED_HOSTS)
 

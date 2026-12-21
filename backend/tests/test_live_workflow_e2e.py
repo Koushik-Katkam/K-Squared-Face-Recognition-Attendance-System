@@ -232,10 +232,16 @@ def test_complete_12_step_real_workflow():
             db.add(enr)
             db.commit()
 
-        # Create session with frozen roster
+        # Create session with frozen roster within the seeded offering's active term window
+        from app.domain.models.academic import FacultyAssignment
+        asg = db.query(FacultyAssignment).filter(
+            FacultyAssignment.offering_id == offering_id,
+            FacultyAssignment.is_active.is_(True),
+        ).first()
+        in_term_date = (asg.start_date if asg and asg.start_date else date(2026, 10, 15)).isoformat()
         session_create_res = client.post(
             "/api/v1/sessions",
-            json={"offering_id": offering_id, "planned_units": 2},
+            json={"offering_id": offering_id, "planned_units": 2, "session_date": in_term_date},
             headers=fac_headers,
         )
         assert session_create_res.status_code == 201, f"Session creation failed: {session_create_res.text}"
