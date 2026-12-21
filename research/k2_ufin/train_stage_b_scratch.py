@@ -334,22 +334,14 @@ def _compute_open_set_metrics(embeddings: np.ndarray, labels: np.ndarray) -> Dic
         return {"eer": None, "tar_at_far_1e2": None, "tar_at_far_1e3": None, "separation_margin": None, "calibrated_threshold": None}
 
     # Vectorized exact ROC sweep in O(P log P) so large validation splits finish in milliseconds.
-    order = np.argsort(scores, kind="mergesort")[::-1]
-    sorted_scores = scores[order]
-    sorted_same = same[order]
-    tp_cum = np.cumsum(sorted_same, dtype=np.float64)
-    fp_cum = np.cumsum(~sorted_same, dtype=np.float64)
-    distinct = np.r_[np.nonzero(np.diff(sorted_scores))[0], len(sorted_scores) - 1]
-    tars = tp_cum[distinct] / len(genuine)
-    fars = fp_cum[distinct] / len(impostor)
-    frrs = 1.0 - tars
-    eer_idx = int(np.argmin(np.abs(fars - frrs)))
-    best_eer = float((fars[eer_idx] + frrs[eer_idx]) / 2.0)
-    best_thresh = float(sorted_scores[distinct[eer_idx]])
-    tar_1e2 = float(tars[fars <= 1e-2].max()) if np.any(fars <= 1e-2) else 0.0
-    tar_1e3 = float(tars[fars <= 1e-3].max()) if np.any(fars <= 1e-3) else 0.0
-    far_1e2_idx = np.nonzero(fars <= 1e-2)[0]
-    thresh_1e2 = float(sorted_scores[distinct[far_1e2_idx[-1]]]) if len(far_1e2_idx) > 0 else best_thresh
+    from dataset_manifest import compute_roc_eer_tar
+
+    roc = compute_roc_eer_tar(scores, same)
+    best_eer = roc["eer"]
+    best_thresh = roc["eer_thresh"]
+    tar_1e2 = roc["tar_1e2"]
+    tar_1e3 = roc["tar_1e3"]
+    thresh_1e2 = roc["thresh_1e2"]
 
     # Open-set identification split (ISO/IEC 19795-1 style FPIR & FNIR) when >= 4 multi-sample classes exist.
     fpir_eer: Optional[float] = None

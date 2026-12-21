@@ -10,6 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import onnxruntime as ort
+from dataset_manifest import compute_roc_eer_tar, resolve_safe_path
 
 VALID_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 REFERENCE_5_PTS = np.array(
@@ -85,25 +86,14 @@ def _evaluate_pair_metrics(gallery_embs: np.ndarray, gallery_labels: np.ndarray,
     # Pairwise cross-split ROC/EER sweep
     scores = sim.reshape(-1)
     same = (probe_labels[:, None] == gallery_labels[None, :]).reshape(-1)
-    genuine = scores[same]
-    impostor = scores[~same]
-
-    order = np.argsort(scores, kind="mergesort")[::-1]
-    sorted_scores = scores[order]
-    sorted_same = same[order]
-    tp_cum = np.cumsum(sorted_same, dtype=np.float64)
-    fp_cum = np.cumsum(~sorted_same, dtype=np.float64)
-    distinct = np.r_[np.nonzero(np.diff(sorted_scores))[0], len(sorted_scores) - 1]
-    tars = tp_cum[distinct] / len(genuine)
-    fars = fp_cum[distinct] / len(impostor)
-    frrs = 1.0 - tars
-    eer_idx = int(np.argmin(np.abs(fars - frrs)))
-    eer = float((fars[eer_idx] + frrs[eer_idx]) / 2.0)
-    eer_thresh = float(sorted_scores[distinct[eer_idx]])
-    tar_1e2 = float(tars[fars <= 1e-2].max()) if np.any(fars <= 1e-2) else 0.0
-    tar_1e3 = float(tars[fars <= 1e-3].max()) if np.any(fars <= 1e-3) else 0.0
-    far_1e2_idx = np.nonzero(fars <= 1e-2)[0]
-    thresh_1e2 = float(sorted_scores[distinct[far_1e2_idx[-1]]]) if len(far_1e2_idx) > 0 else eer_thresh
+    roc = compute_roc_eer_tar(scores, same)
+    eer = roc["eer"]
+    eer_thresh = roc["eer_thresh"]
+    tar_1e2 = roc["tar_1e2"]
+    tar_1e3 = roc["tar_1e3"]
+    thresh_1e2 = roc["thresh_1e2"]
+    genuine_mean = roc["mean_genuine_sim"]
+    impostor_mean = roc["mean_impostor_sim"]
 
     # Open-set identification check (FPIR / FNIR) by treating tail 30% of sorted identities as unknown strangers.
     fpir_eer = None
@@ -145,9 +135,9 @@ def _evaluate_pair_metrics(gallery_embs: np.ndarray, gallery_labels: np.ndarray,
         "fnir_at_eer": fnir_eer,
         "fpir_at_far_1e2": fpir_1e2,
         "fnir_at_far_1e2": fnir_1e2,
-        "mean_genuine_sim": float(np.mean(genuine)),
-        "mean_impostor_sim": float(np.mean(impostor)),
-        "separation_margin": float(np.mean(genuine) - np.mean(impostor)),
+        "mean_genuine_sim": genuine_mean,
+        "mean_impostor_sim": impostor_mean,
+        "separation_margin": float(genuine_mean - impostor_mean),
         "calibrated_threshold": eer_thresh,
         "pairs_evaluated": len(scores),
     }
@@ -252,25 +242,31 @@ def main():
     parser.add_argument("--output-json", type=Path, default=None)
     args = parser.parse_args()
 
+    safe_yunet = resolve_safe_path(args.yunet, label="YuNet model")
+    safe_sface = resolve_safe_path(args.sface, label="SFace model")
+    safe_k2_ufin = resolve_safe_path(args.k2_ufin, label="K2-UFIN model")
+
     if args.holdout is not None:
-        splits = _load_holdout_folder(args.holdout, args.yunet)
-        dataset_label = f"Holdout ({args.holdout.name})"
+        safe_holdout = resolve_safe_path(args.holdout, label="holdout directory")
+        splits = _load_holdout_folder(safe_holdout, safe_yunet)
+        dataset_label = f"Holdout ({safe_holdout.name})"
     else:
-        splits = _load_icfd_detections(args.icfd, args.yunet)
+        safe_icfd = resolve_safe_path(args.icfd, label="ICFD dataset")
+        splits = _load_icfd_detections(safe_icfd, safe_yunet)
         dataset_label = "ICFD_Samples"
     print(f"{dataset_label} loaded: Gallery={len(splits['Gallery'])} | Probe={len(splits['Probe'])}")
 
     candidates = [
-        ("MobileFaceNet (w600k)", Path("backend/models/mobilefacenet_w600k.onnx"), "arcface_rgb"),
-        ("SFace (OpenCV Zoo)", args.sface, "sface_cv2"),
-        ("SFace (ORT RGB [0..255])", args.sface, "sface_ort_rgb"),
-        ("KUCET Finetuned SFace", Path("backend/models/kucet_frs_sface_finetuned.onnx"), "arcface_rgb"),
-        ("K2-UFIN Candidate", args.k2_ufin, "arcface_rgb"),
+        ("MobileFaceNet (w600k)", resolve_safe_path("backend/models/mobilefacenet_w600k.onnx", label="MobileFaceNet model"), "arcface_rgb"),
+        ("SFace (OpenCV Zoo)", safe_sface, "sface_cv2"),
+        ("SFace (ORT RGB [0..255])", safe_sface, "sface_ort_rgb"),
+        ("KUCET Finetuned SFace", resolve_safe_path("backend/models/kucet_frs_sface_finetuned.onnx", label="Finetuned SFace model"), "arcface_rgb"),
+        ("K2-UFIN Candidate", safe_k2_ufin, "arcface_rgb"),
     ]
     for spec in args.extra:
         if "=" in spec:
             lbl, raw_p = spec.split("=", 1)
-            candidates.append((lbl.strip(), Path(raw_p.strip()), "arcface_rgb"))
+            candidates.append((lbl.strip(), resolve_safe_path(raw_p.strip(), label="extra benchmark model"), "arcface_rgb"))
 
     results = []
     for name, path, mode in candidates:
@@ -279,7 +275,9 @@ def main():
     rendered = json.dumps(results, indent=2)
     print(rendered)
     if args.output_json is not None:
-        args.output_json.write_text(rendered, encoding="utf-8")
+        safe_out = resolve_safe_path(args.output_json, label="benchmark output JSON")
+        safe_out.parent.mkdir(parents=True, exist_ok=True)
+        safe_out.write_text(rendered, encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -4,16 +4,16 @@ Produces reproducible dataset manifests with file SHA-256 digests and 64-bit dHa
 perceptual hashes to detect cross-identity or train/val near-duplicate leaks before training.
 """
 
-from collections import defaultdict
-from datetime import datetime, timezone
 import hashlib
 import json
 import ntpath
 import os
-from pathlib import Path
 import re
 import tempfile
-from typing import Dict, List
+from collections import defaultdict
+from datetime import UTC, datetime
+from pathlib import Path
+
 from PIL import Image
 
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -119,17 +119,17 @@ def build_dataset_manifest(
     dataset_root: str | Path,
     near_dup_hamming_threshold: int = 4,
     output_manifest_path: str | Path | None = None,
-) -> Dict:
+) -> dict:
     root = resolve_safe_path(dataset_root, label="dataset path")
     if not root.is_dir():
         raise FileNotFoundError(f"Dataset root does not exist: {root}")
 
     valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-    records: List[Dict] = []
-    sha_seen: Dict[str, str] = {}
+    records: list[dict] = []
+    sha_seen: dict[str, str] = {}
     hash_index = NearDuplicateIndex(near_dup_hamming_threshold)
-    exact_duplicates: List[Dict] = []
-    near_duplicates: List[Dict] = []
+    exact_duplicates: list[dict] = []
+    near_duplicates: list[dict] = []
 
     identity_dirs = sorted(p for p in root.iterdir() if p.is_dir())
     for id_dir in identity_dirs:
@@ -166,7 +166,7 @@ def build_dataset_manifest(
 
     manifest = {
         "schema_version": "1.0.0",
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "dataset_root": str(root),
         "identity_count": len(identity_dirs),
         "image_count": len(records),
@@ -183,3 +183,33 @@ def build_dataset_manifest(
         out_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
     return manifest
+
+
+def compute_roc_eer_tar(scores, same) -> dict[str, float]:
+    """Compute vectorized EER, TAR@FAR=1%/0.1%, and operating thresholds from pairwise scores."""
+    import numpy as np
+
+    genuine = scores[same]
+    impostor = scores[~same]
+    order = np.argsort(scores, kind="mergesort")[::-1]
+    sorted_scores = scores[order]
+    sorted_same = same[order]
+    tp_cum = np.cumsum(sorted_same, dtype=np.float64)
+    fp_cum = np.cumsum(~sorted_same, dtype=np.float64)
+    distinct = np.r_[np.nonzero(np.diff(sorted_scores))[0], len(sorted_scores) - 1]
+    tars = tp_cum[distinct] / len(genuine)
+    fars = fp_cum[distinct] / len(impostor)
+    frrs = 1.0 - tars
+    eer_idx = int(np.argmin(np.abs(fars - frrs)))
+    eer_thresh = float(sorted_scores[distinct[eer_idx]])
+    far_1e2_idx = np.nonzero(fars <= 1e-2)[0]
+    thresh_1e2 = float(sorted_scores[distinct[far_1e2_idx[-1]]]) if len(far_1e2_idx) > 0 else eer_thresh
+    return {
+        "eer": float((fars[eer_idx] + frrs[eer_idx]) / 2.0),
+        "eer_thresh": eer_thresh,
+        "tar_1e2": float(tars[fars <= 1e-2].max()) if np.any(fars <= 1e-2) else 0.0,
+        "tar_1e3": float(tars[fars <= 1e-3].max()) if np.any(fars <= 1e-3) else 0.0,
+        "thresh_1e2": thresh_1e2,
+        "mean_genuine_sim": float(np.mean(genuine)),
+        "mean_impostor_sim": float(np.mean(impostor)),
+    }

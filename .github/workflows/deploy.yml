@@ -153,11 +153,12 @@ jobs:
             ghcr.io/${{ steps.image.outputs.owner }}/k-squared-admin-console:${{ env.RELEASE_SHA }}
 
   # ============================================================================
-  # 2. Build Android APK Release Artifact
+  # 2. Build Android APK Release Artifact (tags & manual dispatch only; fail-closed)
   # ============================================================================
   build-android:
     name: Build Android APK Release
     needs: release-gate
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -262,7 +263,11 @@ jobs:
       contents: read
       packages: read
     timeout-minutes: 15
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      needs.build-and-push-images.result == 'success' &&
+      (needs.build-android.result == 'success' || needs.build-android.result == 'skipped')
     steps:
       - name: Checkout Source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -303,17 +308,24 @@ jobs:
       - name: Log Deployment Pipeline Summary & Step Audit
         env:
           REPO_OWNER: ${{ github.repository_owner }}
+          ANDROID_RESULT: ${{ needs.build-android.result }}
           DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
           HOST_SSH_IP: ${{ secrets.HOST_SSH_IP }}
           HOST_SSH_KEY: ${{ secrets.HOST_SSH_KEY }}
         run: |
           echo "=== K² FRS CD Pipeline Execution Complete ==="
           echo "1. Container images pushed to ghcr.io/$REPO_OWNER"
-          echo "2. Android APK compiled and archived in GitHub Artifacts"
+          if [ "$ANDROID_RESULT" = "success" ]; then
+            echo "2. Android APK compiled and archived in GitHub Artifacts"
+            APK_SUMMARY="Android APK verified."
+          else
+            echo "2. Android APK: SKIPPED (result=$ANDROID_RESULT; built only on release tags or manual dispatch)."
+            APK_SUMMARY="Android APK build skipped (release tags or manual dispatch only)."
+          fi
           
           if [ -z "$DEPLOY_WEBHOOK_URL" ] && { [ -z "$HOST_SSH_IP" ] || [ -z "$HOST_SSH_KEY" ]; }; then
             echo "### ⚠️ Deployment Rollout: SKIPPED (Unconfigured Remote Target)" >> $GITHUB_STEP_SUMMARY
-            echo "Container images built and pushed to GHCR, and Android APK verified." >> $GITHUB_STEP_SUMMARY
+            echo "Container images built and pushed to GHCR. $APK_SUMMARY" >> $GITHUB_STEP_SUMMARY
             echo "However, neither DEPLOY_WEBHOOK_URL nor HOST_SSH_IP secrets exist in repository." >> $GITHUB_STEP_SUMMARY
             echo "No live server deployment was executed (NEW-05 disclosure compliant)." >> $GITHUB_STEP_SUMMARY
           else
