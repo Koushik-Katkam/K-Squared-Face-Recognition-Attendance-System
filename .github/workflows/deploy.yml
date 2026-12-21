@@ -264,7 +264,7 @@ jobs:
       packages: read
     timeout-minutes: 15
     if: >-
-      always() &&
+      !cancelled() &&
       github.ref == 'refs/heads/main' &&
       needs.build-and-push-images.result == 'success' &&
       (needs.build-android.result == 'success' || needs.build-android.result == 'skipped')
