@@ -1,0 +1,33 @@
+experiment_id: b3-identity-baseline
+status: proposed
+parent: run3-distilled-ep15
+hypothesis: >
+  Scaling rights-cleared identity diversity and testing teacher choice while keeping
+  the exact Stage B CNN architecture (4,618,947 params) will reduce unseen-identity
+  FNIR@1%FPIR below B1 (58.03% on Stage B eval cohort) with non-overlapping clustered 95% CIs.
+architecture: k2_ufin_stage_b_128d
+seed: 42
+seeds_planned: [42, 137, 2026]
+data_manifest_sha256: REQUIRED_BEFORE_TRAINING
+teacher_sha256: REQUIRED_IF_DISTILLING
+code_commit: REQUIRED_BEFORE_TRAINING
+label_masks: true
+parameter_budget: 4618947
+gpu_seconds_budget: PREDECLARE
+training:
+  epochs: 30
+  batch_size: 64
+  warmup_epochs: 10
+  optimizer: adamw
+  lr_schedule: cosine
+  distill_weight: 0.3
+  pad_weight: 0.0
+  quality_weight: 0.0
+primary_metrics:
+  - tar_at_far_0_001
+  - eer
+  - fpir_at_target
+  - fnir_at_fpir_0_01
+  - cpu_p95_ms
+sealed_evaluation: external_only
+promotion: human_review_required

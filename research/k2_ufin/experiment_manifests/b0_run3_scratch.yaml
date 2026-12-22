@@ -1,0 +1,27 @@
+experiment_id: b0-run3-scratch
+status: frozen_baseline
+parent: null
+hypothesis: Teacher-free custom Stage B CNN baseline trained with ArcFace angular margin.
+architecture: k2_ufin_stage_b_128d
+seed: 0
+seed_note: Exact historical seed must be recovered from original Kaggle notebook logs.
+data_manifest_sha256: PENDING_RECOVERY
+teacher_sha256: null
+code_commit: 1dfa2b316f41798a20c8a7be35d058c73c574730
+label_masks: true
+parameter_budget: 4618947
+gpu_seconds_budget: RECORDED_ON_TESLA_T4
+artifact_digests:
+  onnx_sha256: 05ce0aad3c4f65e7dba3d4b38cc80ea674ec73cb573b58e5a35c23ed539dae50
+  best_pt_sha256: 3b9a3448c1c38c94a84721d2d4cafef721a55356f946c64d46193ec6cb942567
+  final_pt_sha256: 603020bec8351e7b37b0afa2a914b1440000d4f8fc85393afc095f24b6c682c4
+annotation_coverage:
+  pad_labeled: 0
+  quality_labeled: 0
+primary_metrics:
+  - centroid_top1_acc
+  - eer
+  - tar_at_far_1e2
+  - tar_at_far_1e3
+sealed_evaluation: external_only
+promotion: frozen_research_only
