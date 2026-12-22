@@ -427,6 +427,7 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
 
     teacher_sess = None
     teacher_input_name = None
+    teacher_static_batch = None
     teacher_sha_verified = None
     if args.distill:
         if args.teacher_onnx is None or not args.teacher_sha256:
@@ -437,9 +438,24 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
         if not safe_teacher.is_file():
             raise FileNotFoundError(f"Teacher model not found: {safe_teacher}")
         teacher_sha_verified = _verify_sha256(safe_teacher, args.teacher_sha256)
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if device.type == "cuda" else ["CPUExecutionProvider"]
-        teacher_sess = ort.InferenceSession(str(safe_teacher), providers=providers)
-        teacher_input_name = teacher_sess.get_inputs()[0].name
+        avail = set(ort.get_available_providers())
+        providers = (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            if device.type == "cuda" and "CUDAExecutionProvider" in avail
+            else ["CPUExecutionProvider"]
+        )
+        so = ort.SessionOptions()
+        so.log_severity_level = 3  # Suppress benign SFace initializer-as-input warnings
+        teacher_sess = ort.InferenceSession(str(safe_teacher), so, providers=providers)
+        teacher_input = teacher_sess.get_inputs()[0]
+        teacher_input_name = teacher_input.name
+        batch_dim = teacher_input.shape[0] if teacher_input.shape else None
+        teacher_static_batch = int(batch_dim) if isinstance(batch_dim, int) and batch_dim > 0 else None
+        print(
+            f"Teacher loaded: providers={teacher_sess.get_providers()}, "
+            f"static_batch={teacher_static_batch or 'dynamic'}",
+            flush=True,
+        )
 
     sidecar = load_sidecar_labels(args.labels_jsonl)
     manifest_arg = getattr(args, "protocol_manifest", None)
@@ -540,10 +556,20 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
 
             teacher_embs = None
             if teacher_sess is not None:
-                np_in = imgs.detach().cpu().numpy()
+                np_in = imgs.detach().cpu().numpy().astype(np.float32)
                 if args.teacher_input_range == "rgb255":
                     np_in = (np_in + 1.0) * 127.5
-                t_out = teacher_sess.run(None, {teacher_input_name: np_in.astype(np.float32)})[0]
+                if teacher_static_batch == 1 and np_in.shape[0] != 1:
+                    t_out = np.concatenate(
+                        [teacher_sess.run(None, {teacher_input_name: np_in[i : i + 1]})[0] for i in range(np_in.shape[0])],
+                        axis=0,
+                    )
+                elif teacher_static_batch is not None and np_in.shape[0] != teacher_static_batch:
+                    raise ValueError(
+                        f"Teacher expects static batch {teacher_static_batch}, got batch {np_in.shape[0]}."
+                    )
+                else:
+                    t_out = teacher_sess.run(None, {teacher_input_name: np_in})[0]
                 teacher_embs = torch.from_numpy(t_out).to(device)
 
             with torch.amp.autocast("cuda", enabled=use_amp):
