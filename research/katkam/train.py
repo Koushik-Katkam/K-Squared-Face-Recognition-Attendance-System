@@ -43,6 +43,17 @@ from katkam.prime import (
     compute_counterfactual_utility,
     expert_load_balance_loss,
 )
+from katkam.recovery import (
+    append_jsonl_fsync,
+    atomic_savez,
+    atomic_torch_save,
+    atomic_write_json,
+    build_experiment_config,
+    compute_config_sha256,
+    sha256_file,
+    validate_resume_checkpoint,
+    write_run_complete_artifacts,
+)
 from katkam.specialists import ArcFaceHead, KatkamRecognitionSpecialist, RelationalDistillationLoss
 
 VALID_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -493,8 +504,7 @@ def _load_or_build_teacher_cache(
 
     emb_orig_arr = np.stack(emb_orig_list, axis=0)
     emb_flip_arr = np.stack(emb_flip_list, axis=0)
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
+    atomic_savez(
         cache_path,
         keys=np.array(paths, dtype=np.str_),
         emb_orig=emb_orig_arr,
@@ -515,7 +525,14 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
 
     sidecar = load_sidecar_labels(args.labels_jsonl)
     manifest_arg = getattr(args, "protocol_manifest", None)
+    manifest_sha256: str | None = None
+    labels_sha256: str | None = (
+        sha256_file(resolve_safe_path(args.labels_jsonl, label="sidecar labels manifest"))
+        if args.labels_jsonl is not None
+        else None
+    )
     if manifest_arg is not None:
+        manifest_sha256 = sha256_file(resolve_safe_path(manifest_arg, label="protocol manifest"))
         train_items, val_items, num_classes, split_meta = load_authoritative_manifest_splits(
             safe_data,
             manifest_arg,
@@ -608,6 +625,35 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
         )
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
+    run_name = str(getattr(args, "run_name", None) or safe_out.name)
+    export_dir_arg = getattr(args, "export_dir", None)
+    export_dir = resolve_safe_path(export_dir_arg, label="export directory") if export_dir_arg is not None else None
+    exp_cfg = build_experiment_config(
+        family=args.family,
+        embedding_dim=args.embedding_dim,
+        epochs=args.epochs,
+        warmup_epochs=args.warmup_epochs,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
+        seed=args.seed,
+        val_protocol=effective_val_protocol,
+        routing_mode=args.routing_mode,
+        sparse_prime=bool(args.sparse_prime),
+        sparse_top_k=int(args.sparse_top_k),
+        use_counterfactual_utility=bool(args.use_counterfactual_utility),
+        use_pcgrad=bool(args.use_pcgrad),
+        rigl_sparsity=float(args.rigl_sparsity),
+        rigl_every=int(args.rigl_every),
+        distill=bool(args.distill),
+        teacher_sha256=teacher_sha_verified,
+        teacher_input_range=args.teacher_input_range,
+        manifest_sha256=manifest_sha256,
+        labels_sha256=labels_sha256,
+    )
+    config_sha256 = compute_config_sha256(exp_cfg)
+    atomic_write_json(safe_out / "run_config.json", {**exp_cfg, "run_name": run_name, "config_sha256": config_sha256})
+
     ckpt_last = safe_out / f"katkam_{args.family}_last.pt"
     ckpt_best = safe_out / f"katkam_{args.family}_best.pt"
     history_path = safe_out / "training_history.jsonl"
@@ -617,6 +663,14 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
     global_step = 0
     if args.resume and ckpt_last.is_file():
         state = torch.load(ckpt_last, map_location=device, weights_only=True)
+        resumed_epoch = validate_resume_checkpoint(
+            state,
+            expected_family=args.family,
+            expected_epochs=args.epochs,
+            expected_manifest_sha256=manifest_sha256,
+            expected_config_sha256=config_sha256,
+            expected_teacher_sha256=teacher_sha_verified,
+        )
         model.load_state_dict(state["model"])
         arcface.load_state_dict(state["arcface"])
         optimizer.load_state_dict(state["optimizer"])
@@ -626,11 +680,33 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
             if "evolve_masks" not in state or state["evolve_masks"] is None:
                 raise RuntimeError("--resume with RigL enabled requires 'evolve_masks' in checkpoint.")
             mask_sched.load_state_dict(state["evolve_masks"])
-        start_epoch = int(state["epoch"]) + 1
+        start_epoch = resumed_epoch + 1
         best_val_metric = float(state["best_val_metric"])
         global_step = int(state["global_step"])
+        print(
+            f"Validated resume for {run_name}: epoch={resumed_epoch}/{args.epochs}, "
+            f"manifest_sha256={str(manifest_sha256)[:12]}, config_sha256={config_sha256[:12]}",
+            flush=True,
+        )
 
     last_rec: dict[str, object] = {}
+    if start_epoch > args.epochs and ckpt_best.is_file():
+        write_run_complete_artifacts(
+            run_dir=safe_out,
+            run_name=run_name,
+            family=args.family,
+            completed_epochs=args.epochs,
+            target_epochs=args.epochs,
+            manifest_sha256=manifest_sha256,
+            config_sha256=config_sha256,
+            ckpt_best=ckpt_best,
+            ckpt_last=ckpt_last,
+            best_val_metric=best_val_metric,
+            last_epoch_metrics={"epoch": args.epochs, "skipped_already_complete": True},
+            export_dir=export_dir,
+        )
+        print(f"Run {run_name} already complete ({args.epochs}/{args.epochs} epochs).", flush=True)
+        return {"epoch": args.epochs, "skipped_already_complete": True}
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.perf_counter()
         if epoch <= args.warmup_epochs:
@@ -820,8 +896,7 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
             "routing_stats": last_routing_stats,
             "seconds": round(time.perf_counter() - t0, 2),
         }
-        with history_path.open("a", encoding="utf-8") as hf:
-            hf.write(json.dumps(rec) + "\n")
+        append_jsonl_fsync(history_path, rec)
         print(json.dumps(rec), flush=True)
         last_rec = rec
 
@@ -831,17 +906,21 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
 
         payload = {
             "model_family": "katkam",
+            "run_name": run_name,
             "architecture": args.family,
             "embedding_dim": args.embedding_dim,
-            "val_protocol": args.val_protocol,
+            "val_protocol": effective_val_protocol,
             "routing_mode": args.routing_mode,
             "sparse_prime": bool(args.sparse_prime),
             "sparse_top_k": int(args.sparse_top_k),
             "use_counterfactual_utility": bool(args.use_counterfactual_utility),
             "use_pcgrad": bool(args.use_pcgrad),
             "epoch": epoch,
+            "target_epochs": int(args.epochs),
             "global_step": global_step,
             "best_val_metric": best_val_metric,
+            "manifest_sha256": manifest_sha256,
+            "config_sha256": config_sha256,
             "model": model.state_dict(),
             "arcface": arcface.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -852,10 +931,25 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
             "param_count": count_trainable_parameters(model),
             "production_approved": False,
         }
-        torch.save(payload, ckpt_last)
+        # Atomic save every epoch (tmp -> fsync -> os.replace) prevents corrupted checkpoints on abrupt termination.
+        atomic_torch_save(payload, ckpt_last)
         if is_best:
-            torch.save(payload, ckpt_best)
+            atomic_torch_save(payload, ckpt_best)
 
+    write_run_complete_artifacts(
+        run_dir=safe_out,
+        run_name=run_name,
+        family=args.family,
+        completed_epochs=args.epochs,
+        target_epochs=args.epochs,
+        manifest_sha256=manifest_sha256,
+        config_sha256=config_sha256,
+        ckpt_best=ckpt_best,
+        ckpt_last=ckpt_last,
+        best_val_metric=best_val_metric,
+        last_epoch_metrics=last_rec,
+        export_dir=export_dir,
+    )
     return last_rec
 
 
@@ -890,6 +984,8 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--run-name", type=str, default=None, help="Logical experiment run name recorded in run_complete.json.")
+    parser.add_argument("--export-dir", type=Path, default=None, help="Optional root for privacy-separated metrics/ and private_checkpoints/ exports.")
     args = parser.parse_args()
     run_training(args)
 

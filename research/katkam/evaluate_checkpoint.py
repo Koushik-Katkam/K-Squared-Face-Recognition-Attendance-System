@@ -34,6 +34,7 @@ sys.path.insert(0, str(REPO_ROOT / "research" / "k2_ufin"))
 from dataset_manifest import resolve_safe_path
 from katkam.baselines import KatkamHardShared, KatkamMMoE, KatkamPLE
 from katkam.prime import KatkamPrime
+from katkam.recovery import verify_sealed_eval_gate
 from katkam.specialists import KatkamRecognitionSpecialist
 
 
@@ -296,11 +297,32 @@ def main() -> None:
     parser.add_argument("--output-json", type=Path, default=None)
     parser.add_argument("--target-fpir", type=float, default=0.01)
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument(
+        "--require-frozen-suite",
+        action="store_true",
+        help="Block sealed_eval until all 8 required runs have verified run_complete.json and model_selection_freeze.json is validly frozen on dev.",
+    )
+    parser.add_argument("--work-dir", type=Path, default=None, help="Experiment work directory containing completed run folders.")
+    parser.add_argument("--freeze-manifest", type=Path, default=None, help="Path to model_selection_freeze.json.")
     args = parser.parse_args()
 
     safe_ckpt = resolve_safe_path(args.checkpoint, label="checkpoint")
     safe_manifest = resolve_safe_path(args.protocol_manifest, label="protocol manifest")
     safe_data = resolve_safe_path(args.data_dir, label="dataset directory")
+
+    if args.require_frozen_suite:
+        work_dir = (
+            resolve_safe_path(args.work_dir, label="work directory")
+            if args.work_dir is not None
+            else safe_manifest.parent
+        )
+        freeze_path = (
+            resolve_safe_path(args.freeze_manifest, label="freeze manifest")
+            if args.freeze_manifest is not None
+            else (work_dir / "model_selection_freeze.json")
+        )
+        verify_sealed_eval_gate(work_dir, manifest_path=safe_manifest, freeze_path=freeze_path)
+
     report = evaluate_checkpoint(
         safe_ckpt,
         safe_manifest,
