@@ -251,6 +251,11 @@ def test_model_registry_offline_contracts_and_preprocessing(tmp_path: Path, monk
     yunet_dummy.write_bytes(b"yunet")
     sface_dummy.write_bytes(b"sface")
 
+    mbf_dummy = tmp_path / "apps" / "teacher_mobile" / "assets" / "models" / "mobilefacenet_w600k.onnx"
+    mbf_dummy.parent.mkdir(parents=True, exist_ok=True)
+    mbf_dummy.write_bytes(b"\0" * 1_100_000)
+
+    monkeypatch.setattr(run_benchmark, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(run_benchmark, "_download_pinned", lambda dest, url, sha256: dest)
     monkeypatch.setattr(run_benchmark.urllib.request, "urlretrieve", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
     # Prevent external network calls during offline unit test
@@ -263,10 +268,8 @@ def test_model_registry_offline_contracts_and_preprocessing(tmp_path: Path, monk
     by_name = {s["name"]: s for s in specs}
 
     assert by_name["SFace_FP32_OpenCVZoo"]["preprocess"] == "rgb255"
-    mbf_repo_weight = REPO_ROOT / "apps" / "teacher_mobile" / "assets" / "models" / "mobilefacenet_w600k.onnx"
-    if mbf_repo_weight.is_file():
-        assert by_name["MobileFaceNet_w600k_Deployed"]["preprocess"] == "rgb_norm"
-        assert by_name["MobileFaceNet_w600k_Deployed"]["embedding_dim"] == 512
+    assert by_name["MobileFaceNet_w600k_Deployed"]["preprocess"] == "rgb_norm"
+    assert by_name["MobileFaceNet_w600k_Deployed"]["embedding_dim"] == 512
 
 
 def test_apply_wsp_patch_matches_patches_json_operations_schema() -> None:
@@ -319,6 +322,7 @@ def test_model_registry_discovers_extracted_ufin_and_wsp_dirs(tmp_path: Path, mo
     wsp_json.parent.mkdir(parents=True, exist_ok=True)
     wsp_json.write_text('{"P001": {"run": "prime_masked_routed_distilled", "snapshot": "last"}}', encoding="utf-8")
 
+    monkeypatch.setattr(run_benchmark, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(run_benchmark, "_download_pinned", lambda dest, url, sha256: dest)
     monkeypatch.setattr(run_benchmark.urllib.request, "urlretrieve", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
     monkeypatch.setitem(sys.modules, "insightface", None)
@@ -378,6 +382,7 @@ def test_hyphenated_kaggle_ufin_dirs_and_ort_without_disable_telemetry(tmp_path:
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(b"onnx")
 
+    monkeypatch.setattr(run_benchmark, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(run_benchmark, "_download_pinned", lambda dest, url, sha256: dest)
     monkeypatch.setattr(run_benchmark.urllib.request, "urlretrieve", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
     monkeypatch.setitem(sys.modules, "insightface", None)
