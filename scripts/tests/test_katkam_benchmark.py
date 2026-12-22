@@ -252,6 +252,7 @@ def test_model_registry_offline_contracts_and_preprocessing(tmp_path: Path, monk
     sface_dummy.write_bytes(b"sface")
 
     monkeypatch.setattr(run_benchmark, "_download_pinned", lambda dest, url, sha256: dest)
+    monkeypatch.setattr(run_benchmark.urllib.request, "urlretrieve", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
     # Prevent external network calls during offline unit test
     monkeypatch.setitem(sys.modules, "insightface", None)
     monkeypatch.setitem(sys.modules, "huggingface_hub", None)
@@ -289,3 +290,53 @@ def test_apply_wsp_patch_matches_patches_json_operations_schema() -> None:
 
     with pytest.raises(ValueError, match="parent tensor value mismatch"):
         worker._apply_wsp_patch(lin, patch_rec)
+
+
+def test_model_registry_discovers_extracted_ufin_and_wsp_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work_dir = tmp_path / "work"
+    cache = work_dir / "models_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "face_detection_yunet_2023mar.onnx").write_bytes(b"yunet")
+    (cache / "face_recognition_sface_2021dec.onnx").write_bytes(b"sface")
+
+    inp = tmp_path / "kaggle_input"
+    for rel in (
+        "k2_ufin_run3_bundle/run3_distilled/k2_ufin_stage_b_128d.onnx",
+        "k2_ufin_run3_bundle/run3_scratch/k2_ufin_stage_b_128d.onnx",
+        "k2_ufin_kaggle_bundle/stage_b/k2_ufin_stage_b_128d.onnx",
+        "k2_ufin_kaggle_second_bundle/stage_b/k2_ufin_stage_b_128d.onnx",
+    ):
+        f = inp / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"onnx")
+
+    res_dir = inp / "results"
+    (res_dir / "prime_masked_routed_distilled").mkdir(parents=True, exist_ok=True)
+    (res_dir / "model_selection_freeze.json").write_text("{}", encoding="utf-8")
+    (res_dir / "prime_masked_routed_distilled" / "katkam_prime_last.pt").write_bytes(b"pt")
+
+    wsp_json = inp / "Katkam_Prime_WSP_Research" / "patches.json"
+    wsp_json.parent.mkdir(parents=True, exist_ok=True)
+    wsp_json.write_text('{"P001": {"run": "prime_masked_routed_distilled", "snapshot": "last"}}', encoding="utf-8")
+
+    monkeypatch.setattr(run_benchmark, "_download_pinned", lambda dest, url, sha256: dest)
+    monkeypatch.setattr(run_benchmark.urllib.request, "urlretrieve", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setitem(sys.modules, "insightface", None)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    monkeypatch.setattr(run_benchmark.torch.hub, "load", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    specs, _ = run_benchmark.build_model_registry(
+        work_dir,
+        [inp],
+        wsp_research_zip=wsp_json,
+        wsp_patch_ids=["P001"],
+    )
+    names = {s["name"] for s in specs}
+    assert {
+        "K2UFIN_Run3_Distilled",
+        "K2UFIN_Run3_Scratch",
+        "K2UFIN_v2_VGG480",
+        "K2UFIN_v2_LFW_Distilled",
+        "KATKAM_prime_masked_routed_distilled__last",
+        "KATKAM_WSP_P001",
+    }.issubset(names)

@@ -159,25 +159,49 @@ def build_model_registry(
             notes=f"sha256={_sha256_file(mbf_deployed)[:16]}",
         )
 
-    # Cohort A: Official InsightFace packs
+    # Cohort A: Official InsightFace packs (use FaceAnalysis if available, else direct v0.7 zip fallback for Python 3.13+)
+    if_cache = work_dir / "insightface_cache"
+    if_cache.mkdir(parents=True, exist_ok=True)
+    face_analysis_cls = None
     try:
-        from insightface.app import FaceAnalysis
+        from insightface.app import FaceAnalysis as _FA
+        face_analysis_cls = _FA
+    except Exception:
+        face_analysis_cls = None
 
-        if_cache = work_dir / "insightface_cache"
-        for pack, rec_file, label in (
-            ("buffalo_l", "w600k_r50.onnx", "InsightFace_ResNet50_w600k"),
-            ("buffalo_sc", "w600k_mbf.onnx", "InsightFace_MobileFaceNet_sc"),
-            ("antelopev2", "glintr100.onnx", "InsightFace_Glint360k_R100"),
-        ):
+    for pack, rec_file, label in (
+        ("buffalo_l", "w600k_r50.onnx", "InsightFace_ResNet50_w600k"),
+        ("buffalo_sc", "w600k_mbf.onnx", "InsightFace_MobileFaceNet_sc"),
+        ("antelopev2", "glintr100.onnx", "InsightFace_Glint360k_R100"),
+    ):
+        hit = next(iter(if_cache.rglob(rec_file)), None)
+        if hit is None and face_analysis_cls is not None:
             try:
-                FaceAnalysis(name=pack, root=str(if_cache), providers=["CPUExecutionProvider"])
+                face_analysis_cls(name=pack, root=str(if_cache), providers=["CPUExecutionProvider"])
+                hit = next(iter(if_cache.rglob(rec_file)), None)
             except Exception:
-                pass
-            hit = next(iter(if_cache.rglob(rec_file)), None)
-            if hit is not None:
-                add_spec(label, "A_External", "InsightFace Pretrained", "onnx", hit, "rgb_norm", 512, "Research Only (Non-Commercial)")
-    except Exception as exc:
-        print(f"[WARN] InsightFace models skipped: {exc}", flush=True)
+                hit = None
+        if hit is None:
+            try:
+                pack_zip = if_cache / f"{pack}.zip"
+                if not pack_zip.is_file():
+                    urllib.request.urlretrieve(
+                        f"https://github.com/deepinsight/insightface/releases/download/v0.7/{pack}.zip",
+                        pack_zip,
+                    )
+                with zipfile.ZipFile(pack_zip, "r") as pzf:
+                    for info in pzf.infolist():
+                        if not info.is_dir() and Path(info.filename).name == rec_file:
+                            dest_onnx = if_cache / pack / rec_file
+                            dest_onnx.parent.mkdir(parents=True, exist_ok=True)
+                            with pzf.open(info, "r") as src, dest_onnx.open("wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            hit = dest_onnx
+                            break
+            except Exception as exc:
+                print(f"[WARN] {label} download fallback skipped: {exc}", flush=True)
+        if hit is not None and hit.is_file():
+            add_spec(label, "A_External", "InsightFace Pretrained", "onnx", hit, "rgb_norm", 512, "Research Only (Non-Commercial)")
 
     # Cohort A: Official EdgeFace (PyTorch Hub)
     for tag, label, sz in (("edgeface_base", "EdgeFace_Base_Official", 70.0), ("edgeface_xs_gamma_06", "EdgeFace_XS_g06_Official", 7.1)):
@@ -217,16 +241,29 @@ def build_model_registry(
     except Exception as exc:
         print(f"[WARN] Hugging Face external models skipped: {exc}", flush=True)
 
-    # Cohort B: Previous K2-UFIN ONNX models (from zip bundles or local runs)
+    # Cohort B: Previous K2-UFIN ONNX models (from zip bundles, Kaggle extracted dataset dirs, or local runs)
     ufin_out = models_dir / "k2_ufin"
+    all_ufin_onnx = [p for r in search_roots for p in r.rglob("k2_ufin_stage_b_128d.onnx") if p.is_file()]
     ufin_targets = (
-        ("K2UFIN_Run3_Distilled", "k2_ufin_run3_bundle.zip", "run3_distilled/k2_ufin_stage_b_128d.onnx", REPO_ROOT / "k2_ufin_run3_bundle.zip", ""),
-        ("K2UFIN_Run3_Scratch", "k2_ufin_run3_bundle.zip", "run3_scratch/k2_ufin_stage_b_128d.onnx", REPO_ROOT / "k2_ufin_run3_bundle.zip", ""),
-        ("K2UFIN_v2_VGG480", "k2_ufin_kaggle_bundle.zip", "stage_b/k2_ufin_stage_b_128d.onnx", REPO_ROOT / "research" / "k2_ufin" / "runs" / "vggface2_480id" / "k2_ufin_stage_b_128d.onnx", ""),
-        ("K2UFIN_v2_LFW_Distilled", "k2_ufin_kaggle_second_bundle.zip", "stage_b/k2_ufin_stage_b_128d.onnx", REPO_ROOT / "research" / "k2_ufin" / "runs" / "lfw_distill" / "stage_b" / "k2_ufin_stage_b_128d.onnx", "SAME_DOMAIN_LFW"),
+        ("K2UFIN_Run3_Distilled", "k2_ufin_run3_bundle.zip", "run3_distilled/k2_ufin_stage_b_128d.onnx", REPO_ROOT / "k2_ufin_run3_bundle.zip", "", ("run3_distilled",), ()),
+        ("K2UFIN_Run3_Scratch", "k2_ufin_run3_bundle.zip", "run3_scratch/k2_ufin_stage_b_128d.onnx", REPO_ROOT / "k2_ufin_run3_bundle.zip", "", ("run3_scratch",), ()),
+        ("K2UFIN_v2_VGG480", "k2_ufin_kaggle_bundle.zip", "stage_b/k2_ufin_stage_b_128d.onnx", REPO_ROOT / "research" / "k2_ufin" / "runs" / "vggface2_480id" / "k2_ufin_stage_b_128d.onnx", "", ("k2_ufin_kaggle_bundle", "vggface2"), ("second", "lfw_distill")),
+        ("K2UFIN_v2_LFW_Distilled", "k2_ufin_kaggle_second_bundle.zip", "stage_b/k2_ufin_stage_b_128d.onnx", REPO_ROOT / "research" / "k2_ufin" / "runs" / "lfw_distill" / "stage_b" / "k2_ufin_stage_b_128d.onnx", "SAME_DOMAIN_LFW", ("k2_ufin_kaggle_second_bundle", "lfw_distill"), ()),
     )
-    for label, zname, inner, direct_fallback, note in ufin_targets:
+    for label, zname, inner, direct_fallback, note, req_tokens, forbid_tokens in ufin_targets:
         found = direct_fallback if direct_fallback.is_file() else None
+        if found is None or found.suffix == ".zip":
+            # First check already-extracted Kaggle dataset folders under search_roots
+            dir_hit = next(
+                (
+                    p for p in all_ufin_onnx
+                    if any(tok in str(p).replace("\\", "/").lower() for tok in req_tokens)
+                    and not any(ft in str(p).replace("\\", "/").lower() for ft in forbid_tokens)
+                ),
+                None,
+            )
+            if dir_hit is not None:
+                found = dir_hit
         if found is None or found.suffix == ".zip":
             z_candidates = [REPO_ROOT / zname] + [p for r in search_roots for p in r.rglob(zname)]
             z_hit = next((z for z in z_candidates if z.is_file()), None)
@@ -322,10 +359,14 @@ def build_model_registry(
                 notes="batch-coupled top-2 routing comparison",
             )
 
-    # Cohort E: Optional Katkam Prime WSP candidates (only when patches + selected patch IDs exist after DEV/CAL)
-    if wsp_patch_ids and wsp_research_zip is not None and wsp_research_zip.is_file():
-        with zipfile.ZipFile(wsp_research_zip, "r") as wzf:
-            patches = json.loads(wzf.read("patches.json").decode("utf-8"))
+    # Cohort E: Optional Katkam Prime WSP candidates (supports .zip or extracted patches.json dir)
+    if wsp_patch_ids and wsp_research_zip is not None and wsp_research_zip.exists():
+        if wsp_research_zip.is_file() and wsp_research_zip.suffix.lower() == ".zip":
+            with zipfile.ZipFile(wsp_research_zip, "r") as wzf:
+                patches = json.loads(wzf.read("patches.json").decode("utf-8"))
+        else:
+            pjson = wsp_research_zip if wsp_research_zip.is_file() else next(iter(wsp_research_zip.rglob("patches.json")), None)
+            patches = json.loads(pjson.read_text(encoding="utf-8")) if pjson is not None and pjson.is_file() else {}
         for pid in wsp_patch_ids[:3]:
             prec = patches.get(pid)
             if not prec:
@@ -477,9 +518,13 @@ def main() -> None:
 
     search_roots = [d.resolve() for d in args.extra_search_dir] + ([Path("/kaggle/input")] if Path("/kaggle/input").is_dir() else [])
     wsp_patch_ids = list(args.wsp_patch)
-    if not wsp_patch_ids and args.wsp_research_zip is not None and args.wsp_research_zip.is_file() and args.katkam_dev_cal_zip is not None:
-        with zipfile.ZipFile(args.wsp_research_zip, "r") as wzf:
-            patch_keys = list(json.loads(wzf.read("patches.json").decode("utf-8")).keys())
+    if not wsp_patch_ids and args.wsp_research_zip is not None and args.wsp_research_zip.exists() and args.katkam_dev_cal_zip is not None:
+        if args.wsp_research_zip.is_file() and args.wsp_research_zip.suffix.lower() == ".zip":
+            with zipfile.ZipFile(args.wsp_research_zip, "r") as wzf:
+                patch_keys = list(json.loads(wzf.read("patches.json").decode("utf-8")).keys())
+        else:
+            pjson = args.wsp_research_zip if args.wsp_research_zip.is_file() else next(iter(args.wsp_research_zip.rglob("patches.json")), None)
+            patch_keys = list(json.loads(pjson.read_text(encoding="utf-8")).keys()) if pjson is not None and pjson.is_file() else []
         wsp_patch_ids = discover_top_wsp_patches(args.katkam_dev_cal_zip, patch_keys, top_k=args.wsp_top_k)
         if wsp_patch_ids:
             print(f"Auto-discovered Stage-1 WSP candidates: {wsp_patch_ids}", flush=True)
