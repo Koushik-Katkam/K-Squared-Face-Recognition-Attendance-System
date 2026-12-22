@@ -70,19 +70,23 @@ def export_embedding_onnx(
     """
     import onnxruntime as ort
 
-    if export_mode not in {"dense", "sparse"}:
-        raise ValueError(f"Unsupported export_mode '{export_mode}'. Expected 'dense' or 'sparse'.")
+    if export_mode not in {"dense", "masked_dense_routed", "sparse"}:
+        raise ValueError(
+            f"Unsupported export_mode '{export_mode}'. Expected 'dense', 'masked_dense_routed', or 'sparse' (alias)."
+        )
     if routing_mode not in {"batch", "per_image"}:
         raise ValueError(f"Unsupported routing_mode '{routing_mode}'. Expected 'batch' or 'per_image'.")
 
-    is_sparse = export_mode == "sparse"
+    # Be strictly honest: ONNX traced graph evaluates all experts and masks unselected outputs by 0.
+    is_masked_routed = export_mode in {"masked_dense_routed", "sparse"}
+    canonical_mode = "masked_dense_routed" if is_masked_routed else "dense"
     output_dir.mkdir(parents=True, exist_ok=True)
     model.eval()
-    wrapper = _DictEmbeddingWrapper(model, sparse=is_sparse, routing_mode=routing_mode).eval()
-    onnx_path = output_dir / f"katkam_{family}_{export_mode}_{embedding_dim}d.onnx"
+    wrapper = _DictEmbeddingWrapper(model, sparse=is_masked_routed, routing_mode=routing_mode).eval()
+    onnx_path = output_dir / f"katkam_{family}_{canonical_mode}_{embedding_dim}d.onnx"
     dummy = torch.randn(1, 3, 112, 112, dtype=torch.float32)
 
-    dynamic_axes = None if is_sparse else {"image": {0: "batch"}, "embedding": {0: "batch"}}
+    dynamic_axes = None if is_masked_routed else {"image": {0: "batch"}, "embedding": {0: "batch"}}
     torch.onnx.export(
         wrapper,
         dummy,
@@ -96,7 +100,7 @@ def export_embedding_onnx(
 
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     rng = np.random.default_rng(42)
-    batches_to_check = (1,) if is_sparse else tuple(int(b) for b in test_batch_sizes)
+    batches_to_check = (1,) if is_masked_routed else tuple(int(b) for b in test_batch_sizes)
     batch_errors: dict[str, float] = {}
     max_err = 0.0
     for b in batches_to_check:
@@ -115,8 +119,18 @@ def export_embedding_onnx(
     manifest = {
         "model_family": "katkam",
         "architecture": family,
-        "export_mode": export_mode,
-        "dynamic_batch_supported": not is_sparse,
+        "export_mode": canonical_mode,
+        "true_sparse_skipping": False,
+        "execution_semantics": (
+            "masked_dense_all_experts_evaluated" if is_masked_routed else "dense_all_experts_evaluated"
+        ),
+        "routing_parity_note": (
+            "ONNX graph evaluates all experts and multiplies unselected expert outputs by 0; "
+            "represents masked dense computation, NOT hardware sparse expert skipping."
+            if is_masked_routed
+            else "Dense execution across all experts."
+        ),
+        "dynamic_batch_supported": not is_masked_routed,
         "routing_mode": routing_mode,
         "sparse_top_k": meta.get("sparse_top_k"),
         "val_protocol": meta.get("val_protocol"),
@@ -135,7 +149,7 @@ def export_embedding_onnx(
         "max_abs_error": max_err,
         "production_approved": False,
     }
-    manifest_path = output_dir / f"katkam_{family}_{export_mode}_{embedding_dim}d_manifest.json"
+    manifest_path = output_dir / f"katkam_{family}_{canonical_mode}_{embedding_dim}d_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
 
@@ -147,7 +161,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--embedding-dim", type=int, default=256)
     parser.add_argument("--opset", type=int, default=17)
-    parser.add_argument("--export-mode", choices=("auto", "dense", "sparse"), default="auto")
+    parser.add_argument("--export-mode", choices=("auto", "dense", "masked_dense_routed", "sparse"), default="auto")
     args = parser.parse_args()
 
     safe_ckpt = resolve_safe_path(args.checkpoint, label="checkpoint")

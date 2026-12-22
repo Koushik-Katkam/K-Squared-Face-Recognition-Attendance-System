@@ -38,7 +38,13 @@ Every saved checkpoint contains:
 
 ## 4. ONNX Export Modes (`export_onnx.py`)
 - `--export-mode dense`: Dynamic batch axis (`[B, 3, 112, 112]`), verified against PyTorch at batch sizes `[1, 2, 4]`.
-- `--export-mode sparse`: Static batch-1 graph (`[1, 3, 112, 112]`), `dynamic_batch_supported: false`, preserving checkpoint `routing_mode`, `sparse_top_k`, and `val_protocol`.
+- `--export-mode masked_dense_routed` (`sparse` accepted as deprecated alias): Static batch-1 graph (`[1, 3, 112, 112]`), `dynamic_batch_supported: false`, **`true_sparse_skipping: false`**, **`execution_semantics: "masked_dense_all_experts_evaluated"`** (evaluates all experts and multiplies unselected outputs by 0 — NOT hardware sparse expert skipping). Preserves checkpoint `routing_mode`, `sparse_top_k`, and `val_protocol`.
+
+## 5. Authoritative Dataset & Evaluation Guarantees
+- `prepare_dataset.py` builds `protocol_manifest.json` (`version: 2.0`), **excluding ALL occurrences of exact cross-identity SHA-256 collisions** (opaque hashes written to `--collision-report`), splitting identities into 4 disjoint partitions (`train`, `dev`, `calibration`, `sealed_eval`), enforcing disjoint `enrolled` vs `unknown` identities inside `calibration` and `sealed_eval`, and **never fabricating `capture_session` metadata** (`null` / `capture_session_source: "unspecified"` unless real metadata is supplied via `--session-map-jsonl`).
+- `train.py --protocol-manifest ...` loads **exclusively `train` and `dev`**, verifies every image SHA-256, and never reads `calibration` or `sealed_eval`.
+- `evaluate_checkpoint.py` calibrates $\tau$ strictly on `calibration` max-over-roster unknown similarities and reports Top-1, EER, TAR@1e-2, TAR@1e-3, FPIR, FNIR, wrong-ID acceptance, and cluster-aware FPIR 95% CIs on `sealed_eval`.
+- `kaggle_katkam_train.ipynb` runs a **1-epoch CUDA pilot for `katkam recognition`** first and gates the 8-run controlled lineup (including **both teacher-free and SFace-distilled controls**) behind `RUN_FULL_SUITE = False`.
 
 ## 5. GENESIS Safety Boundary
 GENESIS (`research/katkam/genesis/runner.py`) refuses untrusted families outside `{"recognition", "hard_shared", "mmoe", "ple", "prime"}`, refuses evaluator scripts outside `trusted_evaluator_dir` when specified, verifies optional `expected_evaluator_sha256`, enforces subprocess timeouts with `terminate()` → `kill()`, and records parent-measured wall time. It does **not** execute unrestricted candidate code.

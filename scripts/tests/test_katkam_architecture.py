@@ -244,12 +244,14 @@ def test_katkam_prime_onnx_export_parity(tmp_path: Path):
         model,
         tmp_path / "onnx_sparse",
         embedding_dim=128,
-        export_mode="sparse",
+        export_mode="masked_dense_routed",
         routing_mode="batch",
         checkpoint_meta={"sparse_top_k": 2, "val_protocol": "identity_disjoint"},
         parity_inputs=1,
     )
-    assert sparse_m["export_mode"] == "sparse"
+    assert sparse_m["export_mode"] == "masked_dense_routed"
+    assert sparse_m["true_sparse_skipping"] is False
+    assert sparse_m["execution_semantics"] == "masked_dense_all_experts_evaluated"
     assert sparse_m["dynamic_batch_supported"] is False
     assert sparse_m["tested_batch_sizes"] == [1]
     assert sparse_m["sparse_top_k"] == 2
@@ -326,11 +328,14 @@ def test_genesis_isolated_worker_and_timeout_termination(tmp_path: Path):
         )
 
 
-def test_chunked_val_parity_and_dataset_prep_four_partitions(tmp_path: Path):
+def test_chunked_val_parity_and_dataset_prep_four_partitions(tmp_path: Path, monkeypatch):
+    import argparse
+    import json
     from PIL import Image
     import numpy as np
+    from katkam.evaluate_checkpoint import evaluate_checkpoint
     from katkam.prepare_dataset import prepare_four_partition_manifest
-    from katkam.train import compute_identity_disjoint_val_score
+    from katkam.train import compute_identity_disjoint_val_score, run_training
 
     # Verify chunked validation matches exact full pairwise matrix.
     rng = np.random.default_rng(9)
@@ -340,26 +345,96 @@ def test_chunked_val_parity_and_dataset_prep_four_partitions(tmp_path: Path):
     full_chunk = compute_identity_disjoint_val_score(embs, labels, chunk_size=100)
     assert small_chunk == full_chunk
 
-    # Verify 4-partition dataset preparation detects duplicates & isolates identities.
+    # Verify 4-partition open-set dataset preparation (12+ IDs, exact cross-ID dup FULLY excluded,
+    # distinct enrolled vs unknown IDs, and NO fabricated capture_session metadata).
     data_dir = tmp_path / "raw_licensed"
-    first_img_bytes = None
-    for i in range(8):
+    collided_bytes = None
+    for i in range(14):
         d = data_dir / f"person_{i:02d}"
         d.mkdir(parents=True)
-        for j in range(2):
+        for j in range(3):
             p = d / f"shot_{j}.png"
             arr = rng.integers(0, 255, size=(32, 32, 3), dtype=np.uint8)
             Image.fromarray(arr).save(p)
             if i == 0 and j == 0:
-                first_img_bytes = p.read_bytes()
-    # Add an exact cross-identity duplicate (must be skipped/counted).
-    (data_dir / "person_01" / "dup_of_0.png").write_bytes(first_img_bytes)
+                collided_bytes = p.read_bytes()
+    # Add an exact cross-identity collision (BOTH occurrences MUST be excluded from manifest!).
+    (data_dir / "person_01" / "dup_of_0.png").write_bytes(collided_bytes)
 
     manifest_path = tmp_path / "protocol_manifest.json"
-    summary = prepare_four_partition_manifest(data_dir, manifest_path, seed=42)
-    assert summary["exact_duplicates_skipped"] == 1
-    assert summary["cross_identity_exact_collisions"] == 1
+    collision_path = tmp_path / "private_collisions.json"
+    summary = prepare_four_partition_manifest(
+        data_dir, manifest_path, seed=42, collision_report_path=collision_path
+    )
+    assert summary["cross_identity_exact_collision_hashes"] == 1
+    assert summary["cross_identity_exact_files_excluded"] == 2
+    assert summary["capture_session_source"] == "unspecified"
     assert set(summary["split_counts"].keys()) == {"train", "dev", "calibration", "sealed_eval"}
+    assert collision_path.is_file()
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert all(s["capture_session"] is None for s in manifest["samples"])
+    col_data = json.loads(collision_path.read_text(encoding="utf-8"))
+    excluded_sha = col_data["cross_identity_exact_sha256_excluded"][0]
+    assert all(s["sha256"] != excluded_sha for s in manifest["samples"])
+
+    # Verify enrolled vs unknown identities are strictly disjoint inside calibration & sealed_eval.
+    for sp in ("calibration", "sealed_eval"):
+        enr = {s["identity_id"] for s in manifest["samples"] if s["split"] == sp and s["open_set_group"] == "enrolled"}
+        unk = {s["identity_id"] for s in manifest["samples"] if s["split"] == sp and s["open_set_group"] == "unknown"}
+        assert len(enr) >= 2 and len(unk) >= 2 and not (enr & unk)
+        assert all(s["role"] == "probe" for s in manifest["samples"] if s["split"] == sp and s["open_set_group"] == "unknown")
+
+    # End-to-end authoritative-manifest smoke-train (loads ONLY train+dev) + frozen evaluator!
+    monkeypatch.setenv("K2_DATASET_BASE_DIR", str(tmp_path))
+    out_dir = tmp_path / "manifest_train"
+    train_args = argparse.Namespace(
+        family="recognition",
+        data_dir=data_dir,
+        protocol_manifest=manifest_path,
+        output_dir=out_dir,
+        labels_jsonl=None,
+        val_protocol="identity_disjoint",
+        max_val_samples=128,
+        embedding_dim=128,
+        epochs=1,
+        warmup_epochs=1,
+        batch_size=4,
+        lr=1e-3,
+        weight_decay=1e-4,
+        sparse_top_k=2,
+        sparse_prime=False,
+        routing_mode="batch",
+        use_counterfactual_utility=False,
+        use_pcgrad=False,
+        rigl_sparsity=0.0,
+        rigl_every=10,
+        distill=False,
+        teacher_onnx=None,
+        teacher_sha256=None,
+        teacher_input_range="rgb255",
+        device="cpu",
+        num_workers=0,
+        seed=42,
+        resume=False,
+    )
+    rec = run_training(train_args)
+    assert rec["split_meta"]["source"] == "protocol_manifest"
+    assert rec["split_meta"]["calibration_and_sealed_eval_loaded"] is False
+    assert rec["split_meta"]["identity_overlap"] == 0
+
+    eval_report = evaluate_checkpoint(
+        out_dir / "katkam_recognition_best.pt",
+        manifest_path,
+        data_dir,
+        target_fpir=0.5,
+        device_str="cpu",
+    )
+    assert eval_report["production_approved"] is False
+    assert eval_report["capture_session_disjoint_verified"] is False
+    m = eval_report["sealed_eval_metrics"]
+    for key in ("top1_closed_set", "eer", "tar_1e2", "fpir", "fnir", "wrong_identity_accept_rate", "clustered_fpir"):
+        assert key in m
 
 
 def test_katkam_cpu_smoke_train_disjoint_masks_and_checkpoint_resume(tmp_path: Path, monkeypatch):

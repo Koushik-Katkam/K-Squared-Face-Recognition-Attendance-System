@@ -187,12 +187,104 @@ def scan_identity_splits(
     return train_items, val_items, num_classes, meta
 
 
-def _verify_sha256(path: Path, expected_sha256: str) -> str:
+def load_authoritative_manifest_splits(
+    data_dir: Path,
+    manifest_path: Path,
+    *,
+    sidecar_labels: dict[str, tuple[float | None, int | None]] | None = None,
+) -> tuple[list, list, int, dict[str, object]]:
+    """
+    Load training (`split == "train"`) and validation (`split == "dev"`) EXCLUSIVELY from an
+    authoritative `protocol_manifest.json`.
+    - `calibration` and `sealed_eval` partitions are NEVER loaded during training.
+    - Verifies SHA-256 of every admitted image file so excluded duplicates cannot re-enter.
+    - Fails closed on any train/dev identity or SHA-256 overlap.
+    """
+    safe_manifest = resolve_safe_path(manifest_path, label="protocol manifest")
+    if not safe_manifest.is_file():
+        raise FileNotFoundError(f"Protocol manifest not found: {safe_manifest}")
+    manifest = json.loads(safe_manifest.read_text(encoding="utf-8"))
+    if manifest.get("hash_algorithm") != "sha256" or "samples" not in manifest:
+        raise ValueError("Invalid protocol_manifest.json: missing hash_algorithm='sha256' or 'samples'.")
+
+    sidecar = sidecar_labels or {}
+    train_raw: list[tuple[Path, str, str, float | None, int | None]] = []
+    dev_raw: list[tuple[Path, str, str, float | None, int | None]] = []
+    train_ids: set[str] = set()
+    dev_ids: set[str] = set()
+    train_shas: set[str] = set()
+    dev_shas: set[str] = set()
+
+    for rec in manifest["samples"]:
+        split = str(rec.get("split", "")).strip()
+        if split not in {"train", "dev"}:
+            # calibration and sealed_eval are strictly reserved outside train.py!
+            continue
+        rel = str(rec.get("rel_path", "")).replace("\\", "/").strip()
+        uid = str(rec.get("identity_id", "")).strip()
+        expected_sha = str(rec.get("sha256", "")).strip().lower()
+        role = str(rec.get("role", "")).strip()
+        if not rel or not uid or len(expected_sha) != 64:
+            raise ValueError(f"Malformed manifest sample record for split '{split}'.")
+        if split == "train" and role != "train":
+            raise ValueError(f"Train split sample must have role='train', got '{role}'.")
+        if split == "dev" and role not in {"gallery", "probe"}:
+            raise ValueError(f"Dev split sample must have role in {{'gallery','probe'}}, got '{role}'.")
+
+        img_path = (data_dir / rel).resolve()
+        if not img_path.is_file() or data_dir.resolve() not in img_path.parents:
+            raise FileNotFoundError(f"Manifest image missing or outside data_dir: {rel}")
+        actual_sha = _compute_sha256(img_path)
+        if actual_sha != expected_sha:
+            raise ValueError(f"SHA-256 mismatch for manifest entry '{rel}' (tampered or swapped duplicate).")
+
+        q, pl = sidecar.get(rel, (None, None))
+        if split == "train":
+            if expected_sha in train_shas:
+                raise ValueError("Duplicate SHA-256 detected inside train partition.")
+            train_shas.add(expected_sha)
+            train_ids.add(uid)
+            train_raw.append((img_path, uid, expected_sha, q, pl))
+        else:
+            if expected_sha in dev_shas:
+                raise ValueError("Duplicate SHA-256 detected inside dev partition.")
+            dev_shas.add(expected_sha)
+            dev_ids.add(uid)
+            dev_raw.append((img_path, uid, expected_sha, q, pl))
+
+    if not train_raw or not dev_raw:
+        raise ValueError("Manifest produced empty train or dev partition.")
+    if train_ids & dev_ids:
+        raise ValueError("Identity leakage detected between train and dev partitions in manifest.")
+    if train_shas & dev_shas:
+        raise ValueError("Image SHA-256 leakage detected between train and dev partitions in manifest.")
+
+    train_id_to_cls = {uid: idx for idx, uid in enumerate(sorted(train_ids))}
+    dev_id_to_cls = {uid: idx for idx, uid in enumerate(sorted(dev_ids))}
+    train_items = [(p, train_id_to_cls[uid], q, pl) for p, uid, _, q, pl in train_raw]
+    dev_items = [(p, dev_id_to_cls[uid], q, pl) for p, uid, _, q, pl in dev_raw]
+    meta: dict[str, object] = {
+        "source": "protocol_manifest",
+        "protocol_id": manifest.get("protocol_id"),
+        "train_identities": len(train_ids),
+        "val_identities": len(dev_ids),
+        "identity_overlap": 0,
+        "sha256_overlap": 0,
+        "calibration_and_sealed_eval_loaded": False,
+    }
+    return train_items, dev_items, len(train_ids), meta
+
+
+def _compute_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
-    digest = h.hexdigest()
+    return h.hexdigest()
+
+
+def _verify_sha256(path: Path, expected_sha256: str) -> str:
+    digest = _compute_sha256(path)
     if digest.lower() != expected_sha256.strip().lower():
         raise ValueError(f"Teacher SHA-256 mismatch: expected {expected_sha256}, got {digest}.")
     return digest
@@ -350,12 +442,22 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
         teacher_input_name = teacher_sess.get_inputs()[0].name
 
     sidecar = load_sidecar_labels(args.labels_jsonl)
-    train_items, val_items, num_classes, split_meta = scan_identity_splits(
-        safe_data,
-        val_protocol=args.val_protocol,
-        sidecar_labels=sidecar,
-        seed=args.seed,
-    )
+    manifest_arg = getattr(args, "protocol_manifest", None)
+    if manifest_arg is not None:
+        train_items, val_items, num_classes, split_meta = load_authoritative_manifest_splits(
+            safe_data,
+            manifest_arg,
+            sidecar_labels=sidecar,
+        )
+        effective_val_protocol = "identity_disjoint"
+    else:
+        train_items, val_items, num_classes, split_meta = scan_identity_splits(
+            safe_data,
+            val_protocol=args.val_protocol,
+            sidecar_labels=sidecar,
+            seed=args.seed,
+        )
+        effective_val_protocol = args.val_protocol
     eff_bs = min(args.batch_size, len(train_items))
     train_loader = DataLoader(
         ManifestFaceDataset(train_items, augment=True),
@@ -532,7 +634,7 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
         model.eval()
         arcface.eval()
 
-        if args.val_protocol == "identity_disjoint":
+        if effective_val_protocol == "identity_disjoint":
             max_val = max(2, int(getattr(args, "max_val_samples", 2048)))
             all_embs = []
             all_lbls = []
@@ -578,7 +680,7 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
         train_acc = 100.0 * correct / max(1, total)
         rec = {
             "epoch": epoch,
-            "val_protocol": args.val_protocol,
+            "val_protocol": effective_val_protocol,
             "split_meta": split_meta,
             "routing_mode": args.routing_mode,
             "use_counterfactual_utility": bool(args.use_counterfactual_utility),
@@ -633,6 +735,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", choices=("recognition", "hard_shared", "mmoe", "ple", "prime"), default="prime")
     parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--protocol-manifest", type=Path, default=None, help="Authoritative protocol_manifest.json (trains on train, validates on dev only).")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--labels-jsonl", type=Path, default=None)
     parser.add_argument("--val-protocol", choices=("identity_disjoint", "closed_set"), default="identity_disjoint")
