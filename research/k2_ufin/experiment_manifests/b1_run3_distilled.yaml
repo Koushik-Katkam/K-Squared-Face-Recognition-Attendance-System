@@ -1,0 +1,27 @@
+experiment_id: b1-run3-distilled
+status: frozen_baseline
+parent: null
+hypothesis: Custom Stage B CNN with frozen SFace relational Gram distillation (weight 0.3).
+architecture: k2_ufin_stage_b_128d
+seed: 0
+seed_note: Exact historical seed must be recovered from original Kaggle notebook logs.
+data_manifest_sha256: PENDING_RECOVERY
+teacher_sha256: 0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79
+code_commit: 1dfa2b316f41798a20c8a7be35d058c73c574730
+label_masks: true
+parameter_budget: 4618947
+gpu_seconds_budget: RECORDED_ON_TESLA_T4
+artifact_digests:
+  onnx_sha256: 6bbade5e931f9ff85ab62a00d30d98f3ee7a80fa5f9bb3e116195abb935a0b4c
+  best_pt_sha256: 93d225073f691179812b04741c6f3e1499aa3d3ea11ed17948d2eacd805bdd64
+  final_pt_sha256: 66f3dfe3021aff62b897e98d75da2ba9a9a7bce4a35c7c89825da5fbf77d4c98
+annotation_coverage:
+  pad_labeled: 0
+  quality_labeled: 0
+primary_metrics:
+  - centroid_top1_acc
+  - eer
+  - tar_at_far_1e2
+  - tar_at_far_1e3
+sealed_evaluation: external_only
+promotion: frozen_research_only

@@ -1,15 +1,14 @@
 """
 K²-UFIN — Corrected Deeper Stage B Backbone with Global Depthwise Convolution (GDC).
 Incorporates architectural improvements:
-1. True Inverted Residual blocks with expansion ratio t in [2, 4], targeting ~2.7M parameters.
+1. True Inverted Residual blocks with expansion ratio t in [2, 4] (4,618,947 trainable parameters in 128-D config; 5,002,947 including a 3,000-class ArcFace head).
 2. Global Depthwise Convolution (GDC) over 7x7 spatial feature map, eliminating Global Average Pooling.
 3. Decoupled Early-Layer PAD Branch (taps 28x28 texture representations).
 4. Parametric Quality Assessment Head.
 5. Relational Knowledge Distillation loss module for cross-dimension teacher comparison.
 """
 
-import math
-from typing import Tuple, Optional
+from typing import Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -199,7 +198,7 @@ def count_parameters(model: nn.Module) -> int:
 if __name__ == "__main__":
     net = K2UFINStageB(embedding_dim=128)
     params = count_parameters(net)
-    print(f"K²-UFIN Stage B Model Initialized.")
+    print("K²-UFIN Stage B Model Initialized.")
     print(f"Total Trainable Parameters: {params:,} ({params / 1e6:.2f}M)")
 
     dummy_crop = torch.randn(4, 3, 112, 112)
