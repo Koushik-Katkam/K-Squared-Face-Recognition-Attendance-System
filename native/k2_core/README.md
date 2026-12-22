@@ -33,7 +33,7 @@ Environment: Windows 11, CPython 3.12.10, `k2_core_py 0.1.0` (`--release` wheel 
 
 ### Phase 3 GIL Mutation-Safety & Controlled-Thread Randomized Benchmark (`benchmarks/polyglot_phase3_benchmark.py`)
 
-- **GIL soundness fix:** `py_search_exact_roster_batch_numpy(..., strict_readonly=False)` releases the GIL (`py.allow_threads`) **only** when both arrays have `flags.writeable == False`, preventing concurrent Python mutation while Rust borrows raw slices. Writable arrays execute safely while holding the GIL (or fail closed with `ValueError` when `strict_readonly=True`).
+- **Buffer-ownership contract (experimental only — NOT for production):** `py_search_exact_roster_batch_numpy(..., strict_readonly=False, copy_if_writable=True)` releases the GIL zero-copy **only** when both arrays have `flags.writeable == False`. For writable arrays (including views over writable base buffers), `copy_if_writable=True` copies only the writable buffer(s) into private Rust-owned `Vec<f32>` inside the GIL before releasing it; `copy_if_writable=False` holds the GIL; `strict_readonly=True` rejects writable arrays with `ValueError`.
 - **Controlled-thread finding (`OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`, randomized execution order, baseline RSS `53.5 MB`):**
   - `20 × 300`: NumPy BLAS **`0.0431 / 0.0475 ms`** vs Rust read-only `0.1387 / 0.1470 ms` (`3.2×` faster in NumPy; `51,752 B` vs `578 B` Py peak).
   - `20 × 1,000`: NumPy BLAS **`0.1279 / 0.2367 ms`** vs Rust read-only `0.4617 / 0.5167 ms` (`3.6×` faster in NumPy; `163,752 B` vs `624 B` Py peak).

@@ -27,22 +27,22 @@ fn py_search_exact_roster(query: Vec<f32>, gallery_flat: Vec<f32>, n: usize, dim
     search_exact_roster(&query, &gallery_flat, n, dim).map_err(PyValueError::new_err)
 }
 
-/// Experimental zero-copy batched roster search over contiguous float32 NumPy arrays.
-/// Fails closed if either input is non-C-contiguous or has mismatched embedding width.
-///
-/// Soundness & GIL release policy:
-/// - Releases the GIL (`py.allow_threads`) ONLY when both arrays are marked read-only
-///   (`flags.writeable == False`), preventing concurrent Python mutation while Rust borrows
-///   the raw slices.
-/// - When either array is writable, executes safely while holding the GIL (unless
-///   `strict_readonly=True`, in which case it fails closed with `ValueError`).
+/// EXPERIMENTAL ONLY — NOT FOR PRODUCTION (NumPy BLAS remains the production cosine-search baseline).
+/// Batched roster search over C-contiguous float32 NumPy arrays with a defensible buffer-ownership contract:
+/// - Non-writeable buffers (`flags.writeable == False`): borrowed zero-copy; GIL released via `py.allow_threads`.
+/// - Writeable buffers:
+///   - `strict_readonly=True`: fails closed with `ValueError`.
+///   - `copy_if_writable=True` (default): copies writable buffer(s) into private Rust-owned `Vec<f32>`
+///     while holding the GIL, then releases the GIL with zero shared mutable aliasing.
+///   - `copy_if_writable=False`: borrows while holding the GIL (never releases GIL on writable memory).
 #[pyfunction]
-#[pyo3(signature = (queries, gallery, strict_readonly=false))]
+#[pyo3(signature = (queries, gallery, strict_readonly=false, copy_if_writable=true))]
 fn py_search_exact_roster_batch_numpy<'py>(
     py: Python<'py>,
     queries: PyReadonlyArray2<'py, f32>,
     gallery: PyReadonlyArray2<'py, f32>,
     strict_readonly: bool,
+    copy_if_writable: bool,
 ) -> PyResult<(Bound<'py, PyArray1<usize>>, Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<f32>>)> {
     let q_shape = queries.shape();
     let g_shape = gallery.shape();
@@ -71,8 +71,16 @@ fn py_search_exact_roster_batch_numpy<'py>(
     let g_slice = gallery
         .as_slice()
         .map_err(|_| PyValueError::new_err("gallery array must be C-contiguous float32"))?;
+
     let (idx, scores, margins) = if both_immutable {
         py.allow_threads(|| search_exact_roster_batch(q_slice, q_count, g_slice, n, g_dim))
+            .map_err(PyValueError::new_err)?
+    } else if copy_if_writable {
+        let q_owned: Vec<f32> = if q_writeable { q_slice.to_vec() } else { Vec::new() };
+        let g_owned: Vec<f32> = if g_writeable { g_slice.to_vec() } else { Vec::new() };
+        let q_ref: &[f32] = if q_writeable { &q_owned } else { q_slice };
+        let g_ref: &[f32] = if g_writeable { &g_owned } else { g_slice };
+        py.allow_threads(|| search_exact_roster_batch(q_ref, q_count, g_ref, n, g_dim))
             .map_err(PyValueError::new_err)?
     } else {
         search_exact_roster_batch(q_slice, q_count, g_slice, n, g_dim).map_err(PyValueError::new_err)?

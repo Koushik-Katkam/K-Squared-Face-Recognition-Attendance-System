@@ -244,6 +244,17 @@ def test_readonly_gil_guard_near_ties_thresholds_and_adversarial_numerics():
     with pytest.raises(ValueError, match="strict_readonly"):
         k2_core_py.py_search_exact_roster_batch_numpy(q, g, strict_readonly=True)
 
+    # Owned-copy mode (default) and GIL-held borrow mode must match identically.
+    oi, os_, om = k2_core_py.py_search_exact_roster_batch_numpy(q, g, strict_readonly=False, copy_if_writable=True)
+    gi, gs, gm = k2_core_py.py_search_exact_roster_batch_numpy(q, g, strict_readonly=False, copy_if_writable=False)
+    assert np.array_equal(oi, gi) and np.allclose(os_, gs) and np.allclose(om, gm)
+
+    # Writable base alias shared by a NumPy view must still be caught as writeable.
+    g_alias = g[:2]
+    assert g_alias.flags.writeable
+    with pytest.raises(ValueError, match="strict_readonly"):
+        k2_core_py.py_search_exact_roster_batch_numpy(q, g_alias, strict_readonly=True)
+
     q_ro = q.copy()
     g_ro = g.copy()
     q_ro.setflags(write=False)
