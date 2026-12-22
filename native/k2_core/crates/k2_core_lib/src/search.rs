@@ -1,4 +1,28 @@
-//! Exact Top-K cosine similarity retrieval with top1-top2 margin calculation.
+//! Exact Top-K cosine similarity retrieval (single and batched) with top1-top2 margin.
+
+/// Computes dot product with 4-way accumulator unrolling to aid LLVM auto-vectorization
+/// while remaining 100% safe Rust (`#![forbid(unsafe_code)]`).
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let len = a.len();
+    let chunks = len / 4;
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    for c in 0..chunks {
+        let base = c * 4;
+        s0 += a[base] * b[base];
+        s1 += a[base + 1] * b[base + 1];
+        s2 += a[base + 2] * b[base + 2];
+        s3 += a[base + 3] * b[base + 3];
+    }
+    let mut total = (s0 + s1) + (s2 + s3);
+    for d in (chunks * 4)..len {
+        total += a[d] * b[d];
+    }
+    total
+}
 
 /// Searches `gallery` (`n` rows of length `dim`, contiguous row-major) for `query` (`dim`).
 /// Returns `(top1_index, top1_score, top1_minus_top2_margin)`.
@@ -15,10 +39,7 @@ pub fn search_exact_roster(query: &[f32], gallery: &[f32], n: usize, dim: usize)
 
     for i in 0..n {
         let row = &gallery[i * dim..(i + 1) * dim];
-        let mut dot = 0.0_f32;
-        for d in 0..dim {
-            dot += row[d] * query[d];
-        }
+        let dot = dot_f32(row, query);
         if !dot.is_finite() {
             return Err("non-finite similarity score");
         }
@@ -34,6 +55,45 @@ pub fn search_exact_roster(query: &[f32], gallery: &[f32], n: usize, dim: usize)
     Ok((top1_idx, top1, margin))
 }
 
+/// Batched zero-copy-ready exact roster search over contiguous row-major slices:
+/// `queries`: `[q_count, dim]`, `gallery`: `[n, dim]`.
+/// Returns `(top1_indices, top1_scores, margins)` of length `q_count`.
+pub fn search_exact_roster_batch(
+    queries: &[f32],
+    q_count: usize,
+    gallery: &[f32],
+    n: usize,
+    dim: usize,
+) -> Result<(Vec<usize>, Vec<f32>, Vec<f32>), &'static str> {
+    if n == 0 || dim == 0 {
+        return Err("gallery must be non-empty");
+    }
+    if q_count == 0 {
+        if !queries.is_empty() {
+            return Err("shape mismatch");
+        }
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let expected_q = q_count.checked_mul(dim).ok_or("query size overflow")?;
+    let expected_g = n.checked_mul(dim).ok_or("gallery size overflow")?;
+    if queries.len() != expected_q || gallery.len() != expected_g {
+        return Err("shape mismatch");
+    }
+
+    let mut out_idx = Vec::with_capacity(q_count);
+    let mut out_score = Vec::with_capacity(q_count);
+    let mut out_margin = Vec::with_capacity(q_count);
+
+    for qi in 0..q_count {
+        let q = &queries[qi * dim..(qi + 1) * dim];
+        let (idx, score, margin) = search_exact_roster(q, gallery, n, dim)?;
+        out_idx.push(idx);
+        out_score.push(score);
+        out_margin.push(margin);
+    }
+    Ok((out_idx, out_score, out_margin))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,5 +106,27 @@ mod tests {
         assert_eq!(idx, 1);
         assert!((score - 1.0).abs() < 1e-6);
         assert!((margin - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn batch_handles_empty_queries_and_matches_single() {
+        let g = [0.6_f32, 0.8, 1.0, 0.0, 0.0, 1.0];
+        let (empty_i, empty_s, empty_m) = search_exact_roster_batch(&[], 0, &g, 3, 2).unwrap();
+        assert!(empty_i.is_empty() && empty_s.is_empty() && empty_m.is_empty());
+
+        let qs = [1.0_f32, 0.0, 0.0, 1.0];
+        let (bi, bs, bm) = search_exact_roster_batch(&qs, 2, &g, 3, 2).unwrap();
+        assert_eq!(bi, vec![1, 2]);
+        assert!((bs[0] - 1.0).abs() < 1e-6);
+        assert!((bs[1] - 1.0).abs() < 1e-6);
+        assert!((bm[0] - 0.4).abs() < 1e-6);
+        assert!((bm[1] - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejects_empty_gallery_and_non_finite() {
+        assert!(search_exact_roster(&[1.0, 0.0], &[], 0, 2).is_err());
+        assert!(search_exact_roster(&[f32::NAN, 0.0], &[1.0, 0.0], 1, 2).is_err());
+        assert!(search_exact_roster_batch(&[1.0], 1, &[1.0, 0.0], 1, 2).is_err());
     }
 }

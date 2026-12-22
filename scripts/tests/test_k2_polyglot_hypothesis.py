@@ -187,3 +187,44 @@ def test_differential_parity_python_vs_rust_k2_core_py():
         slots = [(s["slot_id"], s["day"], s["start_min"], s["end_min"], s["resource_id"]) for s in case["slots"]]
         assert k2_core_py.py_find_timetable_conflicts(slots) == _py_find_conflicts(slots)
 
+
+def test_zerocopy_numpy_batch_parity_and_c_contiguous_guard():
+    import numpy as np
+
+    k2_core_py = pytest.importorskip("k2_core_py")
+    rng = np.random.default_rng(123)
+    queries = rng.standard_normal((8, 128)).astype(np.float32)
+    queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+    gallery = rng.standard_normal((150, 128)).astype(np.float32)
+    gallery /= np.linalg.norm(gallery, axis=1, keepdims=True)
+
+    sims = queries @ gallery.T
+    expected_idx = np.argmax(sims, axis=1)
+    expected_top1 = sims[np.arange(queries.shape[0]), expected_idx]
+    expected_margin = expected_top1 - np.partition(sims, -2, axis=1)[:, -2]
+
+    rs_idx, rs_top1, rs_margin = k2_core_py.py_search_exact_roster_batch_numpy(queries, gallery)
+    assert np.array_equal(expected_idx, np.asarray(rs_idx, dtype=np.int64))
+    assert float(np.max(np.abs(expected_top1 - rs_top1))) < 1e-5
+    assert float(np.max(np.abs(expected_margin - rs_margin))) < 1e-5
+
+    # Fortran-order (non-C-contiguous) must fail closed instead of silently misreading strides.
+    with pytest.raises(ValueError, match="C-contiguous"):
+        k2_core_py.py_search_exact_roster_batch_numpy(np.asfortranarray(queries), gallery)
+    with pytest.raises(ValueError, match="C-contiguous"):
+        k2_core_py.py_search_exact_roster_batch_numpy(queries, np.asfortranarray(gallery))
+
+    # Empty query batch succeeds cleanly; mismatched width fails closed.
+    empty_q = np.empty((0, 128), dtype=np.float32)
+    ei, es, em = k2_core_py.py_search_exact_roster_batch_numpy(empty_q, gallery)
+    assert len(ei) == len(es) == len(em) == 0
+    with pytest.raises(ValueError, match="dimensions must match"):
+        k2_core_py.py_search_exact_roster_batch_numpy(queries[:, :64].copy(), gallery)
+
+    # Reconciliation parity across the 64-element linear/BTreeSet boundary.
+    for count in (62, 63, 64, 65, 66):
+        cands = [(f"S{i % 25:02d}", float(rng.uniform(0.1, 0.99)), i // 16, i % 16) for i in range(count)]
+        assert [(x[0], x[2], x[3]) for x in k2_core_py.py_reconcile_candidates(cands, 0.4)] == [
+            (x[0], x[2], x[3]) for x in _py_reconcile(cands, 0.4)
+        ]
+

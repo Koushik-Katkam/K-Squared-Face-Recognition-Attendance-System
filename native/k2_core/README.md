@@ -1,4 +1,4 @@
-# K² Native Core (`k2_core`) — Polyglot Phase 0 + Phase 1
+# K² Native Core (`k2_core`) — Polyglot Phase 0 / 1 / 2
 
 Pure safe Rust (`#![forbid(unsafe_code)]`) decision core for K²-FRS with zero network, database, or platform I/O dependencies, exposed to Python via PyO3 (`k2_core_py`).
 
@@ -6,61 +6,58 @@ Pure safe Rust (`#![forbid(unsafe_code)]`) decision core for K²-FRS with zero n
 
 - `embedding.rs` — Strict unit L2-norm, finite-element, and dimension validation.
 - `fusion.rs` — Deterministic dual-model score fusion clamped to `[-1.0, 1.0]`.
-- `reconcile.rs` — Deterministic multi-photo reconciliation (`select_unique_indices` uses an L1-friendly linear scan for `<= 64` candidates and `BTreeSet` for larger batches; zero duplicate student IDs or `(photo_index, face_index)` assignments).
+- `reconcile.rs` — Deterministic multi-photo reconciliation (`select_unique_linear` for `<= 64`, `select_unique_btree` for `> 64`; exact equivalence verified at `[0, 1, 2, 62, 63, 64, 65, 66, 128]` and via `proptest`).
 - `timetable.rs` — Pure half-open `[start_min, end_min)` timetable overlap and conflict detection.
-- `search.rs` — Reference cosine similarity search (retained for benchmarking only; see below).
+- `search.rs` — Reference single and experimental batched cosine similarity search (`dot_f32` 4-way unrolled).
 
-## Measured Local Benchmark (`benchmarks/polyglot_baseline.py`)
+## Phase 2 Benchmark (`benchmarks/polyglot_phase2_benchmark.py`)
 
-Environment: Windows 11, CPython 3.12.10, `k2_core_py 0.1.0` (`--release` wheel built via `maturin 1.16.0`), `dim=128`, `f32`, 20 queries.
+Environment: Windows 11, CPython 3.12.10, `k2_core_py 0.1.0` (`--release` wheel via `maturin 1.16.0`, `numpy = "0.24"`), `dim=128`, `f32`, C-contiguous guard enforced.
 
-### Cosine similarity search (20 queries × roster `N`)
+### Production baseline (NumPy BLAS) vs Experimental zero-copy Rust NumPy batched search
 
-| Roster `N` | NumPy BLAS (ms) | Rust PyO3 excl. list conv (ms) | Rust PyO3 incl. list conv (ms) |
-| ---: | ---: | ---: | ---: |
-| 60 | 0.0096 | 0.7220 | 0.7826 |
-| 300 | 0.0646 | 4.0524 | 3.8638 |
-| 1,000 | 0.2616 | 11.7542 | 14.4896 |
-| 5,000 | 0.5051 | 89.5895 | 94.1091 |
-| 20,000 | 1.4923 | 380.9557 | 392.7713 |
+| `q_count` | Roster `N` | NumPy BLAS p50 / p95 (ms) | Rust zero-copy p50 / p95 (ms) | Rust + contig copy p50 / p95 (ms) | Py peak bytes (NP / RS-zc / RS-copy) | Top-1 mismatch / max score err |
+| ---: | ---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | 60 | 0.0175 / 0.0194 | **0.0053 / 0.0054** | 0.0124 / 0.0126 | 3,876 / 432 / 31,248 | 0 / `1e-8` |
+| 1 | 300 | 0.0222 / 0.0265 | **0.0172 / 0.0175** | 0.0433 / 0.0536 | 5,756 / 432 / 154,128 | 0 / `3e-8` |
+| 1 | 1,000 | **0.0335 / 0.0501** | 0.0521 / 0.0524 | 0.1364 / 0.1584 | 11,356 / 432 / 512,528 | 0 / `3e-8` |
+| 1 | 5,000 | 0.1945 / 1.3913 | **0.1172 / 0.1921** | 1.1160 / 3.3093 | 43,356 / 432 / 2,560,528 | 0 / `3e-8` |
+| 1 | 20,000 | **0.1935 / 0.6058** | 0.8289 / 2.7143 | 5.7097 / 8.3498 | 163,356 / 432 / 10,240,528 | 0 / `0.0` |
+| 20 | 60 | **0.0372 / 0.1254** | 0.0632 / 0.0659 | 0.0734 / 0.0804 | 13,184 / 432 / 41,584 | 0 / `7e-8` |
+| 20 | 300 | 0.1443 / 3.6898 | **0.1408 / 0.4261** | 0.1629 / 0.3647 | 51,584 / 432 / 164,464 | 0 / `7e-8` |
+| 20 | 1,000 | 2.8265 / 6.4684 | **1.0105 / 1.6291** | 1.1100 / 1.9097 | 163,584 / 432 / 522,864 | 0 / `9e-8` |
+| 20 | 5,000 | **4.6101** / 12.9999 | 5.2987 / **5.9807** | 6.4521 / 10.4613 | 803,584 / 432 / 2,570,864 | 0 / `1.5e-7` |
+| 20 | 20,000 | **6.8530 / 13.9607** | 24.1525 / 26.1885 | 26.5715 / 27.5725 | 3,203,584 / 432 / 10,250,864 | 0 / `1.2e-7` |
 
-**Decision:** Keep NumPy BLAS for matrix cosine similarity search. Passing per-query Python lists across PyO3 is ~70×–255× slower than zero-copy NumPy `queries @ gallery.T`.
+**Decision:** Retain **NumPy BLAS** as the production cosine-search baseline (especially for large rosters `N >= 5,000` where SIMD/BLAS matrix-multiply dominates). Zero-copy Rust NumPy (`432 B` Python heap peak vs up to `3.2 MB` for NumPy's temporary similarity matrix) is kept as an experimental module; note that Fortran/non-C-contiguous arrays are explicitly rejected with `ValueError` after catching that `rust-numpy 0.24`'s `as_slice()` alone accepted F-order arrays.
 
-### Multi-photo reconciliation (400 candidates)
+### Multi-photo reconciliation (63 / 64 / 65 / 400 candidates)
 
-| Implementation | Time (ms) | Speedup |
-| --- | ---: | ---: |
-| Python reference | 0.1240 | 1.00× |
-| Rust PyO3 (`k2_core_py`) | 0.0445 | **2.79×** |
+| Candidates | Python p50 / p95 (ms) | Rust PyO3 p50 / p95 (ms) | Speedup (p50) | Py peak bytes (Py / Rs) | Parity |
+| ---: | :---: | :---: | ---: | :---: | :---: |
+| 63 | 0.0215 / 0.0217 | **0.0161 / 0.0175** | **1.34×** | 5,696 / 2,067 | exact |
+| 64 | 0.0195 / 0.0197 | **0.0152 / 0.0171** | **1.28×** | 5,600 / 1,802 | exact |
+| 65 | 0.0172 / 0.0177 | **0.0133 / 0.0150** | **1.29×** | 5,536 / 1,484 | exact |
+| 400 | 0.1206 / 0.1360 | **0.0775 / 0.0914** | **1.56×** | 9,008 / 3,180 | exact |
 
-**Decision:** Rust `k2_core_py` wins clearly on discrete multi-photo reconciliation, strict validation, score fusion, and timetable conflict checks, and can be formally bounded-checked with Kani.
+## Whole-Application Profile (`benchmarks/app_profile_summary.py`)
+
+| Stage | Backend | p50 (ms) | p95 (ms) | Migration Decision |
+| --- | --- | ---: | ---: | --- |
+| `cv2_jpeg_decode_1080p` | OpenCV 5.0.0 (`libjpeg`) | **25.4024** | 30.0391 | Defer C++ wrapper (already native C++) |
+| `cv2_resize_1080p_to_640x360` | OpenCV 5.0.0 | 0.4514 | 0.6585 | Defer C++ wrapper (already native C++) |
+| `numpy_blas_search_20x300x128` | NumPy BLAS | 0.1456 | 5.0165 | Retain NumPy BLAS |
+| `cv2_crop_norm_112x112_rgb` | OpenCV 5.0.0 + NumPy | 0.0992 | 0.1813 | Defer C++ wrapper |
+| `reconcile_400_rust_pyo3` | Rust `k2_core_py` | 0.0752 | 0.0887 | Keep Rust `k2_core_py` |
+| `json_dumps_60_records` | CPython C `_json` | 0.0551 | 0.0662 | Defer Go (C `_json` sub-0.1 ms) |
+| `timetable_conflicts_40_rust_pyo3` | Rust `k2_core_py` | 0.0098 | 0.0109 | Keep Rust `k2_core_py` |
+
+No Go or custom C++ migration was performed in Phase 2 because measured CPU bottlenecks are already inside native libraries (`libjpeg`, OpenCV 5.0.0, ONNX Runtime 1.31.0, NumPy BLAS, CPython `_json`).
 
 ## Verification
 
-### Unit tests (Windows or Linux)
-```powershell
-cargo test --manifest-path native/k2_core/Cargo.toml -p k2_core_lib
-```
-
-### Hypothesis property tests + Python-vs-Rust differential parity
-```powershell
-pytest scripts/tests/test_k2_polyglot_hypothesis.py -v
-```
-
-### Kani bounded model checking (WSL2 / Linux x86_64)
-Verified with `kani-verifier 0.68.0` / `CBMC 6.11.0`:
-- `proof_validate_rejects_wrong_dim_without_panic` — 0 of 85 failed (`0.04s`)
-- `proof_validate_rejects_non_finite` — 0 of 85 failed (`0.64s`)
-- `proof_fuse_scores_always_finite_and_bounded` — 0 of 11 failed (`1.01s`)
-- `proof_overlap_is_symmetric_and_respects_half_open_boundary` — 0 of 247 failed (`0.49s`)
-- `proof_eligibility_rejects_non_finite_or_below_threshold` — 0 of 4 failed (`0.05s`)
-- `proof_no_duplicate_student_or_face_for_three_candidates` — 0 of 2,761 failed (`21.57s`)
-
-```bash
-cd native/k2_core/crates/k2_core_lib
-CARGO_TARGET_DIR=/tmp/k2_core_kani cargo kani --default-unwind 8
-```
-
-## Experimental Rattle Specs
-
-Isolated specifications live in `research/experimental_rattle_verification/` and are **not** part of runtime or CI. Upstream `anthropics/rattle` is an unmaintained research preview requiring ~32 GB RAM and a 4–6 hour source bootstrap on Linux x86-64 AVX2, so local formal proofs run via Kani + Hypothesis instead.
+- **Rust unit + `proptest` (WSL2 Ubuntu):** `8/8` unit tests (`0.00s`) + `5/5` `proptest` suites (`250` cases each, `0.44s`), covering empty inputs, duplicates, `NaN`/`±Inf`, malformed IDs/intervals, and exact parity across `[0, 1, 2, 62, 63, 64, 65, 66, 128]`.
+  - *Toolchain note:* On Windows `x86_64-pc-windows-gnu`, `proptest 1.12` pulls in `getrandom 0.4` which requires `dlltool.exe`. Run `cargo test -p k2_core_lib` on Linux/WSL2 or MSVC.
+- **Hypothesis + Python-vs-Rust differential parity:** `6 passed in 2.04s` (including C-contiguous guard rejecting F-order arrays and 62–66 boundary parity).
+- **Kani bounded model checking (`kani-verifier 0.68.0` / `CBMC 6.11.0`, Phase 1):** `6/6` harnesses verified (`0` failures; `proof_no_duplicate_student_or_face_for_three_candidates` checked `2,761` properties in `21.57s`).
+- **Experimental Rattle specs:** Isolated under `research/experimental_rattle_verification/` (not in runtime or CI; upstream `anthropics/rattle` needs ~32 GB RAM / 4–6 hr bootstrap on Linux x86-64 AVX2 vs `7.6 GiB` WSL2 RAM).

@@ -10,4 +10,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 k2_core_lib = { path = "../k2_core_lib" }
+numpy = "0.24"
 pyo3 = { version = "0.24", features = ["extension-module"] }
