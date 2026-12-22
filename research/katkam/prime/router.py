@@ -50,11 +50,12 @@ class UtilityBudgetRouter(nn.Module):
     ) -> tuple[dict[str, torch.Tensor], set[int], torch.Tensor]:
         if routing_mode not in {"batch", "per_image"}:
             raise ValueError(f"Unsupported routing_mode '{routing_mode}'. Expected 'batch' or 'per_image'.")
-        batch_size = int(shared_feat.shape[0])
+        is_per_image = sparse and routing_mode == "per_image"
+        batch_size = int(shared_feat.shape[0]) if not torch.jit.is_tracing() or is_per_image else -1
         ctx = self.pool(shared_feat)
         weights: dict[str, torch.Tensor] = {}
         active_indices: set[int] = set()
-        expected_cost = torch.tensor(0.0, device=shared_feat.device, dtype=shared_feat.dtype)
+        expected_cost = ctx.new_zeros(())
         sample_counts = [0 for _ in range(self.num_experts)]
 
         for t in self.tasks:
@@ -64,21 +65,30 @@ class UtilityBudgetRouter(nn.Module):
                 if routing_mode == "batch":
                     # Batch-level mean utility selects a shared expert subset across the batch.
                     mean_scores = probs.mean(dim=0)
-                    topk_idx = torch.topk(mean_scores, k=self.top_k).indices.tolist()
-                    if t == "pad" and mandatory_pad_expert not in topk_idx:
-                        topk_idx[-1] = mandatory_pad_expert
-                    mask = torch.zeros(self.num_experts, device=probs.device, dtype=probs.dtype)
-                    mask[topk_idx] = 1.0
-                    for idx in topk_idx:
-                        active_indices.add(int(idx))
-                        sample_counts[int(idx)] += batch_size
+                    if torch.jit.is_tracing():
+                        # Pure comparison mask avoids ScatterElements dtype/optimizer bugs in ORT.
+                        kth_val = torch.topk(mean_scores, k=self.top_k).values[-1]
+                        mask = (mean_scores >= kth_val).to(probs.dtype)
+                        if t == "pad":
+                            pad_vec = torch.arange(self.num_experts, device=probs.device) == mandatory_pad_expert
+                            mask = torch.maximum(mask, pad_vec.to(probs.dtype))
+                        active_indices.update(range(self.num_experts))
+                    else:
+                        topk_idx = torch.topk(mean_scores, k=self.top_k).indices.tolist()
+                        if t == "pad" and mandatory_pad_expert not in topk_idx:
+                            topk_idx[-1] = mandatory_pad_expert
+                        mask = torch.zeros(self.num_experts, device=probs.device, dtype=probs.dtype)
+                        mask[topk_idx] = 1.0
+                        for idx in topk_idx:
+                            active_indices.add(int(idx))
+                            sample_counts[int(idx)] += batch_size
                     masked = probs * mask.unsqueeze(0)
                     w = masked / masked.sum(dim=-1, keepdim=True).clamp_min(1e-8)
                 else:
                     # Per-image routing selects top-k independently for every sample in the batch.
                     topk_vals = torch.topk(probs, k=self.top_k, dim=-1).indices  # [B, k]
                     mask = torch.zeros_like(probs)
-                    mask.scatter_(1, topk_vals, 1.0)
+                    mask = mask.scatter(1, topk_vals, probs.new_ones(topk_vals.shape))
                     if t == "pad":
                         mask[:, mandatory_pad_expert] = 1.0
                     for idx in range(self.num_experts):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -17,6 +18,27 @@ from .candidate_builder import build_candidate_model
 from .lineage import LineageLedger
 from .scheduler import ComputeCreditScheduler
 from .search_space import CandidateConfig
+
+ALLOWED_TRUSTED_FAMILIES: frozenset[str] = frozenset({"recognition", "hard_shared", "mmoe", "ple", "prime"})
+
+
+def validate_trusted_candidate_config(cfg: CandidateConfig) -> None:
+    """Restrict GENESIS strictly to typed, pre-approved model families (no unrestricted code)."""
+    if not isinstance(cfg, CandidateConfig):
+        raise TypeError("GENESIS accepts only typed CandidateConfig instances.")
+    if cfg.family not in ALLOWED_TRUSTED_FAMILIES:
+        raise ValueError(
+            f"GENESIS refuses untrusted candidate family '{cfg.family}'. "
+            f"Allowed trusted families: {sorted(ALLOWED_TRUSTED_FAMILIES)}."
+        )
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -67,19 +89,35 @@ def run_candidate_isolated(
     *,
     evaluator_script: Path,
     repo_root: Path,
+    trusted_evaluator_dir: Path | None = None,
+    expected_evaluator_sha256: str | None = None,
     max_params: int = 25_000_000,
     timeout_seconds: float = 30.0,
 ) -> tuple[bool, dict[str, float], int, float, bool, int]:
     """
-    Execute a single candidate build + trusted external evaluator in an isolated subprocess
-    with enforceable timeout, clean termination, and parent-measured wall-time accounting.
+    Execute a single trusted typed candidate config + allowlisted external evaluator in an
+    isolated subprocess with enforceable timeout, clean termination, and parent-measured
+    wall-time accounting. Refuses unrestricted candidate code.
     Returns `(eligible, metrics, param_count, wall_time_s, timed_out, exit_code)`.
     """
+    validate_trusted_candidate_config(cfg)
     if timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be positive.")
     eval_path = evaluator_script.resolve()
     if not eval_path.is_file():
         raise FileNotFoundError(f"Trusted evaluator script not found: {eval_path}")
+    if trusted_evaluator_dir is not None:
+        allow_dir = trusted_evaluator_dir.resolve()
+        if allow_dir not in eval_path.parents:
+            raise PermissionError(
+                f"Evaluator script '{eval_path}' is outside trusted_evaluator_dir '{allow_dir}'."
+            )
+    if expected_evaluator_sha256 is not None:
+        actual_sha = _sha256_file(eval_path)
+        if actual_sha.lower() != expected_evaluator_sha256.strip().lower():
+            raise ValueError(
+                f"Evaluator SHA-256 mismatch: expected {expected_evaluator_sha256}, got {actual_sha}."
+            )
 
     with tempfile.TemporaryDirectory(prefix="katkam_genesis_") as tmpdir:
         in_file = Path(tmpdir) / "input.json"
@@ -142,6 +180,8 @@ class GenesisRunner:
         evaluator_fn: Callable[[CandidateConfig, nn.Module], tuple[bool, dict[str, float], float]] | None = None,
         *,
         evaluator_script: Path | None = None,
+        trusted_evaluator_dir: Path | None = None,
+        expected_evaluator_sha256: str | None = None,
         repo_root: Path | None = None,
         timeout_seconds: float = 30.0,
         max_params: int = 25_000_000,
@@ -152,6 +192,8 @@ class GenesisRunner:
         self.ledger = LineageLedger(ledger_path)
         self.evaluator_fn = evaluator_fn
         self.evaluator_script = evaluator_script
+        self.trusted_evaluator_dir = trusted_evaluator_dir
+        self.expected_evaluator_sha256 = expected_evaluator_sha256
         self.repo_root = repo_root or Path(__file__).resolve().parents[3]
         self.timeout_seconds = float(timeout_seconds)
         self.max_params = max_params
@@ -165,6 +207,7 @@ class GenesisRunner:
     ) -> list[CandidateOutcome]:
         outcomes: list[CandidateOutcome] = []
         for cand_id, parent_id, hypothesis, cfg in candidates:
+            validate_trusted_candidate_config(cfg)
             if not self.scheduler.can_allocate(gpu_seconds=est_gpu_seconds_each, cpu_seconds=est_cpu_seconds_each):
                 break
             self.scheduler.allocate(gpu_seconds=est_gpu_seconds_each, cpu_seconds=est_cpu_seconds_each)
@@ -173,6 +216,8 @@ class GenesisRunner:
                     cfg,
                     evaluator_script=self.evaluator_script,
                     repo_root=self.repo_root,
+                    trusted_evaluator_dir=self.trusted_evaluator_dir,
+                    expected_evaluator_sha256=self.expected_evaluator_sha256,
                     max_params=self.max_params,
                     timeout_seconds=self.timeout_seconds,
                 )

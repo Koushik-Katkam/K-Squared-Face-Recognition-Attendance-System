@@ -220,11 +220,41 @@ def test_genesis_credit_cap_kill_switch_and_lineage(tmp_path: Path):
 def test_katkam_prime_onnx_export_parity(tmp_path: Path):
     pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
-    model = KatkamPrime(embedding_dim=128, top_k=3).eval()
-    manifest = export_embedding_onnx("prime", model, tmp_path / "onnx_out", embedding_dim=128, parity_inputs=2)
-    assert manifest["production_approved"] is False
-    assert manifest["max_abs_error"] < 1e-4
-    assert len(manifest["sha256"]) == 64
+    model = KatkamPrime(embedding_dim=128, top_k=2).eval()
+    dense_m = export_embedding_onnx(
+        "prime",
+        model,
+        tmp_path / "onnx_dense",
+        embedding_dim=128,
+        export_mode="dense",
+        routing_mode="batch",
+        test_batch_sizes=(1, 2, 4),
+        checkpoint_meta={"sparse_top_k": 2, "val_protocol": "identity_disjoint"},
+        parity_inputs=1,
+    )
+    assert dense_m["export_mode"] == "dense"
+    assert dense_m["dynamic_batch_supported"] is True
+    assert dense_m["tested_batch_sizes"] == [1, 2, 4]
+    assert dense_m["val_protocol"] == "identity_disjoint"
+    assert dense_m["production_approved"] is False
+    assert dense_m["max_abs_error"] < 1e-4
+
+    sparse_m = export_embedding_onnx(
+        "prime",
+        model,
+        tmp_path / "onnx_sparse",
+        embedding_dim=128,
+        export_mode="sparse",
+        routing_mode="batch",
+        checkpoint_meta={"sparse_top_k": 2, "val_protocol": "identity_disjoint"},
+        parity_inputs=1,
+    )
+    assert sparse_m["export_mode"] == "sparse"
+    assert sparse_m["dynamic_batch_supported"] is False
+    assert sparse_m["tested_batch_sizes"] == [1]
+    assert sparse_m["sparse_top_k"] == 2
+    assert sparse_m["production_approved"] is False
+    assert sparse_m["max_abs_error"] < 1e-4
 
 
 def test_prime_per_image_vs_batch_routing_and_evolve_mask_persistence():
@@ -276,6 +306,60 @@ def test_genesis_isolated_worker_and_timeout_termination(tmp_path: Path):
         cfg, evaluator_script=slow_eval, repo_root=REPO_ROOT, max_params=30_000_000, timeout_seconds=0.8
     )
     assert eligible2 is False and timed_out2 is True
+
+    # Reject evaluator outside trusted_evaluator_dir allowlist and SHA-256 mismatch.
+    allow_dir = tmp_path / "allowlist"
+    allow_dir.mkdir()
+    with pytest.raises(PermissionError, match="outside trusted_evaluator_dir"):
+        run_candidate_isolated(
+            cfg,
+            evaluator_script=good_eval,
+            repo_root=REPO_ROOT,
+            trusted_evaluator_dir=allow_dir,
+        )
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        run_candidate_isolated(
+            cfg,
+            evaluator_script=good_eval,
+            repo_root=REPO_ROOT,
+            expected_evaluator_sha256="0" * 64,
+        )
+
+
+def test_chunked_val_parity_and_dataset_prep_four_partitions(tmp_path: Path):
+    from PIL import Image
+    import numpy as np
+    from katkam.prepare_dataset import prepare_four_partition_manifest
+    from katkam.train import compute_identity_disjoint_val_score
+
+    # Verify chunked validation matches exact full pairwise matrix.
+    rng = np.random.default_rng(9)
+    embs = torch.from_numpy(rng.standard_normal((25, 16)).astype(np.float32))
+    labels = torch.tensor([i % 5 for i in range(25)], dtype=torch.long)
+    small_chunk = compute_identity_disjoint_val_score(embs, labels, chunk_size=4)
+    full_chunk = compute_identity_disjoint_val_score(embs, labels, chunk_size=100)
+    assert small_chunk == full_chunk
+
+    # Verify 4-partition dataset preparation detects duplicates & isolates identities.
+    data_dir = tmp_path / "raw_licensed"
+    first_img_bytes = None
+    for i in range(8):
+        d = data_dir / f"person_{i:02d}"
+        d.mkdir(parents=True)
+        for j in range(2):
+            p = d / f"shot_{j}.png"
+            arr = rng.integers(0, 255, size=(32, 32, 3), dtype=np.uint8)
+            Image.fromarray(arr).save(p)
+            if i == 0 and j == 0:
+                first_img_bytes = p.read_bytes()
+    # Add an exact cross-identity duplicate (must be skipped/counted).
+    (data_dir / "person_01" / "dup_of_0.png").write_bytes(first_img_bytes)
+
+    manifest_path = tmp_path / "protocol_manifest.json"
+    summary = prepare_four_partition_manifest(data_dir, manifest_path, seed=42)
+    assert summary["exact_duplicates_skipped"] == 1
+    assert summary["cross_identity_exact_collisions"] == 1
+    assert set(summary["split_counts"].keys()) == {"train", "dev", "calibration", "sealed_eval"}
 
 
 def test_katkam_cpu_smoke_train_disjoint_masks_and_checkpoint_resume(tmp_path: Path, monkeypatch):

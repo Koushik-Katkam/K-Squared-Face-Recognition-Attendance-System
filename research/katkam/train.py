@@ -36,7 +36,13 @@ from dataset_manifest import resolve_safe_path
 from katkam.baselines import KatkamHardShared, KatkamMMoE, KatkamPLE
 from katkam.blocks import count_trainable_parameters
 from katkam.evolve import DynamicSparseMaskScheduler
-from katkam.prime import KatkamPrime, KatkamPrimeLoss, apply_pcgrad, compute_counterfactual_utility
+from katkam.prime import (
+    KatkamPrime,
+    KatkamPrimeLoss,
+    apply_pcgrad,
+    compute_counterfactual_utility,
+    expert_load_balance_loss,
+)
 from katkam.specialists import ArcFaceHead, KatkamRecognitionSpecialist, RelationalDistillationLoss
 
 VALID_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -257,19 +263,44 @@ def compute_masked_aux_losses(
     return quality_loss, pad_loss
 
 
-def compute_identity_disjoint_val_score(embs: torch.Tensor, labels: torch.Tensor) -> dict[str, float]:
-    """Compute simple cosine verification separation on unseen validation identities."""
-    if embs.size(0) < 2:
+def compute_identity_disjoint_val_score(
+    embs: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    chunk_size: int = 128,
+) -> dict[str, float]:
+    """
+    Memory-bounded chunked cosine verification separation on unseen validation identities.
+    Computes genuine/impostor statistics in `[chunk_size, M]` strips so the full `[M, M]`
+    similarity matrix is never materialized in memory.
+    """
+    m = int(embs.size(0))
+    if m < 2:
         return {"val_pair_count": 0.0, "val_genuine_mean": 0.0, "val_impostor_mean": 0.0, "val_sep": 0.0}
     normed = F.normalize(embs.float(), dim=-1)
-    sims = normed @ normed.T
-    tri = torch.triu(torch.ones_like(sims, dtype=torch.bool), diagonal=1)
-    same = (labels.unsqueeze(0) == labels.unsqueeze(1)) & tri
-    diff = (labels.unsqueeze(0) != labels.unsqueeze(1)) & tri
-    gen_m = float(sims[same].mean().item()) if bool(same.any().item()) else 0.0
-    imp_m = float(sims[diff].mean().item()) if bool(diff.any().item()) else 0.0
+    lbl_cpu = labels.reshape(-1)
+    gen_sum = 0.0
+    gen_cnt = 0
+    imp_sum = 0.0
+    imp_cnt = 0
+    for start in range(0, m, max(1, chunk_size)):
+        end = min(m, start + max(1, chunk_size))
+        sims_chunk = normed[start:end] @ normed.T  # [c, M]
+        row_idx = torch.arange(start, end, device=sims_chunk.device).unsqueeze(1)
+        col_idx = torch.arange(m, device=sims_chunk.device).unsqueeze(0)
+        upper = col_idx > row_idx
+        same = (lbl_cpu[start:end].unsqueeze(1) == lbl_cpu.unsqueeze(0)) & upper
+        diff = (lbl_cpu[start:end].unsqueeze(1) != lbl_cpu.unsqueeze(0)) & upper
+        if bool(same.any().item()):
+            gen_sum += float(sims_chunk[same].sum().item())
+            gen_cnt += int(same.sum().item())
+        if bool(diff.any().item()):
+            imp_sum += float(sims_chunk[diff].sum().item())
+            imp_cnt += int(diff.sum().item())
+    gen_m = gen_sum / float(gen_cnt) if gen_cnt > 0 else 0.0
+    imp_m = imp_sum / float(imp_cnt) if imp_cnt > 0 else 0.0
     return {
-        "val_pair_count": float(int(tri.sum().item())),
+        "val_pair_count": float(gen_cnt + imp_cnt),
         "val_genuine_mean": round(gen_m, 4),
         "val_impostor_mean": round(imp_m, 4),
         "val_sep": round(gen_m - imp_m, 4),
@@ -352,6 +383,11 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
     optimizer = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
     use_amp = device.type == "cuda"
+    if args.use_pcgrad and use_amp:
+        raise ValueError(
+            "--use-pcgrad currently requires FP32 (--device cpu or non-AMP path); "
+            "refusing to silently drop PCGrad under CUDA AMP."
+        )
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     ckpt_last = safe_out / f"katkam_{args.family}_last.pt"
@@ -437,19 +473,40 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
                     target_dist = torch.softmax(deltas.unsqueeze(0), dim=-1).expand_as(out["gate_weights"]["recognition"])
                     utility_loss = F.mse_loss(out["gate_weights"]["recognition"], target_dist.detach())
 
-                active_tasks = [t for t in (id_loss, qual_loss, pad_loss, rel_loss, utility_loss) if t is not None]
+                weighted_primary = [id_loss]
+                if rel_loss is not None:
+                    weighted_primary.append(prime_loss_fn.distill_weight * rel_loss)
+                if pad_loss is not None:
+                    weighted_primary.append(prime_loss_fn.pad_weight * pad_loss)
+                if qual_loss is not None:
+                    weighted_primary.append(prime_loss_fn.quality_weight * qual_loss)
+                if utility_loss is not None:
+                    weighted_primary.append(prime_loss_fn.stability_weight * utility_loss)
+
+                reg_loss = torch.zeros((), device=device)
+                exp_cost = out.get("expected_cost")
+                if exp_cost is not None:
+                    reg_loss = reg_loss + prime_loss_fn.cost_weight * exp_cost
+                gate_w = out.get("gate_weights")
+                if gate_w:
+                    reg_loss = reg_loss + prime_loss_fn.balance_weight * expert_load_balance_loss(gate_w).to(device)
+
                 loss = prime_loss_fn(
                     id_loss=id_loss,
                     rel_distill_loss=rel_loss,
                     pad_loss=pad_loss,
                     quality_loss=qual_loss,
-                    expected_cost=out.get("expected_cost"),
-                    gate_weights=out.get("gate_weights"),
+                    expected_cost=exp_cost,
+                    gate_weights=gate_w,
                     stability_loss=utility_loss,
                 )
 
-            if args.use_pcgrad and len(active_tasks) >= 2 and not use_amp:
-                apply_pcgrad(active_tasks, params)
+            if args.use_pcgrad and len(weighted_primary) >= 2:
+                # Preserve exact pre-weighted task magnitudes (reduction="sum") AND
+                # accumulate regularization gradients (cost + load balance) without dropping them.
+                apply_pcgrad(weighted_primary, params, reduction="sum")
+                if reg_loss.requires_grad:
+                    reg_loss.backward()
                 torch.nn.utils.clip_grad_norm_(params, max_norm=5.0)
                 if mask_sched is not None and global_step % args.rigl_every == 0:
                     mask_sched.step_rewire()
@@ -476,16 +533,32 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
         arcface.eval()
 
         if args.val_protocol == "identity_disjoint":
+            max_val = max(2, int(getattr(args, "max_val_samples", 2048)))
             all_embs = []
             all_lbls = []
+            collected = 0
+            truncated = False
             with torch.no_grad():
                 for batch in val_loader:
                     imgs = batch["image"].to(device, non_blocking=True)
                     lbls = batch["label"].to(device, non_blocking=True)
                     out = _extract_outputs(args.family, model, imgs, sparse=args.sparse_prime, routing_mode=args.routing_mode)
-                    all_embs.append(out["embedding"].detach().cpu())
-                    all_lbls.append(lbls.detach().cpu())
+                    e_cpu = out["embedding"].detach().cpu()
+                    l_cpu = lbls.detach().cpu()
+                    remaining = max_val - collected
+                    if remaining <= 0:
+                        truncated = True
+                        break
+                    if e_cpu.size(0) > remaining:
+                        e_cpu = e_cpu[:remaining]
+                        l_cpu = l_cpu[:remaining]
+                        truncated = True
+                    all_embs.append(e_cpu)
+                    all_lbls.append(l_cpu)
+                    collected += int(e_cpu.size(0))
             val_stats = compute_identity_disjoint_val_score(torch.cat(all_embs, dim=0), torch.cat(all_lbls, dim=0))
+            val_stats["val_samples_used"] = float(collected)
+            val_stats["val_truncated"] = float(1 if truncated else 0)
             val_metric = float(val_stats["val_sep"])
         else:
             val_correct = 0
@@ -531,6 +604,11 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
             "architecture": args.family,
             "embedding_dim": args.embedding_dim,
             "val_protocol": args.val_protocol,
+            "routing_mode": args.routing_mode,
+            "sparse_prime": bool(args.sparse_prime),
+            "sparse_top_k": int(args.sparse_top_k),
+            "use_counterfactual_utility": bool(args.use_counterfactual_utility),
+            "use_pcgrad": bool(args.use_pcgrad),
             "epoch": epoch,
             "global_step": global_step,
             "best_val_metric": best_val_metric,
@@ -558,6 +636,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--labels-jsonl", type=Path, default=None)
     parser.add_argument("--val-protocol", choices=("identity_disjoint", "closed_set"), default="identity_disjoint")
+    parser.add_argument("--max-val-samples", type=int, default=2048, help="Memory cap for chunked identity-disjoint validation.")
     parser.add_argument("--embedding-dim", type=int, default=256)
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--warmup-epochs", type=int, default=10)

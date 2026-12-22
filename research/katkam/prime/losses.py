@@ -52,11 +52,17 @@ def compute_gradient_cosine_matrix(
 def apply_pcgrad(
     task_losses: Sequence[torch.Tensor],
     params: Sequence[nn.Parameter],
+    *,
+    reduction: str = "mean",
 ) -> None:
     """
     PCGrad (Yu et al., 2020): project conflicting task gradients onto each other's normal plane
     before assigning the combined gradient to param.grad.
+    - `reduction="sum"` preserves exact pre-weighted task loss magnitudes (used by KATKAM training).
+    - `reduction="mean"` averages projected gradients across tasks.
     """
+    if reduction not in {"mean", "sum"}:
+        raise ValueError(f"Unsupported PCGrad reduction '{reduction}'.")
     trainable = [p for p in params if p.requires_grad]
     per_task: list[list[torch.Tensor]] = []
     for loss in task_losses:
@@ -80,8 +86,9 @@ def apply_pcgrad(
                     projected[i][k] = projected[i][k] - coeff * per_task[j][k]
                 gi_flat = torch.cat([g.reshape(-1) for g in projected[i]])
 
+    denom = float(n_tasks) if reduction == "mean" else 1.0
     for k, p in enumerate(trainable):
-        combined = sum(projected[i][k] for i in range(n_tasks)) / float(n_tasks)
+        combined = sum(projected[i][k] for i in range(n_tasks)) / denom
         p.grad = combined if p.grad is None else p.grad + combined
 
 

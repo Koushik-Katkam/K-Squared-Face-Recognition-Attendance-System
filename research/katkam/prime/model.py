@@ -75,11 +75,12 @@ class KatkamPrime(nn.Module):
         # In per_image sparse mode, only samples routed to an expert run through it.
         expert_outs: dict[int, torch.Tensor] = {}
         expert_exec_ms: dict[int, float] = {}
-        batch_size = int(shared_feat.shape[0])
         expert_sample_counts: dict[int, int] = {}
+        is_per_image_sparse = sparse and routing_mode == "per_image"
+        batch_size = int(shared_feat.shape[0]) if is_per_image_sparse else -1
 
         for idx in sorted(active_indices):
-            if sparse and routing_mode == "per_image":
+            if is_per_image_sparse:
                 active_mask = torch.zeros(batch_size, dtype=torch.bool, device=shared_feat.device)
                 for t in self.TASKS:
                     active_mask = active_mask | (weights[t][:, idx] > 0)
@@ -95,7 +96,8 @@ class KatkamPrime(nn.Module):
                 full_out.index_copy_(0, sel_idx, sub_out)
                 expert_outs[idx] = full_out
             else:
-                expert_sample_counts[idx] = batch_size
+                if measure_expert_time:
+                    expert_sample_counts[idx] = int(shared_feat.shape[0])
                 t0 = time.perf_counter() if measure_expert_time else 0.0
                 expert_outs[idx] = self.shared_experts.run_expert(idx, shared_feat)
                 if measure_expert_time:

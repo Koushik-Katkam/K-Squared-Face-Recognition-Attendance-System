@@ -43,8 +43,16 @@ class SpatialGeometryExpert(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, _, h, w = x.shape
-        yy = torch.linspace(-1.0, 1.0, steps=h, device=x.device, dtype=x.dtype).view(1, 1, h, 1).expand(b, 1, h, w)
-        xx = torch.linspace(-1.0, 1.0, steps=w, device=x.device, dtype=x.dtype).view(1, 1, 1, w).expand(b, 1, h, w)
+        if h > 1:
+            ys = torch.arange(h, device=x.device, dtype=torch.float32) * (2.0 / float(h - 1)) - 1.0
+        else:
+            ys = torch.zeros(h, device=x.device, dtype=torch.float32)
+        if w > 1:
+            xs = torch.arange(w, device=x.device, dtype=torch.float32) * (2.0 / float(w - 1)) - 1.0
+        else:
+            xs = torch.zeros(w, device=x.device, dtype=torch.float32)
+        yy = ys.to(dtype=x.dtype).view(1, 1, h, 1).expand(b, 1, h, w)
+        xx = xs.to(dtype=x.dtype).view(1, 1, 1, w).expand(b, 1, h, w)
         return self.conv(torch.cat([x, xx, yy], dim=1))
 
 
