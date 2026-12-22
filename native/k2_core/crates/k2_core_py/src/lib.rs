@@ -53,18 +53,53 @@ fn validate_f32_alignment_and_contiguity<'py>(arr: &PyReadonlyArray2<'py, f32>, 
     Ok(())
 }
 
+/// Walks the NumPy `.base` chain (bounded to 16 hops) under `strict_readonly=True` to catch
+/// read-only views aliasing a writable ancestor `ndarray` or an opaque non-ndarray buffer.
+/// Note: this only catches Python/NumPy-tracked writability — it CANNOT prove immutability
+/// against external non-Python mutators (mmap, shared_memory, DMA, or GIL-releasing C threads).
+fn assert_no_writeable_flags_or_base<'py>(arr: &PyReadonlyArray2<'py, f32>, label: &str) -> PyResult<()> {
+    let mut cur = arr.as_any().clone();
+    for _ in 0..16 {
+        let Ok(flags) = cur.getattr("flags") else {
+            return Err(PyValueError::new_err(format!(
+                "strict_readonly=True rejected {label} because backing object has no NumPy read-only flags"
+            )));
+        };
+        let writeable: bool = flags.getattr("writeable")?.extract()?;
+        if writeable {
+            return Err(PyValueError::new_err(format!(
+                "strict_readonly=True rejected {label} because it or an ancestor NumPy base array is writeable"
+            )));
+        }
+        let base = cur.getattr("base")?;
+        if base.is_none() {
+            return Ok(());
+        }
+        cur = base;
+    }
+    Err(PyValueError::new_err(format!(
+        "strict_readonly=True rejected {label} because NumPy base chain exceeded 16 hops"
+    )))
+}
+
 /// EXPERIMENTAL ONLY — NOT FOR PRODUCTION (NumPy BLAS remains the production cosine-search baseline).
 /// Batched roster search over C-contiguous, aligned `float32` NumPy arrays.
 ///
 /// Soundness & buffer-ownership contract:
-/// - `flags.writeable == False` alone does NOT guarantee immutable backing storage (a writable
-///   base array or external buffer can still mutate through an alias while the GIL is released).
-/// - `copy_if_writable=True` (default): ALWAYS snapshots both arrays into private Rust-owned
-///   `Vec<f32>` buffers while holding the GIL, then releases the GIL (`py.allow_threads`) with
-///   zero shared mutable aliasing.
-/// - `copy_if_writable=False`: borrows zero-copy strictly WHILE HOLDING the GIL — never calls
-///   `py.allow_threads` on Python-backed NumPy slices.
-/// - `strict_readonly=True`: additionally requires `flags.writeable == False` on both views.
+/// - **Neither `flags.writeable == False` nor holding the GIL alone guarantees immutable backing
+///   storage.** External non-Python writers (e.g. `mmap`, `multiprocessing.shared_memory`, DMA,
+///   or C/C++/CUDA threads that run outside the GIL) can mutate backing buffers concurrently.
+/// - `copy_if_writable=True` (default): immediately snapshots both arrays into private Rust-owned
+///   `Vec<f32>` buffers before calling `py.allow_threads`, preventing Python-side and post-snapshot
+///   aliasing races. Callers must still ensure no concurrent non-Python writer mutates the input
+///   buffers during the snapshot copy itself.
+/// - `copy_if_writable=False`: experimental borrowed-slice mode that skips input snapshot copies
+///   and runs without calling `py.allow_threads`. Holding the GIL alone does NOT make the backing
+///   storage immutable; callers MUST independently guarantee no concurrent writer mutates the
+///   buffers for the entire duration of the call.
+/// - `strict_readonly=True`: additionally rejects writeable views, read-only views backed by a
+///   writeable NumPy `.base` chain (up to 16 hops), or opaque non-ndarray backing objects. This
+///   catches Python/NumPy-tracked writability only and is NOT a proof against foreign mutators.
 #[pyfunction]
 #[pyo3(signature = (queries, gallery, strict_readonly=false, copy_if_writable=true))]
 fn py_search_exact_roster_batch_numpy<'py>(
@@ -84,13 +119,8 @@ fn py_search_exact_roster_batch_numpy<'py>(
     validate_f32_alignment_and_contiguity(&queries, "queries")?;
     validate_f32_alignment_and_contiguity(&gallery, "gallery")?;
     if strict_readonly {
-        let q_writeable: bool = queries.as_any().getattr("flags")?.getattr("writeable")?.extract()?;
-        let g_writeable: bool = gallery.as_any().getattr("flags")?.getattr("writeable")?.extract()?;
-        if q_writeable || g_writeable {
-            return Err(PyValueError::new_err(
-                "strict_readonly=True requires non-writeable NumPy buffers (setflags(write=False))",
-            ));
-        }
+        assert_no_writeable_flags_or_base(&queries, "queries")?;
+        assert_no_writeable_flags_or_base(&gallery, "gallery")?;
     }
     let q_slice = queries
         .as_slice()
@@ -100,14 +130,16 @@ fn py_search_exact_roster_batch_numpy<'py>(
         .map_err(|_| PyValueError::new_err("gallery array must be C-contiguous float32"))?;
 
     let (idx, scores, margins) = if copy_if_writable {
-        // Always snapshot into Rust-owned storage inside the GIL before releasing the GIL,
-        // eliminating aliasing races through writable base arrays or external buffers.
+        // Snapshot into private Rust-owned storage before releasing the GIL, eliminating
+        // Python-side and post-snapshot aliasing races. (Callers must still prevent foreign
+        // non-Python concurrent writes during this copy.)
         let q_owned: Vec<f32> = q_slice.to_vec();
         let g_owned: Vec<f32> = g_slice.to_vec();
         py.allow_threads(|| search_exact_roster_batch(&q_owned, q_count, &g_owned, n, g_dim))
             .map_err(PyValueError::new_err)?
     } else {
-        // Retain the GIL while borrowing Python-backed NumPy slices directly.
+        // Experimental borrowed-slice mode: does NOT release the GIL, but holding the GIL alone
+        // does NOT prevent external/non-Python concurrent mutation of the backing buffer.
         search_exact_roster_batch(q_slice, q_count, g_slice, n, g_dim).map_err(PyValueError::new_err)?
     };
     Ok((idx.into_pyarray(py), scores.into_pyarray(py), margins.into_pyarray(py)))

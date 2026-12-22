@@ -33,12 +33,17 @@ Environment: Windows 11, CPython 3.12.10, `k2_core_py 0.1.0` (`--release` wheel 
 
 ### Phase 3 GIL Mutation-Safety & Controlled-Thread Randomized Benchmark (`benchmarks/polyglot_phase3_benchmark.py`)
 
-- **Buffer-ownership contract (experimental only — NOT for production):** `py_search_exact_roster_batch_numpy(..., strict_readonly=False, copy_if_writable=True)` releases the GIL zero-copy **only** when both arrays have `flags.writeable == False`. For writable arrays (including views over writable base buffers), `copy_if_writable=True` copies only the writable buffer(s) into private Rust-owned `Vec<f32>` inside the GIL before releasing it; `copy_if_writable=False` holds the GIL; `strict_readonly=True` rejects writable arrays with `ValueError`.
-- **Controlled-thread finding (`OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`, randomized execution order, baseline RSS `53.5 MB`):**
-  - `20 × 300`: NumPy BLAS **`0.0431 / 0.0475 ms`** vs Rust read-only `0.1387 / 0.1470 ms` (`3.2×` faster in NumPy; `51,752 B` vs `578 B` Py peak).
-  - `20 × 1,000`: NumPy BLAS **`0.1279 / 0.2367 ms`** vs Rust read-only `0.4617 / 0.5167 ms` (`3.6×` faster in NumPy; `163,752 B` vs `624 B` Py peak).
-  - `20 × 5,000`: NumPy BLAS **`0.8386 / 1.1507 ms`** vs Rust read-only `2.3650 / 2.5829 ms` (`2.8×` faster in NumPy; `803,752 B` vs `574 B` Py peak).
-  - `20 × 20,000`: NumPy BLAS **`3.3889 / 4.3624 ms`** vs Rust read-only `10.4318 / 12.9305 ms` (`3.1×` faster in NumPy; `3.2 MB` vs `528 B` Py peak).
+- **Buffer-ownership contract (experimental only — NOT for production):**
+  - **Neither `flags.writeable == False` nor holding the GIL alone guarantees immutable backing storage** (external non-Python writers such as `mmap`, `multiprocessing.shared_memory`, DMA, or GIL-releasing C/C++/CUDA threads can mutate memory concurrently).
+  - `copy_if_writable=True` (default): always snapshots both input arrays into private Rust-owned `Vec<f32>` buffers before releasing the GIL (`py.allow_threads`), eliminating Python-side and post-snapshot aliasing races. Callers must still ensure no concurrent non-Python writer mutates the input buffers during the snapshot copy itself.
+  - `copy_if_writable=False`: experimental borrowed-slice mode (does not call `py.allow_threads`). Because holding the GIL alone does not guarantee immutability, callers must independently ensure no concurrent writer mutates the backing buffers for the entire call.
+  - `strict_readonly=True`: additionally rejects writeable views, read-only views backed by a writeable NumPy `.base` chain (bounded to 16 hops), and opaque non-ndarray backing objects. This enforces Python/NumPy-tracked writability only and is not a proof against foreign mutators.
+- **Memory accounting separation:** `python_tracemalloc_peak_bytes` captures Python heap allocations **only** and is blind to Rust global-allocator `Vec<f32>` buffers and NumPy/OpenBLAS native heaps. The Phase 3 benchmark therefore reports `native_estimated_alloc` separately (`10,250,560` B Rust snapshot at `20 × 20,000 × 128` vs `1,190` B `tracemalloc`) alongside OS page-granular `rss_delta_bytes` / `peak_rss_bytes`.
+- **Controlled-thread finding (`OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`, randomized execution order, idle baseline):**
+  - `20 × 300`: NumPy BLAS **`0.0431 / 0.0475 ms`** vs Rust read-only `0.1387 / 0.1470 ms` (`3.2×` faster in NumPy; `51,752 B` vs `578 B` Py heap).
+  - `20 × 1,000`: NumPy BLAS **`0.1279 / 0.2367 ms`** vs Rust read-only `0.4617 / 0.5167 ms` (`3.6×` faster in NumPy; `163,752 B` vs `624 B` Py heap).
+  - `20 × 5,000`: NumPy BLAS **`0.8386 / 1.1507 ms`** vs Rust read-only `2.3650 / 2.5829 ms` (`2.8×` faster in NumPy; `803,752 B` vs `574 B` Py heap).
+  - `20 × 20,000`: NumPy BLAS **`3.3889 / 4.3624 ms`** vs Rust read-only `10.4318 / 12.9305 ms` (`3.1×` faster in NumPy; `3.2 MB` vs `528 B` Py heap).
   - Uncontrolled default OpenBLAS threads caused `20 × 20,000` p95 tail spikes (`28.76 ms` vs `4.36 ms` single-threaded). Keep **NumPy BLAS** as production baseline.
 
 ### Multi-photo reconciliation (63 / 64 / 65 / 400 candidates)
@@ -66,8 +71,9 @@ No Go or custom C++ migration was performed in Phase 2 because measured CPU bott
 
 ## Verification
 
-- **Rust unit + `proptest` (WSL2 Ubuntu):** `8/8` unit tests (`0.00s`) + `7/7` `proptest` suites (`250` cases each, `0.43s`), covering empty inputs, malformed gallery shape when `q_count == 0`, duplicates, `NaN`/`±Inf`, malformed IDs/intervals, batched-vs-single exact bitwise parity, and exact parity across `[0, 1, 2, 62, 63, 64, 65, 66, 128]`.
+- **Rust unit + `proptest` (WSL2 Ubuntu):** `9/9` unit tests (`0.00s`) + `8/8` `proptest` suites (`250` cases each, `0.41s`), covering empty inputs, malformed gallery shape when `q_count == 0`, non-finite similarity margin overflow (`±f32::MAX`), duplicates, `NaN`/`±Inf`, malformed IDs/intervals, batched-vs-single exact bitwise parity, and exact parity across `[0, 1, 2, 62, 63, 64, 65, 66, 128]`.
   - *Toolchain note:* On Windows `x86_64-pc-windows-gnu`, `proptest 1.12` pulls in `getrandom 0.4` which requires `dlltool.exe`. Run `cargo test --manifest-path native/k2_core/Cargo.toml -p k2_core_lib` on Linux/WSL2 or MSVC.
-- **Hypothesis + Python-vs-Rust differential parity:** `9 passed in 1.42s` (including C-contiguous & alignment guards, read-only views over writable `base` arrays, empty-query gallery validation, 62–66 boundary parity, and Linux/Win32 RSS helper checks).
-- **Kani bounded model checking (`kani-verifier 0.68.0` / `CBMC 6.11.0`):** `8/8` harnesses verified (`0` failures), including empty-query malformed-gallery rejection (`0/503`) and bounded-finite `3×2` top-1 bounds & non-negative margin (`0/229`).
+- **Hypothesis + Python-vs-Rust differential parity:** `10 passed in 2.10s` with `K2_REQUIRE_POLYGLOT_DEPS=1` (`skipped=0`, enforcing hard failures when `hypothesis`, `numpy`, or `k2_core_py` is missing). Includes C-contiguous & alignment guards, read-only views over writable `.base` chains, empty-query gallery validation, margin-overflow fail-closed checks, 62–66 boundary parity, and RSS/native-allocation helper checks.
+- **Kani bounded model checking (`kani-verifier 0.68.0` / `CBMC 6.11.0`):** `9/9` harnesses verified (`0` failures), including empty-query malformed-gallery rejection (`0/503`), bounded-finite `3×2` top-1 bounds & non-negative margin (`0/229`), and full-finite-`f32` margin overflow guard (`0/196`).
+- **Dedicated CI workflow:** `.github/workflows/polyglot-rust-ci.yml` runs Rust unit tests, `proptest`, Kani `0.68.0`, PyO3 wheel build, and strict zero-skip Python differential tests (`K2_REQUIRE_POLYGLOT_DEPS=1` + JUnit XML check).
 - **Experimental Rattle specs:** Isolated under `research/experimental_rattle_verification/` (not in runtime or CI; upstream `anthropics/rattle` needs ~32 GB RAM / 4–6 hr bootstrap on Linux x86-64 AVX2 vs `7.6 GiB` WSL2 RAM).

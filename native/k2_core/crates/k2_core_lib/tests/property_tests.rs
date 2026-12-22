@@ -197,9 +197,28 @@ proptest! {
             prop_assert_eq!(b_margins[r].to_bits(), s_margin.to_bits());
             prop_assert!(b_idx[r] < n);
             prop_assert!(b_scores[r].is_finite());
-            if n >= 2 && b_margins[r].is_finite() {
+            prop_assert!(b_margins[r].is_finite());
+            if n >= 2 {
                 prop_assert!(b_margins[r] >= 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn prop_search_extreme_finite_values_never_return_non_finite_margin(
+        g0 in prop_oneof![Just(f32::MAX), Just(-f32::MAX), Just(f32::MAX * 0.5), Just(-f32::MAX * 0.5), -1e38f32..1e38f32],
+        g1 in prop_oneof![Just(f32::MAX), Just(-f32::MAX), Just(f32::MAX * 0.5), Just(-f32::MAX * 0.5), -1e38f32..1e38f32],
+    ) {
+        let g = [g0, 0.0, g1, 0.0];
+        if let Ok((idx, score, margin)) = search_exact_roster(&[1.0, 0.0], &g, 2, 2) {
+            prop_assert!(idx < 2);
+            prop_assert!(score.is_finite());
+            prop_assert!(margin.is_finite());
+            prop_assert!(margin >= 0.0);
+        }
+        if let Ok((bi, bs, bm)) = search_exact_roster_batch(&[1.0, 0.0], 1, &g, 2, 2) {
+            prop_assert_eq!(bi.len(), 1);
+            prop_assert!(bi[0] < 2 && bs[0].is_finite() && bm[0].is_finite() && bm[0] >= 0.0);
         }
     }
 

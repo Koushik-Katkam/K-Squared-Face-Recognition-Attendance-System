@@ -52,6 +52,9 @@ pub fn search_exact_roster(query: &[f32], gallery: &[f32], n: usize, dim: usize)
         }
     }
     let margin = if n > 1 { top1 - top2 } else { top1 };
+    if !margin.is_finite() {
+        return Err("non-finite similarity margin");
+    }
     Ok((top1_idx, top1, margin))
 }
 
@@ -134,6 +137,17 @@ mod tests {
         assert!(search_exact_roster_batch(&[], 0, &[], 1, 2).is_err());
         assert!(search_exact_roster_batch(&[], 0, &[1.0], 1, 2).is_err());
     }
+
+    #[test]
+    fn rejects_non_finite_similarity_margin_overflow() {
+        let g = [f32::MAX, 0.0, -f32::MAX, 0.0];
+        assert_eq!(search_exact_roster(&[1.0, 0.0], &g, 2, 2), Err("non-finite similarity margin"));
+        assert_eq!(search_exact_roster(&[-1.0, 0.0], &g, 2, 2), Err("non-finite similarity margin"));
+        assert_eq!(
+            search_exact_roster_batch(&[1.0, 0.0, -1.0, 0.0], 2, &g, 2, 2),
+            Err("non-finite similarity margin")
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -175,5 +189,28 @@ mod kani_proofs {
         assert!(idx < 3);
         assert!(score.is_finite());
         assert!(margin.is_finite() && margin >= 0.0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(30)]
+    fn proof_search_rejects_margin_overflow_over_full_finite_f32() {
+        // With q=[1.0, 0.0] and zero second coordinate, dot products equal g0/g1 exactly
+        // (no multiplication/addition overflow inside dot_f32), so CBMC symbolically checks
+        // the `top1 - top2` margin overflow guard over the ENTIRE finite f32 domain.
+        let g0: f32 = kani::any();
+        let g1: f32 = kani::any();
+        kani::assume(g0.is_finite() && g1.is_finite());
+        match search_exact_roster(&[1.0, 0.0], &[g0, 0.0, g1, 0.0], 2, 2) {
+            Ok((idx, score, margin)) => {
+                assert!(idx < 2);
+                assert!(score.is_finite());
+                assert!(margin.is_finite() && margin >= 0.0);
+            }
+            Err(msg) => {
+                assert_eq!(msg, "non-finite similarity margin");
+                let (top1, top2) = if g1 > g0 { (g1, g0) } else { (g0, g1) };
+                assert!(!(top1 - top2).is_finite());
+            }
+        }
     }
 }
