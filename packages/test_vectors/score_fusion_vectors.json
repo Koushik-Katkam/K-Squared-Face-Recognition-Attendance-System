@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0.0",
+  "synthetic": true,
+  "description": "Shared golden vectors for deterministic dual-model score fusion.",
+  "tolerance": 1e-6,
+  "cases": [
+    {
+      "name": "both_available_weighted",
+      "score_a": 0.8,
+      "score_b": 0.6,
+      "weight_a": 0.65,
+      "weight_b": 0.35,
+      "expected": 0.73
+    },
+    {
+      "name": "clamped_upper",
+      "score_a": 1.2,
+      "score_b": 1.1,
+      "weight_a": 0.5,
+      "weight_b": 0.5,
+      "expected": 1.0
+    },
+    {
+      "name": "clamped_lower",
+      "score_a": -1.5,
+      "score_b": -1.2,
+      "weight_a": 0.5,
+      "weight_b": 0.5,
+      "expected": -1.0
+    },
+    {
+      "name": "equal_weights",
+      "score_a": 0.42,
+      "score_b": 0.58,
+      "weight_a": 0.5,
+      "weight_b": 0.5,
+      "expected": 0.5
+    }
+  ]
+}

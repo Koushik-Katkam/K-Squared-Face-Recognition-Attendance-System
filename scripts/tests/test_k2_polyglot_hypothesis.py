@@ -1,0 +1,185 @@
+"""
+Hypothesis property-based verification & golden-vector differential parity tests
+for K²-FRS shared decision logic (Python reference + optional native Rust k2_core_py).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+from hypothesis import given, settings, strategies as st
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VECTORS_DIR = REPO_ROOT / "packages" / "test_vectors"
+
+
+def _py_validate_unit_embedding(vec: list[float], expected_dim: int, norm_tol: float) -> bool:
+    if expected_dim <= 0 or norm_tol < 0.0 or not math.isfinite(norm_tol) or len(vec) != expected_dim:
+        return False
+    if any(not math.isfinite(v) for v in vec):
+        return False
+    sq = sum(v * v for v in vec)
+    if sq == 0.0:
+        return False
+    return abs(math.sqrt(sq) - 1.0) <= norm_tol
+
+
+def _py_fuse_scores(sa: float, sb: float, wa: float, wb: float) -> float:
+    if not all(math.isfinite(x) for x in (sa, sb, wa, wb)):
+        raise ValueError("non-finite")
+    if wa < 0.0 or wb < 0.0 or (wa + wb) <= 0.0:
+        raise ValueError("invalid weights")
+    return max(-1.0, min(1.0, (sa * wa + sb * wb) / (wa + wb)))
+
+
+def _py_reconcile(candidates: list[tuple[str, float, int, int]], min_score: float) -> list[tuple[str, float, int, int]]:
+    if not math.isfinite(min_score):
+        return []
+    items = [c for c in candidates if math.isfinite(c[1]) and c[1] >= min_score and c[0]]
+    items.sort(key=lambda c: (-c[1], c[2], c[3], c[0]))
+    seen_s: set[str] = set()
+    seen_f: set[tuple[int, int]] = set()
+    out: list[tuple[str, float, int, int]] = []
+    for c in items:
+        fk = (c[2], c[3])
+        if c[0] in seen_s or fk in seen_f:
+            continue
+        seen_s.add(c[0])
+        seen_f.add(fk)
+        out.append(c)
+    return out
+
+
+def _py_slots_overlap(a: tuple[str, int, int, int, str], b: tuple[str, int, int, int, str]) -> bool:
+    if a[1] != b[1] or a[4] != b[4]:
+        return False
+    if a[2] >= a[3] or b[2] >= b[3]:
+        return False
+    return a[2] < b[3] and b[2] < a[3]
+
+
+def _py_find_conflicts(slots: list[tuple[str, int, int, int, str]]) -> list[tuple[str, str]]:
+    out = []
+    for i in range(len(slots)):
+        for j in range(i + 1, len(slots)):
+            if _py_slots_overlap(slots[i], slots[j]):
+                a, b = sorted((slots[i][0], slots[j][0]))
+                out.append((a, b))
+    out.sort()
+    return out
+
+
+def test_golden_vectors_python_reference():
+    ev = json.loads((VECTORS_DIR / "embedding_validation_vectors.json").read_text(encoding="utf-8"))
+    for case in ev["cases"]:
+        assert _py_validate_unit_embedding(case["vector"], case["expected_dim"], case["norm_tol"]) is case["expect_valid"]
+
+    fv = json.loads((VECTORS_DIR / "score_fusion_vectors.json").read_text(encoding="utf-8"))
+    for case in fv["cases"]:
+        got = _py_fuse_scores(case["score_a"], case["score_b"], case["weight_a"], case["weight_b"])
+        assert abs(got - case["expected"]) <= fv["tolerance"]
+
+    rv = json.loads((VECTORS_DIR / "reconciliation_vectors.json").read_text(encoding="utf-8"))
+    for case in rv["cases"]:
+        raw = [(c["student_id"], c["score"], c["photo_index"], c["face_index"]) for c in case["candidates"]]
+        got = _py_reconcile(raw, case["min_score"])
+        assert sorted(x[0] for x in got) == sorted(case["expected_student_ids"])
+        for sid, score, _, _ in got:
+            assert abs(score - case["expected_scores"][sid]) <= 1e-6
+
+    tv = json.loads((VECTORS_DIR / "timetable_conflict_vectors.json").read_text(encoding="utf-8"))
+    for case in tv["cases"]:
+        slots = [(s["slot_id"], s["day"], s["start_min"], s["end_min"], s["resource_id"]) for s in case["slots"]]
+        got = _py_find_conflicts(slots)
+        assert [list(pair) for pair in got] == case["expected_conflicts"]
+
+
+@given(
+    sa=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+    sb=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+    wa=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+    wb=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=200)
+def test_hypothesis_fusion_always_bounded_and_finite(sa: float, sb: float, wa: float, wb: float):
+    if wa + wb <= 0.0:
+        with pytest.raises(ValueError):
+            _py_fuse_scores(sa, sb, wa, wb)
+        return
+    out = _py_fuse_scores(sa, sb, wa, wb)
+    assert math.isfinite(out)
+    assert -1.0 <= out <= 1.0
+
+
+@given(
+    candidates=st.lists(
+        st.tuples(
+            st.sampled_from(["S01", "S02", "S03", "S04", "S05"]),
+            st.one_of(
+                st.floats(min_value=-1.0, max_value=1.0),
+                st.just(float("nan")),
+                st.just(float("inf")),
+                st.just(float("-inf")),
+            ),
+            st.integers(min_value=0, max_value=3),
+            st.integers(min_value=0, max_value=5),
+        ),
+        max_size=25,
+    ),
+    min_score=st.floats(min_value=-0.5, max_value=1.0, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=200)
+def test_hypothesis_reconciliation_no_duplicates_and_threshold_invariant(candidates, min_score: float):
+    out = _py_reconcile(candidates, min_score)
+    student_ids = [c[0] for c in out]
+    face_keys = [(c[2], c[3]) for c in out]
+    assert len(student_ids) == len(set(student_ids))
+    assert len(face_keys) == len(set(face_keys))
+    assert all(math.isfinite(c[1]) and c[1] >= min_score for c in out)
+
+
+@given(
+    s1=st.integers(min_value=0, max_value=1440),
+    d1=st.integers(min_value=1, max_value=180),
+    s2=st.integers(min_value=0, max_value=1440),
+    d2=st.integers(min_value=1, max_value=180),
+)
+@settings(max_examples=200)
+def test_hypothesis_timetable_overlap_symmetric_and_half_open(s1: int, d1: int, s2: int, d2: int):
+    a = ("A", 1, s1, s1 + d1, "R1")
+    b = ("B", 1, s2, s2 + d2, "R1")
+    assert _py_slots_overlap(a, b) == _py_slots_overlap(b, a)
+    if s1 + d1 == s2:
+        assert not _py_slots_overlap(a, b)
+
+
+def test_differential_parity_python_vs_rust_k2_core_py():
+    k2_core_py = pytest.importorskip("k2_core_py")
+
+    ev = json.loads((VECTORS_DIR / "embedding_validation_vectors.json").read_text(encoding="utf-8"))
+    for case in ev["cases"]:
+        assert k2_core_py.py_validate_unit_embedding(case["vector"], case["expected_dim"], case["norm_tol"]) is case["expect_valid"]
+
+    fv = json.loads((VECTORS_DIR / "score_fusion_vectors.json").read_text(encoding="utf-8"))
+    for case in fv["cases"]:
+        got = k2_core_py.py_fuse_scores(case["score_a"], case["score_b"], case["weight_a"], case["weight_b"])
+        py_got = _py_fuse_scores(case["score_a"], case["score_b"], case["weight_a"], case["weight_b"])
+        assert abs(got - py_got) <= fv["tolerance"]
+
+    rv = json.loads((VECTORS_DIR / "reconciliation_vectors.json").read_text(encoding="utf-8"))
+    for case in rv["cases"]:
+        raw = [(c["student_id"], c["score"], c["photo_index"], c["face_index"]) for c in case["candidates"]]
+        rust_out = k2_core_py.py_reconcile_candidates(raw, case["min_score"])
+        py_out = _py_reconcile(raw, case["min_score"])
+        assert [(x[0], x[2], x[3]) for x in rust_out] == [(x[0], x[2], x[3]) for x in py_out]
+        for r_item, p_item in zip(rust_out, py_out):
+            assert abs(r_item[1] - p_item[1]) <= 1e-6
+
+    tv = json.loads((VECTORS_DIR / "timetable_conflict_vectors.json").read_text(encoding="utf-8"))
+    for case in tv["cases"]:
+        slots = [(s["slot_id"], s["day"], s["start_min"], s["end_min"], s["resource_id"]) for s in case["slots"]]
+        assert k2_core_py.py_find_timetable_conflicts(slots) == _py_find_conflicts(slots)
+

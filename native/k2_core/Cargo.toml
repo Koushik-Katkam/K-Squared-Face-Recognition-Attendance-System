@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/k2_core_lib",
+    "crates/k2_core_py",
+]

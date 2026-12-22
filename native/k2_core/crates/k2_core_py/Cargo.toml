@@ -1,0 +1,13 @@
+[package]
+name = "k2_core_py"
+version = "0.1.0"
+edition = "2021"
+description = "Thin PyO3 binding exposing k2_core_lib to Python."
+
+[lib]
+name = "k2_core_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+k2_core_lib = { path = "../k2_core_lib" }
+pyo3 = { version = "0.24", features = ["extension-module"] }

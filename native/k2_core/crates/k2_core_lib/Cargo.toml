@@ -1,0 +1,12 @@
+[package]
+name = "k2_core_lib"
+version = "0.1.0"
+edition = "2021"
+description = "Pure safe Rust decision, validation, fusion, reconciliation, and timetable core for K2-FRS."
+
+[lib]
+name = "k2_core_lib"
+crate-type = ["rlib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
