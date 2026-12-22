@@ -80,17 +80,19 @@ def load_sidecar_labels(labels_jsonl: Path | None) -> dict[str, tuple[float | No
 
 
 class ManifestFaceDataset(Dataset):
-    """Loads <id>/<image> identity folders with optional sidecar quality/PAD label masks."""
+    """Loads <id>/<image> identity folders with optional sidecar quality/PAD label masks and cached teacher embeddings."""
 
     def __init__(
         self,
         samples: list[tuple[Path, int, float | None, int | None]],
         img_size: int = 112,
         augment: bool = False,
+        teacher_cache: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> None:
         self.samples = samples
         self.img_size = img_size
         self.augment = augment
+        self.teacher_cache = teacher_cache
 
     def __len__(self) -> int:
         return len(self.samples)
@@ -102,10 +104,11 @@ class ManifestFaceDataset(Dataset):
             if rgb.size != (self.img_size, self.img_size):
                 rgb = rgb.resize((self.img_size, self.img_size), Image.Resampling.BILINEAR)
             arr = np.asarray(rgb, dtype=np.float32)
-        if self.augment and random.random() < 0.5:
+        flipped = bool(self.augment and random.random() < 0.5)
+        if flipped:
             arr = np.ascontiguousarray(arr[:, ::-1, :])
         tensor = torch.from_numpy((arr / 127.5) - 1.0).permute(2, 0, 1)
-        return {
+        item: dict[str, object] = {
             "image": tensor,
             "label": label,
             "has_quality": quality is not None,
@@ -113,6 +116,14 @@ class ManifestFaceDataset(Dataset):
             "has_pad": pad_lbl is not None,
             "pad_label": 0 if pad_lbl is None else int(pad_lbl),
         }
+        if self.teacher_cache is not None:
+            key = str(path.resolve())
+            pair = self.teacher_cache.get(key)
+            if pair is None:
+                raise KeyError(f"Teacher embedding cache missing entry for '{path.name}'.")
+            t_vec = pair[1] if flipped else pair[0]
+            item["teacher_emb"] = torch.from_numpy(t_vec.copy())
+        return item
 
 
 def scan_identity_splits(
@@ -417,6 +428,83 @@ def _set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _load_or_build_teacher_cache(
+    cache_path: Path,
+    train_items: list[tuple[Path, int, float | None, int | None]],
+    teacher_onnx: Path,
+    expected_sha256: str,
+    input_range: str,
+    img_size: int = 112,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """
+    Precompute (orig, hflip) SFace embeddings for all `train` images ONCE into a SHA-256-bound
+    `.npz` cache (~14.6 MB for 14.4k images), eliminating millions of repeated CPU ORT calls
+    across epochs and distilled architecture runs.
+    """
+    expected_sha = expected_sha256.strip().lower()
+    paths = [str(item[0].resolve()) for item in train_items]
+    if cache_path.is_file():
+        data = np.load(cache_path, allow_pickle=False)
+        cached_sha = str(data["teacher_sha256"].item()).strip().lower()
+        if cached_sha != expected_sha:
+            raise ValueError(
+                f"Teacher cache SHA-256 mismatch: expected {expected_sha}, got {cached_sha}."
+            )
+        cached_keys = [str(k) for k in data["keys"].tolist()]
+        emb_orig = data["emb_orig"]
+        emb_flip = data["emb_flip"]
+        if len(cached_keys) == len(paths) and set(paths).issubset(set(cached_keys)):
+            lookup = {k: (emb_orig[i], emb_flip[i]) for i, k in enumerate(cached_keys)}
+            print(f"Loaded teacher cache: {len(lookup)} train pairs from {cache_path}", flush=True)
+            return lookup
+        print("Teacher cache incomplete for current train split — rebuilding...", flush=True)
+
+    import onnxruntime as ort
+
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    sess = ort.InferenceSession(str(teacher_onnx), so, providers=["CPUExecutionProvider"])
+    in_name = sess.get_inputs()[0].name
+    n = len(train_items)
+    t0 = time.perf_counter()
+    print(f"Precomputing teacher embeddings (orig + hflip) for {n} train images...", flush=True)
+    emb_orig_list: list[np.ndarray] = []
+    emb_flip_list: list[np.ndarray] = []
+    for idx, (path, _lbl, _q, _p) in enumerate(train_items, start=1):
+        with Image.open(path) as im:
+            rgb = im.convert("RGB")
+            if rgb.size != (img_size, img_size):
+                rgb = rgb.resize((img_size, img_size), Image.Resampling.BILINEAR)
+            arr = np.asarray(rgb, dtype=np.float32)
+        arr_flip = np.ascontiguousarray(arr[:, ::-1, :])
+        if input_range == "minus1_1":
+            arr_in = ((arr / 127.5) - 1.0).transpose(2, 0, 1)[None, ...]
+            flip_in = ((arr_flip / 127.5) - 1.0).transpose(2, 0, 1)[None, ...]
+        else:
+            arr_in = arr.transpose(2, 0, 1)[None, ...]
+            flip_in = arr_flip.transpose(2, 0, 1)[None, ...]
+        e_o = sess.run(None, {in_name: np.ascontiguousarray(arr_in, dtype=np.float32)})[0][0].astype(np.float32)
+        e_f = sess.run(None, {in_name: np.ascontiguousarray(flip_in, dtype=np.float32)})[0][0].astype(np.float32)
+        emb_orig_list.append(e_o)
+        emb_flip_list.append(e_f)
+        if idx % 2000 == 0 or idx == n:
+            elapsed = time.perf_counter() - t0
+            print(f"  cached {idx}/{n} ({elapsed:.1f}s, {idx / max(elapsed, 1e-6):.1f} pairs/s)", flush=True)
+
+    emb_orig_arr = np.stack(emb_orig_list, axis=0)
+    emb_flip_arr = np.stack(emb_flip_list, axis=0)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        cache_path,
+        keys=np.array(paths, dtype=np.str_),
+        emb_orig=emb_orig_arr,
+        emb_flip=emb_flip_arr,
+        teacher_sha256=np.array(expected_sha),
+    )
+    print(f"Saved teacher cache: {cache_path} ({cache_path.stat().st_size / (1024 * 1024):.2f} MB)", flush=True)
+    return {paths[i]: (emb_orig_arr[i], emb_flip_arr[i]) for i in range(n)}
+
+
 def run_training(args: argparse.Namespace) -> dict[str, object]:
     safe_data = resolve_safe_path(args.data_dir, label="data directory")
     safe_out = resolve_safe_path(args.output_dir, label="output directory")
@@ -424,38 +512,6 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
 
     device = _select_device(args.device)
     _set_seed(args.seed)
-
-    teacher_sess = None
-    teacher_input_name = None
-    teacher_static_batch = None
-    teacher_sha_verified = None
-    if args.distill:
-        if args.teacher_onnx is None or not args.teacher_sha256:
-            raise ValueError("--distill requires both --teacher-onnx and --teacher-sha256.")
-        import onnxruntime as ort
-
-        safe_teacher = resolve_safe_path(args.teacher_onnx, label="teacher ONNX model")
-        if not safe_teacher.is_file():
-            raise FileNotFoundError(f"Teacher model not found: {safe_teacher}")
-        teacher_sha_verified = _verify_sha256(safe_teacher, args.teacher_sha256)
-        avail = set(ort.get_available_providers())
-        providers = (
-            ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            if device.type == "cuda" and "CUDAExecutionProvider" in avail
-            else ["CPUExecutionProvider"]
-        )
-        so = ort.SessionOptions()
-        so.log_severity_level = 3  # Suppress benign SFace initializer-as-input warnings
-        teacher_sess = ort.InferenceSession(str(safe_teacher), so, providers=providers)
-        teacher_input = teacher_sess.get_inputs()[0]
-        teacher_input_name = teacher_input.name
-        batch_dim = teacher_input.shape[0] if teacher_input.shape else None
-        teacher_static_batch = int(batch_dim) if isinstance(batch_dim, int) and batch_dim > 0 else None
-        print(
-            f"Teacher loaded: providers={teacher_sess.get_providers()}, "
-            f"static_batch={teacher_static_batch or 'dynamic'}",
-            flush=True,
-        )
 
     sidecar = load_sidecar_labels(args.labels_jsonl)
     manifest_arg = getattr(args, "protocol_manifest", None)
@@ -474,9 +530,53 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
             seed=args.seed,
         )
         effective_val_protocol = args.val_protocol
+
+    teacher_sess = None
+    teacher_input_name = None
+    teacher_static_batch = None
+    teacher_sha_verified = None
+    teacher_cache = None
+    if args.distill:
+        if args.teacher_onnx is None or not args.teacher_sha256:
+            raise ValueError("--distill requires both --teacher-onnx and --teacher-sha256.")
+        safe_teacher = resolve_safe_path(args.teacher_onnx, label="teacher ONNX model")
+        if not safe_teacher.is_file():
+            raise FileNotFoundError(f"Teacher model not found: {safe_teacher}")
+        teacher_sha_verified = _verify_sha256(safe_teacher, args.teacher_sha256)
+        cache_arg = getattr(args, "teacher_cache", None)
+        if cache_arg is not None:
+            safe_cache = resolve_safe_path(cache_arg, label="teacher embedding cache")
+            teacher_cache = _load_or_build_teacher_cache(
+                safe_cache,
+                train_items,
+                safe_teacher,
+                teacher_sha_verified,
+                args.teacher_input_range,
+            )
+        else:
+            import onnxruntime as ort
+
+            avail = set(ort.get_available_providers())
+            providers = (
+                ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                if device.type == "cuda" and "CUDAExecutionProvider" in avail
+                else ["CPUExecutionProvider"]
+            )
+            so = ort.SessionOptions()
+            so.log_severity_level = 3  # Suppress benign SFace initializer-as-input warnings
+            teacher_sess = ort.InferenceSession(str(safe_teacher), so, providers=providers)
+            teacher_input = teacher_sess.get_inputs()[0]
+            teacher_input_name = teacher_input.name
+            batch_dim = teacher_input.shape[0] if teacher_input.shape else None
+            teacher_static_batch = int(batch_dim) if isinstance(batch_dim, int) and batch_dim > 0 else None
+            print(
+                f"Teacher loaded: providers={teacher_sess.get_providers()}, "
+                f"static_batch={teacher_static_batch or 'dynamic'}",
+                flush=True,
+            )
     eff_bs = min(args.batch_size, len(train_items))
     train_loader = DataLoader(
-        ManifestFaceDataset(train_items, augment=True),
+        ManifestFaceDataset(train_items, augment=True, teacher_cache=teacher_cache),
         batch_size=eff_bs,
         shuffle=True,
         num_workers=args.num_workers,
@@ -555,7 +655,9 @@ def run_training(args: argparse.Namespace) -> dict[str, object]:
             optimizer.zero_grad(set_to_none=True)
 
             teacher_embs = None
-            if teacher_sess is not None:
+            if "teacher_emb" in batch:
+                teacher_embs = batch["teacher_emb"].to(device, non_blocking=True)
+            elif teacher_sess is not None:
                 np_in = imgs.detach().cpu().numpy().astype(np.float32)
                 if args.teacher_input_range == "rgb255":
                     np_in = (np_in + 1.0) * 127.5
@@ -783,6 +885,7 @@ def main() -> None:
     parser.add_argument("--teacher-onnx", type=Path, default=None)
     parser.add_argument("--teacher-sha256", type=str, default=None)
     parser.add_argument("--teacher-input-range", choices=("rgb255", "minus1_1"), default="rgb255")
+    parser.add_argument("--teacher-cache", type=Path, default=None, help="Optional .npz cache for precomputed (orig, hflip) teacher embeddings.")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
