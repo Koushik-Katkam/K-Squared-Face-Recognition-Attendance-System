@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Callable
 
 import numpy as np
 
+MIN_RECOMMENDED_CLUSTERS = 30
+
 
 @dataclass(frozen=True)
 class PairedBootstrapResult:
-    """Point estimate and 95% confidence interval for metric(candidate) - metric(baseline)."""
+    """Point estimate and confidence interval for metric(candidate) - metric(baseline)."""
 
     baseline_point: float
     candidate_point: float
@@ -19,6 +22,8 @@ class PairedBootstrapResult:
     ci_high_95: float
     clusters: int
     iterations: int
+    confidence_level: float = 0.95
+    cluster_count_warning: str | None = None
 
     @property
     def significantly_positive(self) -> bool:
@@ -36,12 +41,16 @@ def paired_clustered_bootstrap(
     *,
     metric_fn: Callable[[np.ndarray], float] = lambda x: float(np.mean(x)),
     iterations: int = 1000,
+    confidence_level: float = 0.95,
     seed: int = 42,
 ) -> PairedBootstrapResult:
     """
     Resample whole clusters (identities or capture sessions) with replacement so correlated
     observations of the same person are never treated as independent samples.
     """
+    if isinstance(confidence_level, bool) or not math.isfinite(float(confidence_level)) or not (0.5 < float(confidence_level) < 1.0):
+        raise ValueError("confidence_level must be a finite float strictly between 0.5 and 1.0.")
+    conf = float(confidence_level)
     clusters = np.asarray(cluster_ids).reshape(-1)
     base = np.asarray(baseline_values, dtype=np.float64).reshape(-1)
     cand = np.asarray(candidate_values, dtype=np.float64).reshape(-1)
@@ -49,6 +58,9 @@ def paired_clustered_bootstrap(
         raise ValueError("cluster_ids, baseline_values, and candidate_values must be non-empty and equal length.")
     if not (np.all(np.isfinite(base)) and np.all(np.isfinite(cand))):
         raise ValueError("Metric input arrays must be finite.")
+    for cid in clusters:
+        if cid is None or (isinstance(cid, float) and not math.isfinite(cid)):
+            raise ValueError("cluster_ids must not contain None or non-finite values.")
     if iterations < 10:
         raise ValueError("iterations must be >= 10.")
 
@@ -64,16 +76,30 @@ def paired_clustered_bootstrap(
     for i in range(iterations):
         sampled = rng.integers(0, n_clusters, size=n_clusters)
         sel = np.concatenate([idx_by_cluster[j] for j in sampled])
-        deltas[i] = float(metric_fn(cand[sel]) - metric_fn(base[sel]))
+        delta_i = float(metric_fn(cand[sel]) - metric_fn(base[sel]))
+        if not math.isfinite(delta_i):
+            raise ValueError("metric_fn produced a non-finite bootstrap delta.")
+        deltas[i] = delta_i
 
     b_pt = float(metric_fn(base))
     c_pt = float(metric_fn(cand))
+    if not (math.isfinite(b_pt) and math.isfinite(c_pt)):
+        raise ValueError("metric_fn produced a non-finite point estimate.")
+    alpha = (1.0 - conf) * 50.0
+    warning = None
+    if n_clusters < MIN_RECOMMENDED_CLUSTERS:
+        warning = (
+            f"Low cluster count ({n_clusters} < {MIN_RECOMMENDED_CLUSTERS}): "
+            "percentile clustered bootstrap intervals may undercover."
+        )
     return PairedBootstrapResult(
         baseline_point=b_pt,
         candidate_point=c_pt,
         delta_point=c_pt - b_pt,
-        ci_low_95=float(np.percentile(deltas, 2.5)),
-        ci_high_95=float(np.percentile(deltas, 97.5)),
+        ci_low_95=float(np.percentile(deltas, alpha)),
+        ci_high_95=float(np.percentile(deltas, 100.0 - alpha)),
         clusters=n_clusters,
         iterations=iterations,
+        confidence_level=conf,
+        cluster_count_warning=warning,
     )

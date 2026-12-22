@@ -26,6 +26,7 @@ from evaluation import (
     validate_model_contract,
     verify_execution_provider,
     verify_namespace_compatibility,
+    verify_session_provider,
     zero_event_upper_bound_95,
 )
 
@@ -59,21 +60,39 @@ def test_disjoint_protocol_passes_clean_four_splits():
 
 def test_disjoint_protocol_rejects_image_identity_and_session_leakage():
     with pytest.raises(ProtocolValidationError, match="SHA-256 leakage"):
-        validate_disjoint_protocol([
-            _sample("s1", "id1", "ses1", _SHA_A, "train"),
-            _sample("s2", "id2", "ses2", _SHA_A, "dev"),
-        ])
+        validate_disjoint_protocol(
+            [
+                _sample("s1", "id1", "ses1", _SHA_A, "train"),
+                _sample("s2", "id2", "ses2", _SHA_A, "dev"),
+            ],
+            require_all_four_splits=False,
+        )
 
     with pytest.raises(ProtocolValidationError, match="Identity leakage"):
-        validate_disjoint_protocol([
-            _sample("s1", "id1", "ses1", _SHA_A, "train"),
-            _sample("s2", "id1", "ses2", _SHA_B, "sealed_eval"),
-        ])
+        validate_disjoint_protocol(
+            [
+                _sample("s1", "id1", "ses1", _SHA_A, "train"),
+                _sample("s2", "id1", "ses2", _SHA_B, "sealed_eval"),
+            ],
+            require_all_four_splits=False,
+        )
 
     with pytest.raises(ProtocolValidationError, match="Capture session leakage"):
+        validate_disjoint_protocol(
+            [
+                _sample("s1", "id1", "ses1", _SHA_A, "calibration"),
+                _sample("s2", "id2", "ses1", _SHA_B, "sealed_eval"),
+            ],
+            require_all_four_splits=False,
+        )
+
+
+def test_disjoint_protocol_enforces_four_partition_completeness():
+    with pytest.raises(ProtocolValidationError, match="missing required partitions"):
         validate_disjoint_protocol([
-            _sample("s1", "id1", "ses1", _SHA_A, "calibration"),
-            _sample("s2", "id2", "ses1", _SHA_B, "sealed_eval"),
+            _sample("s1", "id1", "ses1", _SHA_A, "train", "train"),
+            _sample("s2", "id2", "ses2", _SHA_B, "dev"),
+            _sample("s3", "id3", "ses3", _SHA_C, "calibration"),
         ])
 
 
@@ -120,6 +139,30 @@ def test_verification_pairs_wrapper():
     assert res["tar_1e2"] == 1.0
 
 
+def test_open_set_validation_guards_threshold_identity_and_roster():
+    known_sim = np.array([[0.90, 0.10, 0.05], [0.12, 0.82, 0.15]])
+    unknown_sim = np.array([[0.10, 0.20, 0.15]])
+    targets = np.array([0, 1])
+
+    for bad_thr in (float("nan"), float("inf"), float("-inf"), True, None):
+        with pytest.raises(ValueError):
+            evaluate_open_set_max_score(known_sim, targets, unknown_sim, threshold=bad_thr)
+
+    for bad_targets in (np.array([-1, 1]), np.array([0, 3]), np.array([0.0, 1.0]), np.array([False, True])):
+        with pytest.raises(ValueError):
+            evaluate_open_set_max_score(known_sim, bad_targets, unknown_sim, threshold=0.4)
+
+    cal_wrong_roster = calibrate_open_set_threshold(np.array([0.1, 0.2, 0.3]), target_fpir=0.5, roster_size=10)
+    with pytest.raises(ValueError, match="roster_size"):
+        evaluate_open_set_max_score(known_sim, targets, unknown_sim, calibration=cal_wrong_roster)
+
+    cal_ok = calibrate_open_set_threshold(np.array([0.1, 0.2, 0.3]), target_fpir=0.5, roster_size=3)
+    ev = evaluate_open_set_max_score(known_sim, targets, unknown_sim, calibration=cal_ok, expected_roster_size=3)
+    assert ev.roster_size == 3
+    with pytest.raises(ValueError, match="does not match calibration threshold"):
+        evaluate_open_set_max_score(known_sim, targets, unknown_sim, threshold=0.99, calibration=cal_ok)
+
+
 def test_paired_clustered_bootstrap_detects_improvement():
     clusters = np.repeat(np.arange(12), 5)
     base = np.zeros_like(clusters, dtype=np.float64)
@@ -128,12 +171,36 @@ def test_paired_clustered_bootstrap_detects_improvement():
     assert out.delta_point == pytest.approx(0.25)
     assert out.significantly_positive
     assert not out.significantly_negative
+    assert out.cluster_count_warning is not None  # 12 < 30 clusters
+
+    with pytest.raises(ValueError, match="confidence_level"):
+        paired_clustered_bootstrap(clusters, base, cand, confidence_level=1.5)
+    with pytest.raises(ValueError, match="non-finite|None"):
+        bad_clusters = np.array([None, 1, 2], dtype=object)
+        paired_clustered_bootstrap(bad_clusters, np.zeros(3), np.ones(3))
+    with pytest.raises(ValueError, match="non-finite bootstrap delta"):
+        paired_clustered_bootstrap(clusters, base, cand, metric_fn=lambda _: float("nan"), iterations=20)
 
 
 def test_performance_provider_verification_and_latency():
     assert verify_execution_provider("CUDAExecutionProvider", ["CUDAExecutionProvider", "CPUExecutionProvider"]) == "CUDAExecutionProvider"
     with pytest.raises(RuntimeError, match="Refusing to label fallback"):
         verify_execution_provider("CUDAExecutionProvider", ["CPUExecutionProvider"])
+    with pytest.raises(RuntimeError, match="not primary"):
+        verify_execution_provider("CUDAExecutionProvider", ["CPUExecutionProvider", "CUDAExecutionProvider"])
+    assert "secondary" in verify_execution_provider(
+        "CUDAExecutionProvider",
+        ["CPUExecutionProvider", "CUDAExecutionProvider"],
+        require_primary=False,
+    )
+
+    class _FakeSession:
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    with pytest.raises(RuntimeError, match="Refusing to label fallback"):
+        verify_session_provider(_FakeSession(), "CUDAExecutionProvider")
+
     summary = measure_callable_latency("noop", lambda: 1 + 1, warmup_runs=2, timed_runs=10)
     assert summary.warm_runs == 10
     assert summary.p50_ms >= 0.0

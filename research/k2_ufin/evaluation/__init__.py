@@ -9,7 +9,12 @@ from .metrics import (
     zero_event_upper_bound_95,
 )
 from .model_contract import ModelContract, validate_model_contract, verify_namespace_compatibility
-from .performance import LatencySummary, measure_callable_latency, verify_execution_provider
+from .performance import (
+    LatencySummary,
+    measure_callable_latency,
+    verify_execution_provider,
+    verify_session_provider,
+)
 from .protocol_schema import (
     ALLOWED_SPLITS,
     ProtocolSample,
@@ -36,5 +41,6 @@ __all__ = [
     "validate_model_contract",
     "verify_execution_provider",
     "verify_namespace_compatibility",
+    "verify_session_provider",
     "zero_event_upper_bound_95",
 ]

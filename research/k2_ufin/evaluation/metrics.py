@@ -72,15 +72,16 @@ def calibrate_open_set_threshold(
     Choose the lowest threshold τ where observed unknown-probe false accept rate <= target_fpir.
     Calibrates directly on max-over-roster unknown similarities (NOT pairwise impostor scores).
     """
-    if not (0.0 < target_fpir < 1.0):
-        raise ValueError("target_fpir must lie strictly between 0 and 1.")
-    if roster_size <= 0:
-        raise ValueError("roster_size must be positive.")
+    if isinstance(target_fpir, bool) or not math.isfinite(float(target_fpir)) or not (0.0 < float(target_fpir) < 1.0):
+        raise ValueError("target_fpir must be a finite float strictly between 0 and 1.")
+    if isinstance(roster_size, bool) or not isinstance(roster_size, int) or roster_size <= 0:
+        raise ValueError("roster_size must be a positive integer.")
     arr = np.asarray(unknown_max_scores, dtype=np.float64).reshape(-1)
     if arr.size == 0 or not np.all(np.isfinite(arr)):
         raise ValueError("unknown_max_scores must be a non-empty finite array.")
 
-    max_allowed_accepts = int(math.floor(target_fpir * arr.size))
+    target_f = float(target_fpir)
+    max_allowed_accepts = int(math.floor(target_f * arr.size))
     sorted_desc = np.sort(arr)[::-1]
     if max_allowed_accepts >= arr.size:
         threshold = float(sorted_desc[-1])
@@ -88,17 +89,19 @@ def calibrate_open_set_threshold(
         # Strictly above the (max_allowed_accepts)-th largest unknown score (0-indexed).
         boundary = float(sorted_desc[max_allowed_accepts])
         threshold = float(np.nextafter(boundary, np.inf))
+    if not math.isfinite(threshold):
+        raise ValueError("Computed open-set threshold is non-finite.")
 
     observed_fpir = float(np.mean(arr >= threshold))
-    min_recommended = math.ceil(3.0 / target_fpir)
+    min_recommended = math.ceil(3.0 / target_f)
     warning = None
     if arr.size < min_recommended:
         warning = (
             f"Insufficient unknown calibration probes ({arr.size} < {min_recommended}) "
-            f"to bound FPIR <= {target_fpir:.4f} at ~95% confidence."
+            f"to bound FPIR <= {target_f:.4f} at ~95% confidence."
         )
     return OpenSetCalibration(
-        target_fpir=target_fpir,
+        target_fpir=target_f,
         threshold=threshold,
         roster_size=roster_size,
         unknown_probe_count=int(arr.size),
@@ -112,35 +115,73 @@ def evaluate_open_set_max_score(
     known_targets: np.ndarray,
     unknown_sim_matrix: np.ndarray,
     *,
-    threshold: float,
+    threshold: float | None = None,
+    calibration: OpenSetCalibration | None = None,
+    expected_roster_size: int | None = None,
 ) -> OpenSetEvaluation:
     """
     Evaluate open-set identification given [N_known, R] and [N_unknown, R] similarity matrices
-    and a frozen max-over-roster threshold.
+    and a frozen max-over-roster threshold (optionally bound to an `OpenSetCalibration` to
+    enforce roster-size compatibility).
     """
+    if calibration is not None:
+        if threshold is None:
+            threshold = calibration.threshold
+        elif not math.isclose(float(threshold), calibration.threshold, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(
+                f"Provided threshold ({threshold}) does not match calibration threshold ({calibration.threshold})."
+            )
+    if threshold is None or isinstance(threshold, bool):
+        raise ValueError("A finite numeric threshold or calibration object is required.")
+    thr = float(threshold)
+    if not math.isfinite(thr):
+        raise ValueError(f"threshold must be finite, got {threshold!r}.")
+
     k_mat = np.asarray(known_sim_matrix, dtype=np.float64)
     u_mat = np.asarray(unknown_sim_matrix, dtype=np.float64)
-    targets = np.asarray(known_targets, dtype=np.int64).reshape(-1)
+    raw_targets = np.asarray(known_targets)
+    if raw_targets.dtype.kind not in {"i", "u"}:
+        raise ValueError(f"known_targets must have an integer dtype, got {raw_targets.dtype}.")
+    targets = raw_targets.astype(np.int64, copy=False).reshape(-1)
     if k_mat.ndim != 2 or u_mat.ndim != 2 or k_mat.shape[1] != u_mat.shape[1]:
         raise ValueError("Similarity matrices must be 2D with matching roster width R.")
+    roster_w = int(k_mat.shape[1])
+    if roster_w <= 0:
+        raise ValueError("Roster width R must be positive.")
+    if calibration is not None and calibration.roster_size != roster_w:
+        raise ValueError(
+            f"Calibration roster_size ({calibration.roster_size}) does not match evaluation roster width ({roster_w})."
+        )
+    if expected_roster_size is not None:
+        if isinstance(expected_roster_size, bool) or expected_roster_size <= 0:
+            raise ValueError("expected_roster_size must be a positive integer.")
+        if expected_roster_size != roster_w:
+            raise ValueError(
+                f"expected_roster_size ({expected_roster_size}) does not match evaluation roster width ({roster_w})."
+            )
     if k_mat.shape[0] == 0 or u_mat.shape[0] == 0 or k_mat.shape[0] != targets.size:
         raise ValueError("Probe counts must be non-empty and match known_targets length.")
     if not (np.all(np.isfinite(k_mat)) and np.all(np.isfinite(u_mat))):
         raise ValueError("Similarity matrices must be finite.")
+    if np.any(targets < 0) or np.any(targets >= roster_w):
+        raise ValueError(
+            f"known_targets indices must lie in [0, {roster_w - 1}]; "
+            f"got min={int(targets.min())}, max={int(targets.max())}."
+        )
 
     k_top_idx = np.argmax(k_mat, axis=1)
     k_top_sim = k_mat[np.arange(k_mat.shape[0]), k_top_idx]
     u_top_sim = np.max(u_mat, axis=1)
 
-    false_accepts = u_top_sim >= threshold
+    false_accepts = u_top_sim >= thr
     fpir = float(np.mean(false_accepts))
-    accepted_known = k_top_sim >= threshold
+    accepted_known = k_top_sim >= thr
     wrong_id_accept = float(np.mean(accepted_known & (k_top_idx != targets)))
     fnir = float(np.mean((~accepted_known) | (k_top_idx != targets)))
     zero_ub = zero_event_upper_bound_95(u_mat.shape[0]) if not np.any(false_accepts) else None
     return OpenSetEvaluation(
-        threshold=float(threshold),
-        roster_size=int(k_mat.shape[1]),
+        threshold=thr,
+        roster_size=roster_w,
         known_probes=int(k_mat.shape[0]),
         unknown_probes=int(u_mat.shape[0]),
         fpir=fpir,

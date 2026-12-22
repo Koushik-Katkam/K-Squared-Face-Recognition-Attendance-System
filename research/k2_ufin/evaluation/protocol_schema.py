@@ -58,8 +58,13 @@ def validate_disjoint_protocol(
     *,
     require_unseen_identities: bool = True,
     require_disjoint_sessions: bool = True,
+    require_all_four_splits: bool = True,
 ) -> dict[str, int]:
-    """Verify zero cross-split leakage of images, capture sessions, and (by default) identities."""
+    """
+    Verify zero cross-split leakage of images, capture sessions, and (by default) identities,
+    and (by default) enforce completeness across all four required partitions:
+    `train`, `dev`, `calibration`, and `sealed_eval`.
+    """
     parsed = [
         s if isinstance(s, ProtocolSample) else ProtocolSample.from_mapping(s)
         for s in samples
@@ -81,6 +86,13 @@ def validate_disjoint_protocol(
         id_to_splits[s.identity_id].add(s.split)
         session_to_splits[s.capture_session].add(s.split)
         counts[s.split] += 1
+
+    if require_all_four_splits:
+        missing_splits = sorted(ALLOWED_SPLITS - set(counts.keys()))
+        if missing_splits:
+            raise ProtocolValidationError(
+                f"Protocol is incomplete; missing required partitions: {missing_splits}."
+            )
 
     leaked_hashes = sorted(h for h, sp in sha_to_splits.items() if len(sp) > 1)
     if leaked_hashes:
