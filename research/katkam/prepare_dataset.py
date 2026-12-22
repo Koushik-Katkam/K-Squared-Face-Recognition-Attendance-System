@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
 import random
 import sys
+import time
 
 import numpy as np
 from PIL import Image
@@ -98,6 +100,9 @@ def prepare_four_partition_manifest(
     dev_frac: float = 0.14,
     cal_frac: float = 0.18,
     unknown_frac: float = 0.50,
+    max_identities: int = 0,
+    max_images_per_id: int = 0,
+    workers: int = 8,
     session_map_jsonl: Path | None = None,
     collision_report_path: Path | None = None,
 ) -> dict[str, object]:
@@ -107,6 +112,7 @@ def prepare_four_partition_manifest(
     if train_frac + dev_frac + cal_frac >= 1.0:
         raise ValueError("train_frac + dev_frac + cal_frac must leave a positive fraction for sealed_eval.")
 
+    t0 = time.perf_counter()
     id_dirs = sorted(p for p in data_dir.iterdir() if p.is_dir())
     if len(id_dirs) < 12:
         raise ValueError(
@@ -114,19 +120,40 @@ def prepare_four_partition_manifest(
             f"(train>=2, dev>=2, cal>=4 [2 enrolled + 2 unknown], sealed_eval>=4 [2 enrolled + 2 unknown]), "
             f"found {len(id_dirs)}."
         )
+    if max_identities > 0 and len(id_dirs) > max_identities:
+        sel_rng = random.Random(seed)
+        id_dirs = sorted(sel_rng.sample(id_dirs, max_identities))
 
     session_map = _load_session_map(session_map_jsonl)
 
-    # Pass 1: hash every image so cross-identity collisions are identified globally before admission.
-    all_files: list[tuple[str, Path, str, str]] = []
-    sha_to_ids: dict[str, set[str]] = defaultdict(set)
+    # Pass 1: discover image paths (optionally bounded per identity for fast Kaggle pilots),
+    # then hash concurrently with progress logs so FUSE I/O doesn't appear hung.
+    print(f"Scanning {len(id_dirs)} identity folders...", flush=True)
+    discovered: list[tuple[str, Path, str]] = []
     for d in id_dirs:
         opaque_id = f"id_{hashlib.sha256(d.name.encode('utf-8')).hexdigest()[:12]}"
-        for p in sorted(f for f in d.iterdir() if f.is_file() and f.suffix.lower() in VALID_EXTS):
-            sha = _sha256_file(p)
-            rel = p.relative_to(data_dir).as_posix()
-            sha_to_ids[sha].add(opaque_id)
-            all_files.append((opaque_id, p, rel, sha))
+        imgs = sorted(f for f in d.iterdir() if f.is_file() and f.suffix.lower() in VALID_EXTS)
+        if max_images_per_id > 0 and len(imgs) > max_images_per_id:
+            imgs = imgs[:max_images_per_id]
+        for p in imgs:
+            discovered.append((opaque_id, p, p.relative_to(data_dir).as_posix()))
+
+    print(f"Hashing {len(discovered)} images (workers={max(1, workers)})...", flush=True)
+
+    def _hash_one(item: tuple[str, Path, str]) -> tuple[str, Path, str, str]:
+        oid, p, rel = item
+        return (oid, p, rel, _sha256_file(p))
+
+    all_files: list[tuple[str, Path, str, str]] = []
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for i, res in enumerate(pool.map(_hash_one, discovered), start=1):
+            all_files.append(res)
+            if i % 2000 == 0 or i == len(discovered):
+                print(f"  hashed {i}/{len(discovered)} ({time.perf_counter() - t0:.1f}s)", flush=True)
+
+    sha_to_ids: dict[str, set[str]] = defaultdict(set)
+    for opaque_id, _p, _rel, sha in all_files:
+        sha_to_ids[sha].add(opaque_id)
 
     cross_id_collision_shas = {sha for sha, ids in sha_to_ids.items() if len(ids) > 1}
     dhash_to_ids: dict[str, set[str]] = defaultdict(set)
@@ -135,6 +162,7 @@ def prepare_four_partition_manifest(
 
     cross_id_excluded_count = 0
     intra_id_dups_removed = 0
+    admitted_items: list[tuple[str, Path, str, str]] = []
 
     for opaque_id, p, rel, sha in all_files:
         if sha in cross_id_collision_shas:
@@ -144,16 +172,27 @@ def prepare_four_partition_manifest(
             intra_id_dups_removed += 1
             continue
         seen_sha_admitted.add(sha)
-        dh = _dhash_64(p)
-        dhash_to_ids[dh].add(opaque_id)
-        real_ses = session_map.get(rel)
-        records_by_id.setdefault(opaque_id, []).append({
-            "rel_path": rel,
-            "sha256": sha,
-            "dhash": dh,
-            "identity_id": opaque_id,
-            "capture_session": real_ses if real_ses else None,
-        })
+        admitted_items.append((opaque_id, p, rel, sha))
+
+    print(f"Computing dHash on {len(admitted_items)} unique collision-free images...", flush=True)
+
+    def _dhash_one(item: tuple[str, Path, str, str]) -> tuple[str, str, str, str]:
+        oid, p, rel, sha = item
+        return (oid, rel, sha, _dhash_64(p))
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for i, (opaque_id, rel, sha, dh) in enumerate(pool.map(_dhash_one, admitted_items), start=1):
+            dhash_to_ids[dh].add(opaque_id)
+            real_ses = session_map.get(rel)
+            records_by_id.setdefault(opaque_id, []).append({
+                "rel_path": rel,
+                "sha256": sha,
+                "dhash": dh,
+                "identity_id": opaque_id,
+                "capture_session": real_ses if real_ses else None,
+            })
+            if i % 2000 == 0 or i == len(admitted_items):
+                print(f"  dHash {i}/{len(admitted_items)} ({time.perf_counter() - t0:.1f}s)", flush=True)
 
     cross_id_near_dhashes = sorted(dh for dh, ids in dhash_to_ids.items() if len(ids) > 1)
 
@@ -283,6 +322,9 @@ def main() -> None:
     parser.add_argument("--collision-report", type=Path, default=None)
     parser.add_argument("--protocol-id", type=str, default="katkam_licensed_v1")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--max-identities", type=int, default=0, help="0 = all identities; >0 samples a deterministic subset.")
+    parser.add_argument("--max-images-per-id", type=int, default=0, help="0 = all images per identity.")
+    parser.add_argument("--workers", type=int, default=8, help="Concurrent I/O workers for hashing/dHash.")
     args = parser.parse_args()
 
     safe_data = resolve_safe_path(args.data_dir, label="licensed dataset directory")
@@ -293,6 +335,9 @@ def main() -> None:
         safe_out,
         protocol_id=args.protocol_id,
         seed=args.seed,
+        max_identities=args.max_identities,
+        max_images_per_id=args.max_images_per_id,
+        workers=args.workers,
         session_map_jsonl=args.session_map_jsonl,
         collision_report_path=safe_col,
     )
