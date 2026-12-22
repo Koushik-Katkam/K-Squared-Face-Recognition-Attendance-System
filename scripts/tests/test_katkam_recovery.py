@@ -239,3 +239,94 @@ def test_sealed_eval_gate_blocks_until_all_runs_complete_and_frozen(tmp_path: Pa
     recovery.atomic_write_json(freeze_path, tampered)
     with pytest.raises(RuntimeError, match="tampered"):
         recovery.verify_sealed_eval_gate(work_dir, manifest_path=manifest_path, freeze_path=freeze_path, required_runs=subset_runs)
+
+
+def test_private_hf_backup_blocks_public_repo_and_allows_verified_restore(tmp_path: Path):
+    from types import SimpleNamespace
+
+    class _FakeHfApi:
+        def __init__(self, *, is_private: bool):
+            self.is_private = is_private
+            self.store: dict[str, Path] = {}
+            self.backing = tmp_path / "hf_remote"
+            self.backing.mkdir(exist_ok=True)
+
+        def create_repo(self, **kwargs):
+            return None
+
+        def repo_info(self, **kwargs):
+            return SimpleNamespace(private=self.is_private)
+
+        def upload_file(self, *, path_or_fileobj, path_in_repo, **kwargs):
+            dst = self.backing / path_in_repo.replace("/", "__")
+            dst.write_bytes(Path(path_or_fileobj).read_bytes())
+            self.store[path_in_repo] = dst
+
+        def list_repo_files(self, **kwargs):
+            return list(self.store.keys())
+
+        def hf_hub_download(self, *, filename, **kwargs):
+            return str(self.store[filename])
+
+    run_dir = tmp_path / "src_run"
+    run_dir.mkdir()
+    b_pt = run_dir / "katkam_recognition_best.pt"
+    l_pt = run_dir / "katkam_recognition_last.pt"
+    b_pt.write_bytes(b"weights_best")
+    l_pt.write_bytes(b"weights_last")
+    m_path = tmp_path / "protocol_manifest.json"
+    m_sha = _make_manifest(m_path)
+    recovery.atomic_write_json(run_dir / "run_config.json", {"seed": 42})
+    recovery.write_run_complete_artifacts(
+        run_dir=run_dir,
+        run_name="recognition_teacher_free",
+        family="recognition",
+        completed_epochs=30,
+        target_epochs=30,
+        manifest_sha256=m_sha,
+        config_sha256="cfg_hf",
+        ckpt_best=b_pt,
+        ckpt_last=l_pt,
+        best_val_metric=0.35,
+        last_epoch_metrics={"epoch": 30},
+    )
+    (run_dir / "sface_train_cache_orig_hflip.npz").write_bytes(b"biometric_cache")
+    (run_dir / "private_collision_review.json").write_text("{}", encoding="utf-8")
+
+    # Public repo MUST fail closed!
+    with pytest.raises(RuntimeError, match="PUBLIC"):
+        recovery.upload_run_to_private_hf(
+            run_dir,
+            run_name="recognition_teacher_free",
+            family="recognition",
+            repo_id="owner/repo",
+            token="hf_test",
+            api=_FakeHfApi(is_private=False),
+        )
+
+    # Private repo uploads allowlisted files only and restores validly
+    priv_api = _FakeHfApi(is_private=True)
+    uploaded = recovery.upload_run_to_private_hf(
+        run_dir,
+        run_name="recognition_teacher_free",
+        family="recognition",
+        repo_id="owner/repo",
+        token="hf_test",
+        api=priv_api,
+    )
+    assert all(not p.endswith(".npz") and "private_collision_review" not in p for p in uploaded)
+    assert "katkam_runs/recognition_teacher_free/katkam_recognition_best.pt" in uploaded
+
+    dst_work = tmp_path / "restored_work"
+    res = recovery.hydrate_from_private_hf(
+        dst_work,
+        repo_id="owner/repo",
+        token="hf_test",
+        expected_manifest_sha256=m_sha,
+        runs=(("recognition_teacher_free", "recognition"),),
+        api=priv_api,
+    )
+    assert res["restored_runs"] == ["recognition_teacher_free"]
+    assert res["rejected"] == []
+    assert (dst_work / "recognition_teacher_free" / "katkam_recognition_best.pt").read_bytes() == b"weights_best"
+

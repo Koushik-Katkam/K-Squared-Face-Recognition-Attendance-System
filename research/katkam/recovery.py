@@ -563,3 +563,126 @@ def verify_sealed_eval_gate(
             expected_manifest_sha256=manifest_sha,
         )
     return freeze
+
+
+def _allowed_hf_backup_files(family: str) -> tuple[str, ...]:
+    return (
+        f"katkam_{family}_best.pt",
+        f"katkam_{family}_last.pt",
+        "run_config.json",
+        "run_complete.json",
+        "metrics_summary.json",
+        "training_history.jsonl",
+    )
+
+
+def verify_private_hf_repo(repo_id: str, token: str, *, api: Any = None) -> Any:
+    """Ensure the target Hugging Face repository is PRIVATE before any upload or download."""
+    if not token or not token.strip():
+        raise ValueError("HF_TOKEN / HUGGINGFACE_TOKEN is required for Hugging Face backup.")
+    if not repo_id or "/" not in repo_id:
+        raise ValueError(f"Invalid Hugging Face repo_id: '{repo_id}'. Expected 'owner/repo'.")
+    if api is None:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=token.strip())
+    api.create_repo(repo_id=repo_id, repo_type="model", private=True, exist_ok=True)
+    info = api.repo_info(repo_id=repo_id, repo_type="model")
+    if not bool(getattr(info, "private", False)):
+        raise RuntimeError(
+            f"HF BACKUP BLOCKED: Repository '{repo_id}' is PUBLIC. "
+            "Set it to Private on Hugging Face before uploading model checkpoints."
+        )
+    return api
+
+
+def upload_run_to_private_hf(
+    run_dir: Path,
+    *,
+    run_name: str,
+    family: str,
+    repo_id: str,
+    token: str,
+    prefix: str = "katkam_runs",
+    api: Any = None,
+) -> list[str]:
+    """Upload ONLY allowlisted `.pt` weights & non-sensitive JSON/JSONL metrics to a PRIVATE HF repo."""
+    api = verify_private_hf_repo(repo_id, token, api=api)
+    uploaded: list[str] = []
+    for fname in _allowed_hf_backup_files(family):
+        fpath = run_dir / fname
+        if not fpath.is_file():
+            continue
+        if fname.endswith((".npz", ".npy", ".jpg", ".jpeg", ".png", ".bmp", ".webp")) or "private_collision_review" in fname:
+            raise ValueError(f"Refusing to upload restricted file '{fname}' to Hugging Face.")
+        path_in_repo = f"{prefix.strip('/')}/{run_name}/{fname}"
+        api.upload_file(
+            path_or_fileobj=str(fpath),
+            path_in_repo=path_in_repo,
+            repo_id=repo_id,
+            repo_type="model",
+            commit_message=f"backup(katkam): {run_name}/{fname}",
+        )
+        uploaded.append(path_in_repo)
+    return uploaded
+
+
+def hydrate_from_private_hf(
+    work_dir: Path,
+    *,
+    repo_id: str,
+    token: str,
+    prefix: str = "katkam_runs",
+    expected_manifest_sha256: str | None = None,
+    runs: tuple[tuple[str, str], ...] = REQUIRED_KATKAM_RUNS,
+    api: Any = None,
+) -> dict[str, Any]:
+    """Restore verified completed runs from a PRIVATE Hugging Face repo into `work_dir`."""
+    api = verify_private_hf_repo(repo_id, token, api=api)
+    repo_files = set(api.list_repo_files(repo_id=repo_id, repo_type="model"))
+    work_dir.mkdir(parents=True, exist_ok=True)
+    restored: list[str] = []
+    rejected: list[dict[str, str]] = []
+    staging = work_dir / ".hf_restore_staging"
+    try:
+        for run_name, family in runs:
+            local_run = work_dir / run_name
+            if (local_run / "run_complete.json").is_file():
+                continue
+            marker_remote = f"{prefix.strip('/')}/{run_name}/run_complete.json"
+            if marker_remote not in repo_files:
+                continue
+            stage_run = staging / run_name
+            stage_run.mkdir(parents=True, exist_ok=True)
+            for fname in _allowed_hf_backup_files(family):
+                remote_path = f"{prefix.strip('/')}/{run_name}/{fname}"
+                if remote_path not in repo_files:
+                    continue
+                downloaded = Path(
+                    api.hf_hub_download(
+                        repo_id=repo_id,
+                        filename=remote_path,
+                        repo_type="model",
+                        local_dir=str(staging / "_dl"),
+                    )
+                )
+                atomic_copy_file(downloaded, stage_run / fname)
+            try:
+                verify_completed_run_dir(
+                    stage_run,
+                    expected_run_name=run_name,
+                    expected_family=family,
+                    expected_manifest_sha256=expected_manifest_sha256,
+                )
+                local_run.mkdir(parents=True, exist_ok=True)
+                for src in stage_run.iterdir():
+                    if src.is_file():
+                        atomic_copy_file(src, local_run / src.name)
+                restored.append(run_name)
+            except Exception as exc:
+                rejected.append({"run_name": run_name, "reason": str(exc)})
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    return {"restored_runs": restored, "rejected": rejected}
+

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -26,8 +27,10 @@ from dataset_manifest import resolve_safe_path
 from katkam.recovery import (
     REQUIRED_KATKAM_RUNS,
     freeze_model_selection,
+    hydrate_from_private_hf,
     hydrate_from_recovery_dirs,
     sha256_file,
+    upload_run_to_private_hf,
     verify_completed_run_dir,
 )
 
@@ -100,6 +103,8 @@ def main() -> None:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="cuda")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--hf-repo-id", type=str, default=None, help="Optional PRIVATE Hugging Face repo_id (reads HF_TOKEN/HUGGINGFACE_TOKEN from env only).")
+    parser.add_argument("--hf-prefix", type=str, default="katkam_runs")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--freeze-selection", action="store_true")
     args = parser.parse_args()
@@ -107,6 +112,8 @@ def main() -> None:
     safe_work = resolve_safe_path(args.work_dir, label="work directory")
     manifest_path = resolve_safe_path(args.protocol_manifest, label="protocol manifest") if args.protocol_manifest else (safe_work / "protocol_manifest.json")
     rec_dirs = [resolve_safe_path(d, label="recovery directory") for d in args.recovery_dir]
+    hf_token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_TOKEN") or "").strip()
+    hf_repo = (args.hf_repo_id or os.environ.get("HUGGINGFACE_REPO_ID") or "").strip()
 
     if rec_dirs:
         exp_sha = sha256_file(manifest_path) if manifest_path.is_file() else None
@@ -117,6 +124,17 @@ def main() -> None:
             expected_teacher_sha256=args.teacher_sha256,
         )
         print("Recovery summary:", json.dumps(hyd, indent=2), flush=True)
+
+    if hf_repo and hf_token:
+        exp_sha = sha256_file(manifest_path) if manifest_path.is_file() else None
+        hf_hyd = hydrate_from_private_hf(
+            safe_work,
+            repo_id=hf_repo,
+            token=hf_token,
+            prefix=args.hf_prefix,
+            expected_manifest_sha256=exp_sha,
+        )
+        print("HF private recovery summary:", json.dumps(hf_hyd, indent=2), flush=True)
 
     manifest_sha = sha256_file(manifest_path) if manifest_path.is_file() else None
     if args.status:
@@ -180,6 +198,16 @@ def main() -> None:
             cmd.append("--resume")
         print(f"=== Running {run_name} (family={family}, epochs={args.epochs}) ===", flush=True)
         subprocess.run(cmd, check=True)
+        if hf_repo and hf_token:
+            uploaded = upload_run_to_private_hf(
+                out_dir,
+                run_name=run_name,
+                family=family,
+                repo_id=hf_repo,
+                token=hf_token,
+                prefix=args.hf_prefix,
+            )
+            print(f"Backed up {len(uploaded)} files for {run_name} to private HF repo '{hf_repo}'.", flush=True)
 
 
 if __name__ == "__main__":
