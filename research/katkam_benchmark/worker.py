@@ -52,8 +52,28 @@ def _preprocess_batch(uint8_rgb: np.ndarray, preprocess: str) -> np.ndarray:
 
 def _apply_wsp_patch(model: torch.nn.Module, patch_rec: dict[str, Any]) -> None:
     """Apply an inspected in-memory WSP tensor patch (`patches.json` schema) onto a cloned/loaded Prime state."""
-    deltas = patch_rec.get("deltas") or patch_rec.get("edits") or []
     state = model.state_dict()
+    ops = patch_rec.get("operations")
+    if isinstance(ops, dict) and ops:
+        for tname, op in ops.items():
+            if tname not in state:
+                raise KeyError(f"WSP patch target tensor missing: {tname}")
+            target = state[tname]
+            if list(target.shape) != list(op["shape"]):
+                raise ValueError(f"WSP patch shape mismatch for {tname}: {list(target.shape)} != {op['shape']}")
+            flat = target.reshape(-1)
+            idxs = torch.as_tensor(op["flat_indices"], dtype=torch.long, device=flat.device)
+            old = torch.tensor(op["before"], dtype=flat.dtype, device=flat.device)
+            new = torch.tensor(op["after"], dtype=flat.dtype, device=flat.device)
+            if not torch.equal(flat[idxs], old):
+                raise ValueError(f"WSP patch parent tensor value mismatch on {tname}")
+            flat[idxs] = new
+        model.load_state_dict(state, strict=True)
+        return
+
+    deltas = patch_rec.get("deltas") or patch_rec.get("edits") or []
+    if not deltas:
+        raise ValueError("WSP patch record contains neither 'operations' nor 'deltas'/'edits'")
     for entry in deltas:
         tname = entry["tensor"]
         if tname not in state:
@@ -61,7 +81,7 @@ def _apply_wsp_patch(model: torch.nn.Module, patch_rec: dict[str, Any]) -> None:
         target = state[tname]
         flat = target.reshape(-1)
         idxs = torch.as_tensor(entry["indices"], dtype=torch.long, device=flat.device)
-        vals = torch.as_tensor(entry["after"], dtype=flat.dtype, device=flat.device)
+        vals = torch.tensor(entry["after"], dtype=flat.dtype, device=flat.device)
         flat[idxs] = vals
     model.load_state_dict(state, strict=True)
 

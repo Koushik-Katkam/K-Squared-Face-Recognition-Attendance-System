@@ -14,7 +14,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "research"))
 
-from katkam_benchmark import run_benchmark
+from katkam_benchmark import run_benchmark, worker
 from katkam_benchmark.datasets import build_track1_lfw_plan, build_track2_masked_plan
 from katkam_benchmark.metrics import evaluate_dual_fusion, evaluate_track_embeddings
 from katkam_benchmark.reporting import discover_top_wsp_patches, generate_cross_track_report
@@ -224,16 +224,21 @@ def test_reporting_and_separate_track_outputs(tmp_path: Path) -> None:
 def test_discover_top_wsp_patches_from_dev_cal_zip(tmp_path: Path) -> None:
     dc_zip = tmp_path / "Katkam_DEV_CAL.zip"
     csv_body = "\n".join([
-        "patch,open_tar_1e2,closed_top1,eer",
-        "P001,0.52,0.84,0.09",
-        "P002,0.68,0.88,0.06",
-        "P999,0.99,0.99,0.01",  # Not in valid patch_keys -> must be ignored
-        "P003,0.61,0.86,0.07",
+        "model,kind,tar1,centroid_top1,eer",
+        "prime_masked_routed_distilled__last__pr26_random811,random,0.99,0.99,0.01",
+        "P001,target,0.52,0.84,0.09",
+        "P002,target,0.68,0.88,0.06",
+        "P999,target,0.99,0.99,0.01",  # Not in valid patch_keys -> must be ignored
+        "P003,target,0.61,0.86,0.07",
     ])
     with zipfile.ZipFile(dc_zip, "w") as zf:
-        zf.writestr("Katkam_DEV_CAL/summary.csv", csv_body)
+        zf.writestr("comparison.csv", csv_body)
 
-    winners = discover_top_wsp_patches(dc_zip, {"P001", "P002", "P003"}, top_k=2)
+    winners = discover_top_wsp_patches(
+        dc_zip,
+        {"P001", "P002", "P003", "prime_masked_routed_distilled__last__pr26_random811"},
+        top_k=2,
+    )
     assert winners == ["P002", "P003"]
 
 
@@ -261,3 +266,26 @@ def test_model_registry_offline_contracts_and_preprocessing(tmp_path: Path, monk
     if mbf_repo_weight.is_file():
         assert by_name["MobileFaceNet_w600k_Deployed"]["preprocess"] == "rgb_norm"
         assert by_name["MobileFaceNet_w600k_Deployed"]["embedding_dim"] == 512
+
+
+def test_apply_wsp_patch_matches_patches_json_operations_schema() -> None:
+    import torch
+
+    lin = torch.nn.Linear(4, 3, bias=True)
+    with torch.no_grad():
+        lin.bias.copy_(torch.tensor([1.0, 2.0, 3.0]))
+    patch_rec = {
+        "operations": {
+            "bias": {
+                "flat_indices": [1],
+                "shape": [3],
+                "before": [2.0],
+                "after": [5.5],
+            }
+        }
+    }
+    worker._apply_wsp_patch(lin, patch_rec)
+    assert float(lin.bias[1].item()) == pytest.approx(5.5)
+
+    with pytest.raises(ValueError, match="parent tensor value mismatch"):
+        worker._apply_wsp_patch(lin, patch_rec)

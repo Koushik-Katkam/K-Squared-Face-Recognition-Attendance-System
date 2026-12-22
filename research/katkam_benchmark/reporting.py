@@ -30,6 +30,11 @@ def discover_top_wsp_patches(
     def _consume_csv_text(text: str) -> None:
         reader = csv.DictReader(io.StringIO(text))
         for row in reader:
+            kind = (row.get("kind") or "").strip().lower()
+            # When Stage-1 comparison.csv tags row kinds, ignore random/control ablations
+            # and select verified target WSP edits only.
+            if kind and kind != "target":
+                continue
             pid = (
                 row.get("patch_id")
                 or row.get("patch")
@@ -43,6 +48,7 @@ def discover_top_wsp_patches(
             tar = _safe_float(
                 row.get("open_tar_1e2")
                 or row.get("tar_1e2")
+                or row.get("tar1")
                 or row.get("tar@1%")
                 or row.get("cal_tar")
                 or row.get("dev_tar"),
