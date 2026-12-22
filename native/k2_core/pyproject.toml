@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "k2-core-py"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "Optional native Rust decision core for K2-FRS (PyO3 + maturin)."
+
+[tool.maturin]
+manifest-path = "crates/k2_core_py/Cargo.toml"
+module-name = "k2_core_py"

@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0.0",
+  "synthetic": true,
+  "description": "Shared golden vectors for pure timetable overlap/conflict detection (half-open [start, end) minutes).",
+  "cases": [
+    {
+      "name": "overlapping_same_room",
+      "slots": [
+        {"slot_id": "A", "day": 1, "start_min": 540, "end_min": 600, "resource_id": "R101"},
+        {"slot_id": "B", "day": 1, "start_min": 570, "end_min": 630, "resource_id": "R101"}
+      ],
+      "expected_conflicts": [["A", "B"]]
+    },
+    {
+      "name": "adjacent_non_overlapping",
+      "slots": [
+        {"slot_id": "A", "day": 1, "start_min": 540, "end_min": 600, "resource_id": "R101"},
+        {"slot_id": "B", "day": 1, "start_min": 600, "end_min": 660, "resource_id": "R101"}
+      ],
+      "expected_conflicts": []
+    },
+    {
+      "name": "different_rooms_same_time",
+      "slots": [
+        {"slot_id": "A", "day": 1, "start_min": 540, "end_min": 600, "resource_id": "R101"},
+        {"slot_id": "B", "day": 1, "start_min": 540, "end_min": 600, "resource_id": "R102"}
+      ],
+      "expected_conflicts": []
+    }
+  ]
+}
