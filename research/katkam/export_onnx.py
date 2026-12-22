@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""
+KATKAM — Static-Graph ONNX Exporter with Multi-Input PT/ONNX Parity Verification.
+Writes ONNX artifact + SHA-256 contract manifest with production_approved=False.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "research"))
+sys.path.insert(0, str(REPO_ROOT / "research" / "k2_ufin"))
+
+from dataset_manifest import resolve_safe_path
+from katkam.baselines import KatkamHardShared, KatkamMMoE, KatkamPLE
+from katkam.prime import KatkamPrime
+from katkam.specialists import KatkamDetector, KatkamRecognitionSpecialist
+
+
+class _DictEmbeddingWrapper(nn.Module):
+    def __init__(self, model: nn.Module, *, sparse: bool = False) -> None:
+        super().__init__()
+        self.model = model
+        self.sparse = sparse
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.model(x, sparse=self.sparse) if isinstance(self.model, KatkamPrime) else self.model(x)
+        return out["embedding"] if isinstance(out, dict) else out
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def export_embedding_onnx(
+    family: str,
+    model: nn.Module,
+    output_dir: Path,
+    *,
+    embedding_dim: int = 256,
+    opset: int = 17,
+    parity_inputs: int = 3,
+    checkpoint_sha256: str | None = None,
+) -> dict[str, object]:
+    """Export model to ONNX and verify multi-input numerical parity with ONNX Runtime."""
+    import onnxruntime as ort
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    model.eval()
+    wrapper = _DictEmbeddingWrapper(model).eval()
+    onnx_path = output_dir / f"katkam_{family}_{embedding_dim}d.onnx"
+    dummy = torch.randn(1, 3, 112, 112, dtype=torch.float32)
+
+    torch.onnx.export(
+        wrapper,
+        dummy,
+        str(onnx_path),
+        input_names=["image"],
+        output_names=["embedding"],
+        dynamic_axes={"image": {0: "batch"}, "embedding": {0: "batch"}},
+        opset_version=opset,
+        dynamo=False,
+    )
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    rng = np.random.default_rng(42)
+    max_err = 0.0
+    for _ in range(parity_inputs):
+        arr = rng.uniform(-1.0, 1.0, size=(1, 3, 112, 112)).astype(np.float32)
+        with torch.no_grad():
+            pt_out = wrapper(torch.from_numpy(arr)).numpy()
+        ort_out = sess.run(["embedding"], {"image": arr})[0]
+        err = float(np.max(np.abs(pt_out - ort_out)))
+        max_err = max(max_err, err)
+
+    manifest = {
+        "model_family": "katkam",
+        "architecture": family,
+        "onnx_file": onnx_path.name,
+        "bytes": onnx_path.stat().st_size,
+        "sha256": _sha256_file(onnx_path),
+        "checkpoint_sha256": checkpoint_sha256,
+        "embedding_dim": embedding_dim,
+        "input_size": [112, 112],
+        "channel_order": "RGB",
+        "input_range": "[-1,1]",
+        "opset": opset,
+        "parity_inputs": parity_inputs,
+        "max_abs_error": max_err,
+        "production_approved": False,
+    }
+    manifest_path = output_dir / f"katkam_{family}_{embedding_dim}d_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--family", choices=("recognition", "hard_shared", "mmoe", "ple", "prime", "detector"), required=True)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--embedding-dim", type=int, default=256)
+    parser.add_argument("--opset", type=int, default=17)
+    args = parser.parse_args()
+
+    safe_ckpt = resolve_safe_path(args.checkpoint, label="checkpoint")
+    safe_out = resolve_safe_path(args.output_dir, label="output directory")
+    if not safe_ckpt.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {safe_ckpt}")
+
+    ckpt_sha = _sha256_file(safe_ckpt)
+    state = torch.load(safe_ckpt, map_location="cpu", weights_only=False)
+    if args.family == "detector":
+        det = KatkamDetector(variant="base").eval()
+        det.load_state_dict(state["model"] if "model" in state else state)
+        safe_out.mkdir(parents=True, exist_ok=True)
+        out_path = safe_out / "katkam_detector_base.onnx"
+        torch.onnx.export(
+            det,
+            torch.randn(1, 3, 640, 640),
+            str(out_path),
+            input_names=["image"],
+            output_names=["cls_logits", "box_deltas", "landmarks"],
+            opset_version=args.opset,
+            dynamo=False,
+        )
+        print(json.dumps({"onnx": out_path.name, "sha256": _sha256_file(out_path), "production_approved": False}, indent=2))
+        return
+
+    builders = {
+        "recognition": lambda: KatkamRecognitionSpecialist(embedding_dim=args.embedding_dim),
+        "hard_shared": lambda: KatkamHardShared(embedding_dim=args.embedding_dim),
+        "mmoe": lambda: KatkamMMoE(embedding_dim=args.embedding_dim),
+        "ple": lambda: KatkamPLE(embedding_dim=args.embedding_dim),
+        "prime": lambda: KatkamPrime(embedding_dim=args.embedding_dim),
+    }
+    model = builders[args.family]()
+    model.load_state_dict(state["model"] if "model" in state else state)
+    manifest = export_embedding_onnx(
+        args.family, model, safe_out,
+        embedding_dim=args.embedding_dim,
+        opset=args.opset,
+        checkpoint_sha256=ckpt_sha,
+    )
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == "__main__":
+    main()
