@@ -28,12 +28,21 @@ fn py_search_exact_roster(query: Vec<f32>, gallery_flat: Vec<f32>, n: usize, dim
 }
 
 /// Experimental zero-copy batched roster search over contiguous float32 NumPy arrays.
-/// Fails closed if either input is non-contiguous or has mismatched embedding width.
+/// Fails closed if either input is non-C-contiguous or has mismatched embedding width.
+///
+/// Soundness & GIL release policy:
+/// - Releases the GIL (`py.allow_threads`) ONLY when both arrays are marked read-only
+///   (`flags.writeable == False`), preventing concurrent Python mutation while Rust borrows
+///   the raw slices.
+/// - When either array is writable, executes safely while holding the GIL (unless
+///   `strict_readonly=True`, in which case it fails closed with `ValueError`).
 #[pyfunction]
+#[pyo3(signature = (queries, gallery, strict_readonly=false))]
 fn py_search_exact_roster_batch_numpy<'py>(
     py: Python<'py>,
     queries: PyReadonlyArray2<'py, f32>,
     gallery: PyReadonlyArray2<'py, f32>,
+    strict_readonly: bool,
 ) -> PyResult<(Bound<'py, PyArray1<usize>>, Bound<'py, PyArray1<f32>>, Bound<'py, PyArray1<f32>>)> {
     let q_shape = queries.shape();
     let g_shape = gallery.shape();
@@ -48,15 +57,26 @@ fn py_search_exact_roster_batch_numpy<'py>(
     if !gallery.is_c_contiguous() {
         return Err(PyValueError::new_err("gallery array must be C-contiguous float32"));
     }
+    let q_writeable: bool = queries.as_any().getattr("flags")?.getattr("writeable")?.extract()?;
+    let g_writeable: bool = gallery.as_any().getattr("flags")?.getattr("writeable")?.extract()?;
+    let both_immutable = !q_writeable && !g_writeable;
+    if strict_readonly && !both_immutable {
+        return Err(PyValueError::new_err(
+            "strict_readonly=True requires non-writeable NumPy buffers (setflags(write=False)) before releasing the GIL",
+        ));
+    }
     let q_slice = queries
         .as_slice()
         .map_err(|_| PyValueError::new_err("queries array must be C-contiguous float32"))?;
     let g_slice = gallery
         .as_slice()
         .map_err(|_| PyValueError::new_err("gallery array must be C-contiguous float32"))?;
-    let (idx, scores, margins) = py
-        .allow_threads(|| search_exact_roster_batch(q_slice, q_count, g_slice, n, g_dim))
-        .map_err(PyValueError::new_err)?;
+    let (idx, scores, margins) = if both_immutable {
+        py.allow_threads(|| search_exact_roster_batch(q_slice, q_count, g_slice, n, g_dim))
+            .map_err(PyValueError::new_err)?
+    } else {
+        search_exact_roster_batch(q_slice, q_count, g_slice, n, g_dim).map_err(PyValueError::new_err)?
+    };
     Ok((idx.into_pyarray(py), scores.into_pyarray(py), margins.into_pyarray(py)))
 }
 

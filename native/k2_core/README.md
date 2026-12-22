@@ -31,6 +31,16 @@ Environment: Windows 11, CPython 3.12.10, `k2_core_py 0.1.0` (`--release` wheel 
 
 **Decision:** Retain **NumPy BLAS** as the production cosine-search baseline (especially for large rosters `N >= 5,000` where SIMD/BLAS matrix-multiply dominates). Zero-copy Rust NumPy (`432 B` Python heap peak vs up to `3.2 MB` for NumPy's temporary similarity matrix) is kept as an experimental module; note that Fortran/non-C-contiguous arrays are explicitly rejected with `ValueError` after catching that `rust-numpy 0.24`'s `as_slice()` alone accepted F-order arrays.
 
+### Phase 3 GIL Mutation-Safety & Controlled-Thread Randomized Benchmark (`benchmarks/polyglot_phase3_benchmark.py`)
+
+- **GIL soundness fix:** `py_search_exact_roster_batch_numpy(..., strict_readonly=False)` releases the GIL (`py.allow_threads`) **only** when both arrays have `flags.writeable == False`, preventing concurrent Python mutation while Rust borrows raw slices. Writable arrays execute safely while holding the GIL (or fail closed with `ValueError` when `strict_readonly=True`).
+- **Controlled-thread finding (`OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `NUMEXPR_NUM_THREADS=1`, randomized execution order, baseline RSS `53.5 MB`):**
+  - `20 × 300`: NumPy BLAS **`0.0431 / 0.0475 ms`** vs Rust read-only `0.1387 / 0.1470 ms` (`3.2×` faster in NumPy; `51,752 B` vs `578 B` Py peak).
+  - `20 × 1,000`: NumPy BLAS **`0.1279 / 0.2367 ms`** vs Rust read-only `0.4617 / 0.5167 ms` (`3.6×` faster in NumPy; `163,752 B` vs `624 B` Py peak).
+  - `20 × 5,000`: NumPy BLAS **`0.8386 / 1.1507 ms`** vs Rust read-only `2.3650 / 2.5829 ms` (`2.8×` faster in NumPy; `803,752 B` vs `574 B` Py peak).
+  - `20 × 20,000`: NumPy BLAS **`3.3889 / 4.3624 ms`** vs Rust read-only `10.4318 / 12.9305 ms` (`3.1×` faster in NumPy; `3.2 MB` vs `528 B` Py peak).
+  - Uncontrolled default OpenBLAS threads caused `20 × 20,000` p95 tail spikes (`28.76 ms` vs `4.36 ms` single-threaded). Keep **NumPy BLAS** as production baseline.
+
 ### Multi-photo reconciliation (63 / 64 / 65 / 400 candidates)
 
 | Candidates | Python p50 / p95 (ms) | Rust PyO3 p50 / p95 (ms) | Speedup (p50) | Py peak bytes (Py / Rs) | Parity |

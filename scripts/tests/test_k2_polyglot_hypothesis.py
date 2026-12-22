@@ -228,3 +228,52 @@ def test_zerocopy_numpy_batch_parity_and_c_contiguous_guard():
             (x[0], x[2], x[3]) for x in _py_reconcile(cands, 0.4)
         ]
 
+
+def test_readonly_gil_guard_near_ties_thresholds_and_adversarial_numerics():
+    import numpy as np
+
+    k2_core_py = pytest.importorskip("k2_core_py")
+    q = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    g = np.array([
+        [0.5, 0.0, 0.0, 0.0],
+        [0.5 + 1e-6, 0.0, 0.0, 0.0],
+        [0.5 + 2e-6, 0.0, 0.0, 0.0],
+    ], dtype=np.float32)
+
+    # Writable arrays MUST be rejected when strict_readonly=True (prevents GIL-release mutation race).
+    with pytest.raises(ValueError, match="strict_readonly"):
+        k2_core_py.py_search_exact_roster_batch_numpy(q, g, strict_readonly=True)
+
+    q_ro = q.copy()
+    g_ro = g.copy()
+    q_ro.setflags(write=False)
+    g_ro.setflags(write=False)
+    idx, scores, margins = k2_core_py.py_search_exact_roster_batch_numpy(q_ro, g_ro, strict_readonly=True)
+    assert int(idx[0]) == 2
+    assert abs(float(scores[0]) - (0.5 + 2e-6)) < 1e-6
+    assert float(margins[0]) > 0.0
+
+    # Exact tie keeps deterministic first-seen index in Rust linear scan (matching np.argmax).
+    g_tie = np.array([[0.7, 0.0, 0.0, 0.0], [0.7, 0.0, 0.0, 0.0]], dtype=np.float32)
+    t_idx, t_score, t_margin = k2_core_py.py_search_exact_roster_batch_numpy(q, g_tie)
+    assert int(t_idx[0]) == int(np.argmax((q @ g_tie.T)[0])) == 0
+    assert abs(float(t_score[0]) - 0.7) < 1e-6
+    assert abs(float(t_margin[0])) < 1e-7
+
+    # Decision-threshold boundary parity (inclusive >= threshold)
+    thr = 0.5
+    boundary_cands = [("S1", thr, 0, 0), ("S2", float(np.nextafter(np.float32(thr), np.float32(0.0))), 0, 1)]
+    assert [x[0] for x in k2_core_py.py_reconcile_candidates(boundary_cands, thr)] == ["S1"]
+    assert [x[0] for x in _py_reconcile(boundary_cands, thr)] == ["S1"]
+
+    # Adversarial NaN / Inf / subnormal handling
+    for bad_val in (np.nan, np.inf, -np.inf):
+        g_bad = g.copy()
+        g_bad[1, 0] = bad_val
+        with pytest.raises(ValueError, match="non-finite"):
+            k2_core_py.py_search_exact_roster_batch_numpy(q, g_bad)
+
+    sub = np.array([[np.finfo(np.float32).tiny, 0.0, 0.0, 0.0]], dtype=np.float32)
+    s_idx, s_score, _ = k2_core_py.py_search_exact_roster_batch_numpy(sub, sub)
+    assert int(s_idx[0]) == 0 and math.isfinite(float(s_score[0]))
+
