@@ -5,16 +5,28 @@ for K²-FRS shared decision logic (Python reference + optional native Rust k2_co
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
+import os
 from pathlib import Path
 
 import pytest
 
-hypothesis = pytest.importorskip("hypothesis")
+_REQUIRE_POLYGLOT = os.environ.get("K2_REQUIRE_POLYGLOT_DEPS") == "1"
+if _REQUIRE_POLYGLOT:
+    import hypothesis  # Fail loudly in mandatory polyglot CI instead of skipping.
+else:
+    hypothesis = pytest.importorskip("hypothesis")
 given = hypothesis.given
 settings = hypothesis.settings
 st = hypothesis.strategies
+
+
+def _require_module(name: str):
+    if _REQUIRE_POLYGLOT:
+        return importlib.import_module(name)
+    return pytest.importorskip(name)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VECTORS_DIR = REPO_ROOT / "packages" / "test_vectors"
@@ -161,7 +173,7 @@ def test_hypothesis_timetable_overlap_symmetric_and_half_open(s1: int, d1: int, 
 
 
 def test_differential_parity_python_vs_rust_k2_core_py():
-    k2_core_py = pytest.importorskip("k2_core_py")
+    k2_core_py = _require_module("k2_core_py")
 
     ev = json.loads((VECTORS_DIR / "unit_vector_validation_vectors.json").read_text(encoding="utf-8"))
     for case in ev["cases"]:
@@ -189,9 +201,9 @@ def test_differential_parity_python_vs_rust_k2_core_py():
 
 
 def test_zerocopy_numpy_batch_parity_and_c_contiguous_guard():
-    import numpy as np
+    np = _require_module("numpy")
 
-    k2_core_py = pytest.importorskip("k2_core_py")
+    k2_core_py = _require_module("k2_core_py")
     rng = np.random.default_rng(123)
     queries = rng.standard_normal((8, 128)).astype(np.float32)
     queries /= np.linalg.norm(queries, axis=1, keepdims=True)
@@ -230,9 +242,9 @@ def test_zerocopy_numpy_batch_parity_and_c_contiguous_guard():
 
 
 def test_readonly_gil_guard_near_ties_thresholds_and_adversarial_numerics():
-    import numpy as np
+    np = _require_module("numpy")
 
-    k2_core_py = pytest.importorskip("k2_core_py")
+    k2_core_py = _require_module("k2_core_py")
     q = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
     g = np.array([
         [0.5, 0.0, 0.0, 0.0],
@@ -287,4 +299,88 @@ def test_readonly_gil_guard_near_ties_thresholds_and_adversarial_numerics():
     sub = np.array([[np.finfo(np.float32).tiny, 0.0, 0.0, 0.0]], dtype=np.float32)
     s_idx, s_score, _ = k2_core_py.py_search_exact_roster_batch_numpy(sub, sub)
     assert int(s_idx[0]) == 0 and math.isfinite(float(s_score[0]))
+
+
+def test_unaligned_buffer_writable_base_alias_and_empty_query_gallery_validation():
+    np = _require_module("numpy")
+
+    k2_core_py = _require_module("k2_core_py")
+    q = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    g = np.array([[0.8, 0.0, 0.0, 0.0], [0.2, 0.0, 0.0, 0.0]], dtype=np.float32)
+
+    # Unaligned C-contiguous float32 buffer must be rejected BEFORE calling rust-numpy as_slice().
+    buf = bytearray(17)
+    unaligned_q = np.ndarray((1, 4), dtype=np.float32, buffer=buf, offset=1)
+    assert unaligned_q.flags.c_contiguous
+    assert not unaligned_q.flags.aligned
+    with pytest.raises(ValueError, match="aligned"):
+        k2_core_py.py_search_exact_roster_batch_numpy(unaligned_q, g)
+    with pytest.raises(ValueError, match="aligned"):
+        k2_core_py.py_search_exact_roster_batch_numpy(q, unaligned_q)
+
+    # Read-only view over a writable base array: strict_readonly=True must reject the writable base!
+    base_g = g.copy()
+    ro_view = base_g.view()
+    ro_view.setflags(write=False)
+    assert base_g.flags.writeable and not ro_view.flags.writeable
+    with pytest.raises(ValueError, match="base array is writeable"):
+        k2_core_py.py_search_exact_roster_batch_numpy(q, ro_view, strict_readonly=True)
+    snap_out = k2_core_py.py_search_exact_roster_batch_numpy(q, ro_view, strict_readonly=False, copy_if_writable=True)
+    held_out = k2_core_py.py_search_exact_roster_batch_numpy(q, ro_view, strict_readonly=False, copy_if_writable=False)
+    assert np.array_equal(snap_out[0], held_out[0])
+    assert np.allclose(snap_out[1], held_out[1])
+    assert np.allclose(snap_out[2], held_out[2])
+
+    # Empty query batch with malformed/mismatched gallery width must fail closed.
+    empty_q = np.empty((0, 4), dtype=np.float32)
+    bad_g = np.empty((1, 2), dtype=np.float32)
+    with pytest.raises(ValueError, match="dimensions must match"):
+        k2_core_py.py_search_exact_roster_batch_numpy(empty_q, bad_g)
+    zero_g = np.empty((0, 4), dtype=np.float32)
+    with pytest.raises(ValueError, match="gallery must be non-empty"):
+        k2_core_py.py_search_exact_roster_batch_numpy(empty_q, zero_g)
+
+
+def test_margin_overflow_fails_closed():
+    np = _require_module("numpy")
+    k2_core_py = _require_module("k2_core_py")
+
+    fmax = float(np.finfo(np.float32).max)
+    q = np.array([[1.0, 0.0]], dtype=np.float32)
+    g = np.array([[fmax, 0.0], [-fmax, 0.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="non-finite similarity margin"):
+        k2_core_py.py_search_exact_roster([1.0, 0.0], [fmax, 0.0, -fmax, 0.0], 2, 2)
+    with pytest.raises(ValueError, match="non-finite similarity margin"):
+        k2_core_py.py_search_exact_roster_batch_numpy(q, g)
+    with pytest.raises(ValueError, match="non-finite similarity margin"):
+        k2_core_py.py_search_exact_roster_batch_numpy(np.array([[-1.0, 0.0]], dtype=np.float32), g)
+
+
+def test_phase3_benchmark_rss_helpers_distinguish_current_vs_peak():
+    import importlib.util
+    import sys
+
+    bench_path = REPO_ROOT / "benchmarks" / "polyglot_phase3_benchmark.py"
+    spec = importlib.util.spec_from_file_location("polyglot_phase3_benchmark", bench_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cur_rss = mod._get_process_rss_bytes()
+    peak_rss = mod._get_peak_rss_bytes()
+    if sys.platform.startswith("linux"):
+        assert isinstance(cur_rss, int) and cur_rss > 0
+        assert isinstance(peak_rss, int) and peak_rss >= cur_rss
+    elif sys.platform == "win32":
+        assert cur_rss is None or (isinstance(cur_rss, int) and cur_rss > 0)
+        assert peak_rss is None
+
+    np_alloc = mod._estimate_native_alloc_bytes("numpy_blas", 20, 1000, 128)
+    snap_alloc = mod._estimate_native_alloc_bytes("rust_snapshot_gil_free", 20, 1000, 128)
+    zc_alloc = mod._estimate_native_alloc_bytes("rust_zerocopy_gil_held", 20, 1000, 128)
+    assert np_alloc["total_estimated_native_bytes"] == 20 * 1000 * 4 * 2
+    assert snap_alloc["input_snapshot_bytes"] == (20 * 128 + 1000 * 128) * 4
+    assert zc_alloc["input_snapshot_bytes"] == 0
+    assert snap_alloc["total_estimated_native_bytes"] > zc_alloc["total_estimated_native_bytes"]
+
 
