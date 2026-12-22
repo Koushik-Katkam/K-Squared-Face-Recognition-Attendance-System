@@ -10,3 +10,6 @@ crate-type = ["rlib"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[dev-dependencies]
+proptest = { version = "1.6", default-features = false, features = ["std"] }

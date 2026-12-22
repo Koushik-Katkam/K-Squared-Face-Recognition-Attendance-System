@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""
+Phase 3 — Controlled-Thread, Randomized-Order, Native-Memory Polyglot Benchmark.
+Eliminates cache/ordering bias by shuffling execution order across rounds, records
+active BLAS/OpenMP thread environment variables, and reports BOTH Python heap peak
+(`tracemalloc`) AND native OS process RSS (`psutil` or Win32/POSIX fallback).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import random
+import sys
+import time
+import tracemalloc
+from typing import Any, Callable
+
+import numpy as np
+
+
+def _get_process_rss_bytes() -> int | None:
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        return int(psutil.Process().memory_info().rss)
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(_PMC)
+            kernel32 = ctypes.windll.kernel32
+            kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi = ctypes.windll.psapi
+            psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PMC), ctypes.c_ulong]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            handle = kernel32.GetCurrentProcess()
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                return int(pmc.WorkingSetSize)
+        except Exception:
+            return None
+    try:
+        import resource
+
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return int(rss * (1 if sys.platform == "darwin" else 1024))
+    except Exception:
+        return None
+
+
+def _numpy_search_batch(queries: np.ndarray, gallery: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    sims = queries @ gallery.T
+    idx = np.argmax(sims, axis=1)
+    top1 = sims[np.arange(queries.shape[0]), idx]
+    margin = top1 - np.partition(sims, -2, axis=1)[:, -2]
+    return idx, top1, margin
+
+
+def _bench_variants(
+    variants: dict[str, Callable[[], object]],
+    *,
+    warmup: int = 5,
+    rounds: int = 40,
+    seed: int = 7,
+) -> dict[str, dict[str, Any]]:
+    rng = random.Random(seed)
+    names = list(variants.keys())
+    for name in names:
+        for _ in range(warmup):
+            variants[name]()
+
+    timings: dict[str, list[float]] = {k: [] for k in names}
+    for _ in range(rounds):
+        order = names[:]
+        rng.shuffle(order)
+        for name in order:
+            t0 = time.perf_counter()
+            variants[name]()
+            timings[name].append((time.perf_counter() - t0) * 1000.0)
+
+    out: dict[str, dict[str, Any]] = {}
+    for name in names:
+        arr = np.asarray(timings[name], dtype=np.float64)
+        rss_before = _get_process_rss_bytes()
+        tracemalloc.start()
+        variants[name]()
+        _, py_peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        rss_after = _get_process_rss_bytes()
+        out[name] = {
+            "p50_ms": round(float(np.percentile(arr, 50)), 4),
+            "p95_ms": round(float(np.percentile(arr, 95)), 4),
+            "py_peak_bytes": int(py_peak),
+            "rss_delta_bytes": (rss_after - rss_before) if (rss_before is not None and rss_after is not None) else None,
+        }
+    return out
+
+
+def main() -> None:
+    import k2_core_py  # type: ignore[import-not-found]
+
+    thread_env = {
+        k: os.environ.get(k, "unset")
+        for k in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+    }
+    rng = np.random.default_rng(42)
+    dim = 128
+    rows: list[dict[str, Any]] = []
+
+    for q_count, n, rounds in ((1, 300, 80), (20, 300, 60), (20, 1000, 50), (20, 5000, 30), (20, 20000, 20)):
+        q_rw = rng.standard_normal((q_count, dim)).astype(np.float32)
+        q_rw /= np.linalg.norm(q_rw, axis=1, keepdims=True)
+        g_rw = rng.standard_normal((n, dim)).astype(np.float32)
+        g_rw /= np.linalg.norm(g_rw, axis=1, keepdims=True)
+
+        q_ro = q_rw.copy()
+        g_ro = g_rw.copy()
+        q_ro.setflags(write=False)
+        g_ro.setflags(write=False)
+
+        res = _bench_variants(
+            {
+                "numpy_blas": lambda: _numpy_search_batch(q_ro, g_ro),
+                "rust_zerocopy_readonly_gil_free": lambda: k2_core_py.py_search_exact_roster_batch_numpy(
+                    q_ro, g_ro, strict_readonly=True
+                ),
+                "rust_zerocopy_writable_gil_held": lambda: k2_core_py.py_search_exact_roster_batch_numpy(
+                    q_rw, g_rw, strict_readonly=False
+                ),
+            },
+            warmup=5,
+            rounds=rounds,
+        )
+        np_idx, np_s, _ = _numpy_search_batch(q_ro, g_ro)
+        rs_idx, rs_s, _ = k2_core_py.py_search_exact_roster_batch_numpy(q_ro, g_ro, strict_readonly=True)
+        rows.append({
+            "q_count": q_count,
+            "roster_n": n,
+            "dim": dim,
+            "results": res,
+            "parity_top1_mismatch": int(np.sum(np_idx != np.asarray(rs_idx, dtype=np.int64))),
+            "parity_max_score_err": round(float(np.max(np.abs(np_s - rs_s))), 8),
+        })
+
+    print(json.dumps({"thread_env": thread_env, "rss_baseline_bytes": _get_process_rss_bytes(), "results": rows}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

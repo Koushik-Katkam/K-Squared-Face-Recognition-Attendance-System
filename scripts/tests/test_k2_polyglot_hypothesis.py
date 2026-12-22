@@ -187,3 +187,104 @@ def test_differential_parity_python_vs_rust_k2_core_py():
         slots = [(s["slot_id"], s["day"], s["start_min"], s["end_min"], s["resource_id"]) for s in case["slots"]]
         assert k2_core_py.py_find_timetable_conflicts(slots) == _py_find_conflicts(slots)
 
+
+def test_zerocopy_numpy_batch_parity_and_c_contiguous_guard():
+    import numpy as np
+
+    k2_core_py = pytest.importorskip("k2_core_py")
+    rng = np.random.default_rng(123)
+    queries = rng.standard_normal((8, 128)).astype(np.float32)
+    queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+    gallery = rng.standard_normal((150, 128)).astype(np.float32)
+    gallery /= np.linalg.norm(gallery, axis=1, keepdims=True)
+
+    sims = queries @ gallery.T
+    expected_idx = np.argmax(sims, axis=1)
+    expected_top1 = sims[np.arange(queries.shape[0]), expected_idx]
+    expected_margin = expected_top1 - np.partition(sims, -2, axis=1)[:, -2]
+
+    rs_idx, rs_top1, rs_margin = k2_core_py.py_search_exact_roster_batch_numpy(queries, gallery)
+    assert np.array_equal(expected_idx, np.asarray(rs_idx, dtype=np.int64))
+    assert float(np.max(np.abs(expected_top1 - rs_top1))) < 1e-5
+    assert float(np.max(np.abs(expected_margin - rs_margin))) < 1e-5
+
+    # Fortran-order (non-C-contiguous) must fail closed instead of silently misreading strides.
+    with pytest.raises(ValueError, match="C-contiguous"):
+        k2_core_py.py_search_exact_roster_batch_numpy(np.asfortranarray(queries), gallery)
+    with pytest.raises(ValueError, match="C-contiguous"):
+        k2_core_py.py_search_exact_roster_batch_numpy(queries, np.asfortranarray(gallery))
+
+    # Empty query batch succeeds cleanly; mismatched width fails closed.
+    empty_q = np.empty((0, 128), dtype=np.float32)
+    ei, es, em = k2_core_py.py_search_exact_roster_batch_numpy(empty_q, gallery)
+    assert len(ei) == len(es) == len(em) == 0
+    with pytest.raises(ValueError, match="dimensions must match"):
+        k2_core_py.py_search_exact_roster_batch_numpy(queries[:, :64].copy(), gallery)
+
+    # Reconciliation parity across the 64-element linear/BTreeSet boundary.
+    for count in (62, 63, 64, 65, 66):
+        cands = [(f"S{i % 25:02d}", float(rng.uniform(0.1, 0.99)), i // 16, i % 16) for i in range(count)]
+        assert [(x[0], x[2], x[3]) for x in k2_core_py.py_reconcile_candidates(cands, 0.4)] == [
+            (x[0], x[2], x[3]) for x in _py_reconcile(cands, 0.4)
+        ]
+
+
+def test_readonly_gil_guard_near_ties_thresholds_and_adversarial_numerics():
+    import numpy as np
+
+    k2_core_py = pytest.importorskip("k2_core_py")
+    q = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    g = np.array([
+        [0.5, 0.0, 0.0, 0.0],
+        [0.5 + 1e-6, 0.0, 0.0, 0.0],
+        [0.5 + 2e-6, 0.0, 0.0, 0.0],
+    ], dtype=np.float32)
+
+    # Writable arrays MUST be rejected when strict_readonly=True (prevents GIL-release mutation race).
+    with pytest.raises(ValueError, match="strict_readonly"):
+        k2_core_py.py_search_exact_roster_batch_numpy(q, g, strict_readonly=True)
+
+    # Owned-copy mode (default) and GIL-held borrow mode must match identically.
+    oi, os_, om = k2_core_py.py_search_exact_roster_batch_numpy(q, g, strict_readonly=False, copy_if_writable=True)
+    gi, gs, gm = k2_core_py.py_search_exact_roster_batch_numpy(q, g, strict_readonly=False, copy_if_writable=False)
+    assert np.array_equal(oi, gi) and np.allclose(os_, gs) and np.allclose(om, gm)
+
+    # Writable base alias shared by a NumPy view must still be caught as writeable.
+    g_alias = g[:2]
+    assert g_alias.flags.writeable
+    with pytest.raises(ValueError, match="strict_readonly"):
+        k2_core_py.py_search_exact_roster_batch_numpy(q, g_alias, strict_readonly=True)
+
+    q_ro = q.copy()
+    g_ro = g.copy()
+    q_ro.setflags(write=False)
+    g_ro.setflags(write=False)
+    idx, scores, margins = k2_core_py.py_search_exact_roster_batch_numpy(q_ro, g_ro, strict_readonly=True)
+    assert int(idx[0]) == 2
+    assert abs(float(scores[0]) - (0.5 + 2e-6)) < 1e-6
+    assert float(margins[0]) > 0.0
+
+    # Exact tie keeps deterministic first-seen index in Rust linear scan (matching np.argmax).
+    g_tie = np.array([[0.7, 0.0, 0.0, 0.0], [0.7, 0.0, 0.0, 0.0]], dtype=np.float32)
+    t_idx, t_score, t_margin = k2_core_py.py_search_exact_roster_batch_numpy(q, g_tie)
+    assert int(t_idx[0]) == int(np.argmax((q @ g_tie.T)[0])) == 0
+    assert abs(float(t_score[0]) - 0.7) < 1e-6
+    assert abs(float(t_margin[0])) < 1e-7
+
+    # Decision-threshold boundary parity (inclusive >= threshold)
+    thr = 0.5
+    boundary_cands = [("S1", thr, 0, 0), ("S2", float(np.nextafter(np.float32(thr), np.float32(0.0))), 0, 1)]
+    assert [x[0] for x in k2_core_py.py_reconcile_candidates(boundary_cands, thr)] == ["S1"]
+    assert [x[0] for x in _py_reconcile(boundary_cands, thr)] == ["S1"]
+
+    # Adversarial NaN / Inf / subnormal handling
+    for bad_val in (np.nan, np.inf, -np.inf):
+        g_bad = g.copy()
+        g_bad[1, 0] = bad_val
+        with pytest.raises(ValueError, match="non-finite"):
+            k2_core_py.py_search_exact_roster_batch_numpy(q, g_bad)
+
+    sub = np.array([[np.finfo(np.float32).tiny, 0.0, 0.0, 0.0]], dtype=np.float32)
+    s_idx, s_score, _ = k2_core_py.py_search_exact_roster_batch_numpy(sub, sub)
+    assert int(s_idx[0]) == 0 and math.isfinite(float(s_score[0]))
+

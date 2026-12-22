@@ -17,23 +17,23 @@ pub fn is_eligible_candidate(score: f32, min_score: f32, student_id: &str) -> bo
     min_score.is_finite() && score.is_finite() && score >= min_score && !student_id.is_empty()
 }
 
-/// Pure greedy assignment rule executed by `reconcile_candidates`.
-/// Accepts indices in input order iff neither the student key `K` nor the
-/// `(photo_index, face_index)` key has already been accepted.
-/// Uses an L1-friendly linear scan for small batches (`<= 64`) and `BTreeSet` for larger ones.
-pub fn select_unique_indices<K: Ord + Copy>(keys: &[(K, (usize, usize))]) -> Vec<usize> {
+/// Linear-scan greedy uniqueness selector (used for `<= 64` items in production).
+fn select_unique_linear<K: Eq + Copy>(keys: &[(K, (usize, usize))]) -> Vec<usize> {
     let mut kept = Vec::with_capacity(keys.len());
-    if keys.len() <= 64 {
-        for (idx, &(student_key, face_key)) in keys.iter().enumerate() {
-            let duplicate = kept.iter().any(|&prev: &usize| {
-                keys[prev].0 == student_key || keys[prev].1 == face_key
-            });
-            if !duplicate {
-                kept.push(idx);
-            }
+    for (idx, &(student_key, face_key)) in keys.iter().enumerate() {
+        let duplicate = kept.iter().any(|&prev: &usize| {
+            keys[prev].0 == student_key || keys[prev].1 == face_key
+        });
+        if !duplicate {
+            kept.push(idx);
         }
-        return kept;
     }
+    kept
+}
+
+/// BTreeSet-backed greedy uniqueness selector (used for `> 64` items in production).
+fn select_unique_btree<K: Ord + Copy>(keys: &[(K, (usize, usize))]) -> Vec<usize> {
+    let mut kept = Vec::with_capacity(keys.len());
     let mut seen_students: BTreeSet<K> = BTreeSet::new();
     let mut seen_faces: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (idx, &(student_key, face_key)) in keys.iter().enumerate() {
@@ -45,6 +45,18 @@ pub fn select_unique_indices<K: Ord + Copy>(keys: &[(K, (usize, usize))]) -> Vec
         kept.push(idx);
     }
     kept
+}
+
+/// Pure greedy assignment rule executed by `reconcile_candidates`.
+/// Accepts indices in input order iff neither the student key `K` nor the
+/// `(photo_index, face_index)` key has already been accepted.
+/// Uses an L1-friendly linear scan for small batches (`<= 64`) and `BTreeSet` for larger ones.
+pub fn select_unique_indices<K: Ord + Copy>(keys: &[(K, (usize, usize))]) -> Vec<usize> {
+    if keys.len() <= 64 {
+        select_unique_linear(keys)
+    } else {
+        select_unique_btree(keys)
+    }
 }
 
 /// Filters candidates below `min_score` (or non-finite), sorts deterministically by
@@ -104,6 +116,19 @@ mod tests {
         let out3 = reconcile_candidates(c3, 0.5);
         assert_eq!(out3.len(), 1);
         assert_eq!(out3[0].student_id, "S02");
+    }
+
+    #[test]
+    fn linear_and_btree_match_around_64_boundary() {
+        for len in [0usize, 1, 2, 62, 63, 64, 65, 66, 128] {
+            let keys: Vec<(u16, (usize, usize))> = (0..len)
+                .map(|i| (((i * 7) % 31) as u16, ((i / 11), (i * 5) % 29)))
+                .collect();
+            let lin = select_unique_linear(&keys);
+            let bt = select_unique_btree(&keys);
+            assert_eq!(lin, bt, "mismatch at len={len}");
+            assert_eq!(select_unique_indices(&keys), bt, "dispatch mismatch at len={len}");
+        }
     }
 }
 
