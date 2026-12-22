@@ -422,3 +422,42 @@ def test_hyphenated_kaggle_ufin_dirs_and_ort_without_disable_telemetry(tmp_path:
     out = fn(np.zeros((2, 3, 112, 112), dtype=np.float32))
     assert out.shape == (2, 128)
     assert meta["cpu_fallback"] is False
+
+
+def test_ort_cudnn_fe_runtime_failure_falls_back_cleanly_with_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    dummy_onnx = tmp_path / "m.onnx"
+    dummy_onnx.write_bytes(b"onnx")
+
+    class FakeTensorMeta:
+        def __init__(self, name: str, shape: list[int]) -> None:
+            self.name = name
+            self.shape = shape
+
+    class FakeSession:
+        def __init__(self, _path: str, _so: object, providers: list[str]) -> None:
+            self._prov = list(providers)
+
+        def get_providers(self) -> list[str]:
+            return self._prov
+
+        def get_inputs(self) -> list[FakeTensorMeta]:
+            return [FakeTensorMeta("input", [1, 3, 112, 112])]
+
+        def run(self, _out, feed):
+            if self._prov[0] == "CUDAExecutionProvider":
+                raise RuntimeError("CUDNN_FE failure 8: HEURISTIC_QUERY_FAILED")
+            return [np.ones((feed["input"].shape[0], 128), dtype=np.float32)]
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=lambda: types.SimpleNamespace(log_severity_level=3),
+        get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+        InferenceSession=FakeSession,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    fn, meta = worker._load_runner({"kind": "onnx", "path": str(dummy_onnx), "preprocess": "rgb255"}, "cuda:0")
+    out = fn(np.zeros((2, 3, 112, 112), dtype=np.float32))
+    assert out.shape == (2, 128)
+    assert meta["cpu_fallback"] is True
+    assert meta["active_providers"] == ["CPUExecutionProvider"]

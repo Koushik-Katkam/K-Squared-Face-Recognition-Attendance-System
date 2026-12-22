@@ -112,20 +112,32 @@ def _load_runner(spec: dict[str, Any], device_str: str) -> tuple[Any, dict[str, 
         want_cuda = device_str.startswith("cuda")
         avail = set(ort.get_available_providers())
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"] if (want_cuda and "CUDAExecutionProvider" in avail) else ["CPUExecutionProvider"]
-        sess = ort.InferenceSession(spec["path"], so, providers=providers)
-        active = sess.get_providers()
+        sess_holder = {"sess": ort.InferenceSession(spec["path"], so, providers=providers)}
+        active = sess_holder["sess"].get_providers()
         meta["active_providers"] = active
         if want_cuda and "CUDAExecutionProvider" not in active:
             meta["cpu_fallback"] = True
-        in_name = sess.get_inputs()[0].name
-        in_shape = sess.get_inputs()[0].shape
+        in_name = sess_holder["sess"].get_inputs()[0].name
+        in_shape = sess_holder["sess"].get_inputs()[0].shape
         static_batch = int(in_shape[0]) if (in_shape and isinstance(in_shape[0], int) and in_shape[0] > 0) else None
+
+        def _exec_ort(batch_np: np.ndarray) -> np.ndarray:
+            try:
+                return sess_holder["sess"].run(None, {in_name: batch_np})[0]
+            except Exception:
+                if "CPUExecutionProvider" in sess_holder["sess"].get_providers() and sess_holder["sess"].get_providers()[0] == "CPUExecutionProvider":
+                    raise
+                # Fallback honestly on Tesla T4 / cuDNN 9.27 CUDNN_FE heuristic failure
+                sess_holder["sess"] = ort.InferenceSession(spec["path"], so, providers=["CPUExecutionProvider"])
+                meta["active_providers"] = sess_holder["sess"].get_providers()
+                meta["cpu_fallback"] = True
+                return sess_holder["sess"].run(None, {in_name: batch_np})[0]
 
         def run_fn(x_np: np.ndarray) -> np.ndarray:
             if static_batch == 1 and x_np.shape[0] != 1:
-                outs = [sess.run(None, {in_name: np.ascontiguousarray(x_np[i : i + 1])})[0] for i in range(x_np.shape[0])]
+                outs = [_exec_ort(np.ascontiguousarray(x_np[i : i + 1])) for i in range(x_np.shape[0])]
                 return np.concatenate(outs, axis=0)
-            return sess.run(None, {in_name: x_np})[0]
+            return _exec_ort(x_np)
 
         meta["static_batch"] = static_batch
         return run_fn, meta
