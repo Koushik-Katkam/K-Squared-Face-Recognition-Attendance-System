@@ -41,29 +41,67 @@ def normalize_identity_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
 
 
+_CONTAINER_TOKENS = (
+    "mask", "lfw", "images", "train", "val", "test", "face",
+    "multiple", "single", "positive", "negative", "dataset", "data",
+    "aligned", "cropped", "unmask", "without", "with",
+)
+
+
+def _identity_from_lfw_filename(path: Path) -> str | None:
+    m = LFW_FILENAME_RE.match(path.stem)
+    if m:
+        return m.group(1)
+    return None
+
+
 def parse_lfw_identity_from_path(path: Path, root: Path) -> str | None:
     """Support both `<Person_Name>/<img.jpg>` folders AND `<Person_Name>_0001*.jpg` filenames."""
     rel = path.relative_to(root)
     if len(rel.parts) >= 2:
         parent = rel.parts[-2].strip()
-        if parent and not any(tok in parent.lower() for tok in ("mask", "lfw", "images", "train", "val", "test")):
+        if parent and not any(tok in parent.lower() for tok in _CONTAINER_TOKENS):
             return parent
-    m = LFW_FILENAME_RE.match(path.stem)
-    if m:
-        return m.group(1)
+    fn_id = _identity_from_lfw_filename(path)
+    if fn_id:
+        return fn_id
     stem_clean = re.sub(r"[_\-]\d+$", "", path.stem).strip("_- ")
     return stem_clean or None
+
+
+def collect_identities_from_tree(root: Path, *, max_images_per_id: int = 15) -> dict[str, list[Path]]:
+    grouped: dict[str, list[Path]] = {}
+    for dirpath, _, filenames in os.walk(root):
+        dp = Path(dirpath)
+        imgs = [dp / fn for fn in sorted(filenames) if (dp / fn).suffix.lower() in IMAGE_EXTS]
+        if not imgs:
+            continue
+        fn_ids = [_identity_from_lfw_filename(p) for p in imgs]
+        distinct_fn_ids = {fid for fid in fn_ids if fid}
+        # If a single directory holds >=2 distinct LFW filename identities, it is a container folder
+        # (e.g. Multiple_Faces/ or Unmasked/), NOT a per-person directory — use filename IDs.
+        if len(distinct_fn_ids) >= 2:
+            for p, fid in zip(imgs, fn_ids):
+                ident = fid or re.sub(r"[_\-]\d+$", "", p.stem).strip("_- ")
+                if ident:
+                    grouped.setdefault(ident, []).append(p)
+        else:
+            for p in imgs:
+                ident = parse_lfw_identity_from_path(p, root)
+                if ident:
+                    grouped.setdefault(ident, []).append(p)
+    return {k: sorted(v)[:max_images_per_id] for k, v in grouped.items()}
 
 
 def maybe_extract_nested_zip(candidate_dir: Path, extract_root: Path, slug_hint: str) -> Path:
     if not candidate_dir.is_dir():
         return candidate_dir
-    # If images already exist directly inside candidate_dir, skip extraction.
-    has_images = any(p.suffix.lower() in IMAGE_EXTS for p in candidate_dir.rglob("*") if p.is_file())
-    if has_images:
-        return candidate_dir
     zips = sorted(candidate_dir.rglob("*.zip"))
+    # Only skip extraction when candidate_dir has >=30 eligible-looking folders/images or no nested zips exist.
     if not zips:
+        return candidate_dir
+    quick_raw = collect_identities_from_tree(candidate_dir, max_images_per_id=4)
+    if sum(1 for v in quick_raw.values() if len(v) >= 2) >= 30:
         return candidate_dir
     target = extract_root / slug_hint
     target.mkdir(parents=True, exist_ok=True)
@@ -80,21 +118,6 @@ def maybe_extract_nested_zip(candidate_dir: Path, extract_root: Path, slug_hint:
                     with zf.open(info, "r") as src, out.open("wb") as dst:
                         dst.write(src.read())
     return target
-
-
-def collect_identities_from_tree(root: Path, *, max_images_per_id: int = 15) -> dict[str, list[Path]]:
-    grouped: dict[str, list[Path]] = {}
-    for dirpath, _, filenames in os.walk(root):
-        dp = Path(dirpath)
-        for fn in sorted(filenames):
-            p = dp / fn
-            if p.suffix.lower() not in IMAGE_EXTS:
-                continue
-            ident = parse_lfw_identity_from_path(p, root)
-            if not ident:
-                continue
-            grouped.setdefault(ident, []).append(p)
-    return {k: sorted(v)[:max_images_per_id] for k, v in grouped.items()}
 
 
 def build_track1_lfw_plan(
@@ -120,7 +143,12 @@ def build_track1_lfw_plan(
     total_req = enrolled_ids + cal_unknown_ids + test_unknown_ids
     if len(eligible) < total_req:
         if len(eligible) < 30:
-            raise ValueError(f"Track 1 requires >=30 identities with >={min_images_per_id} images; found {len(eligible)}")
+            sample_keys = sorted(raw.keys())[:10]
+            sample_paths = [str(p.relative_to(lfw_root)) for k in sample_keys[:3] for p in raw[k][:2]]
+            raise ValueError(
+                f"Track 1 requires >=30 identities with >={min_images_per_id} images; found {len(eligible)} "
+                f"(total_keys={len(raw)}, sample_keys={sample_keys}, sample_paths={sample_paths})"
+            )
         scale = len(eligible) / float(total_req)
         enrolled_ids = max(10, int(enrolled_ids * scale))
         cal_unknown_ids = max(10, int(cal_unknown_ids * scale))

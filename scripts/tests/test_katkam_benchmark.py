@@ -340,3 +340,21 @@ def test_model_registry_discovers_extracted_ufin_and_wsp_dirs(tmp_path: Path, mo
         "KATKAM_prime_masked_routed_distilled__last",
         "KATKAM_WSP_P001",
     }.issubset(names)
+
+
+def test_flat_container_folders_with_lfw_filenames_do_not_collapse_identities(tmp_path: Path) -> None:
+    root = tmp_path / "lfw-facial-recognition" / "Face_Data"
+    rng = np.random.default_rng(11)
+    for bucket in ("Bucket_A", "Bucket_B"):
+        bdir = root / bucket
+        bdir.mkdir(parents=True, exist_ok=True)
+        for pid in range(16):
+            person = f"Celebrity_{bucket}_{pid:02d}"
+            for k in range(4):
+                arr = rng.integers(0, 255, size=(16, 16, 3), dtype=np.uint8)
+                Image.fromarray(arr).save(bdir / f"{person}_{k + 1:04d}.jpg")
+
+    plan = build_track1_lfw_plan(root, enrolled_ids=12, cal_unknown_ids=10, test_unknown_ids=10, min_images_per_id=4, seed=42)
+    assert plan["num_enrolled_ids"] == 12
+    assert plan["num_cal_unknown_ids"] == 10
+    assert plan["num_test_unknown_ids"] == 10
