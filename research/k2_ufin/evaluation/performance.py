@@ -2,11 +2,34 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
+import json
+from pathlib import Path
 import time
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
+
+_GPU_PROVIDERS = frozenset({
+    "CUDAExecutionProvider",
+    "TensorrtExecutionProvider",
+    "ROCMExecutionProvider",
+    "DmlExecutionProvider",
+    "CoreMLExecutionProvider",
+})
+
+
+@dataclass(frozen=True)
+class OperatorPlacementSummary:
+    """Actual per-operator execution-provider breakdown extracted from an ORT profile trace."""
+
+    total_nodes: int
+    counts_by_provider: dict[str, int]
+    requested_provider: str
+    classification: str  # "pure_requested" | "mixed_cpu_gpu" | "mixed_providers" | "fallback_only"
+    requested_fraction: float
+    cpu_fallback_nodes: int
 
 
 @dataclass(frozen=True)
@@ -67,6 +90,77 @@ def verify_session_provider(
         requested_provider,
         get_providers(),
         require_primary=require_primary,
+    )
+
+
+def summarize_ort_profile(
+    profile_source: str | Path | Sequence[Mapping[str, object]],
+    requested_provider: str,
+    *,
+    require_pure_requested: bool = False,
+) -> OperatorPlacementSummary:
+    """
+    Parse an ONNX Runtime profile JSON file (or decoded event list) and count actual
+    executed operator nodes (`cat == "Node"`) per execution provider.
+    Explicitly distinguishes pure GPU, mixed CPU/GPU, and fallback-only execution.
+    """
+    if isinstance(profile_source, (str, Path)):
+        raw = json.loads(Path(profile_source).read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            events = raw.get("traceEvents", [])
+        else:
+            events = raw
+    else:
+        events = profile_source
+    if not isinstance(events, Sequence) or isinstance(events, (str, bytes)):
+        raise ValueError("ORT profile events must be a sequence of event mappings.")
+
+    req = requested_provider.strip()
+    if not req:
+        raise ValueError("requested_provider must be non-empty.")
+
+    counts: Counter[str] = Counter()
+    for ev in events:
+        if not isinstance(ev, Mapping) or ev.get("cat") != "Node":
+            continue
+        args = ev.get("args")
+        provider = ""
+        if isinstance(args, Mapping):
+            provider = str(args.get("provider", "")).strip()
+        if not provider:
+            provider = "UNKNOWN"
+        counts[provider] += 1
+
+    total = sum(counts.values())
+    if total == 0:
+        raise ValueError("ORT profile contains zero executed Node operator events.")
+
+    req_count = counts.get(req, 0)
+    cpu_nodes = counts.get("CPUExecutionProvider", 0)
+    has_gpu = any(p in _GPU_PROVIDERS for p in counts)
+    has_cpu = cpu_nodes > 0
+
+    if req_count == total:
+        classification = "pure_requested"
+    elif req_count == 0:
+        classification = "fallback_only"
+    elif has_gpu and has_cpu:
+        classification = "mixed_cpu_gpu"
+    else:
+        classification = "mixed_providers"
+
+    if require_pure_requested and classification != "pure_requested":
+        raise RuntimeError(
+            f"Expected pure '{req}' operator execution, got '{classification}': {dict(counts)}."
+        )
+
+    return OperatorPlacementSummary(
+        total_nodes=total,
+        counts_by_provider=dict(counts),
+        requested_provider=req,
+        classification=classification,
+        requested_fraction=float(req_count) / float(total),
+        cpu_fallback_nodes=cpu_nodes,
     )
 
 

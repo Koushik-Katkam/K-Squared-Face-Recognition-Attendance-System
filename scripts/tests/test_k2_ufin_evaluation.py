@@ -16,14 +16,18 @@ if str(K2_UFIN_DIR) not in sys.path:
     sys.path.insert(0, str(K2_UFIN_DIR))
 
 from evaluation import (
+    ProtocolSample,
     ProtocolValidationError,
     calibrate_open_set_threshold,
+    clustered_fpir_confidence,
     evaluate_open_set_max_score,
     evaluate_verification_pairs,
     measure_callable_latency,
     paired_clustered_bootstrap,
+    summarize_ort_profile,
     validate_disjoint_protocol,
     validate_model_contract,
+    validate_protocol_manifest,
     verify_execution_provider,
     verify_namespace_compatibility,
     verify_session_provider,
@@ -62,7 +66,7 @@ def test_disjoint_protocol_rejects_image_identity_and_session_leakage():
     with pytest.raises(ProtocolValidationError, match="SHA-256 leakage"):
         validate_disjoint_protocol(
             [
-                _sample("s1", "id1", "ses1", _SHA_A, "train"),
+                _sample("s1", "id1", "ses1", _SHA_A, "train", "train"),
                 _sample("s2", "id2", "ses2", _SHA_A, "dev"),
             ],
             require_all_four_splits=False,
@@ -71,7 +75,7 @@ def test_disjoint_protocol_rejects_image_identity_and_session_leakage():
     with pytest.raises(ProtocolValidationError, match="Identity leakage"):
         validate_disjoint_protocol(
             [
-                _sample("s1", "id1", "ses1", _SHA_A, "train"),
+                _sample("s1", "id1", "ses1", _SHA_A, "train", "train"),
                 _sample("s2", "id1", "ses2", _SHA_B, "sealed_eval"),
             ],
             require_all_four_splits=False,
@@ -237,3 +241,108 @@ def test_wp0_configs_and_manifests_parse_cleanly():
         missing = required - set(data.keys())
         assert not missing, f"{rel} missing required manifest fields: {missing}"
         assert data["promotion"] != "auto_promote"
+
+
+def test_ort_profile_operator_placement_classification():
+    pure_gpu = [
+        {"cat": "Node", "args": {"provider": "CUDAExecutionProvider"}},
+        {"cat": "Node", "args": {"provider": "CUDAExecutionProvider"}},
+        {"cat": "Session", "args": {}},
+    ]
+    s_gpu = summarize_ort_profile(pure_gpu, "CUDAExecutionProvider", require_pure_requested=True)
+    assert s_gpu.classification == "pure_requested"
+    assert s_gpu.total_nodes == 2
+    assert s_gpu.cpu_fallback_nodes == 0
+
+    mixed = [
+        {"cat": "Node", "args": {"provider": "CUDAExecutionProvider"}},
+        {"cat": "Node", "args": {"provider": "CPUExecutionProvider"}},
+    ]
+    s_mix = summarize_ort_profile(mixed, "CUDAExecutionProvider")
+    assert s_mix.classification == "mixed_cpu_gpu"
+    assert s_mix.cpu_fallback_nodes == 1
+    assert s_mix.requested_fraction == pytest.approx(0.5)
+    with pytest.raises(RuntimeError, match="mixed_cpu_gpu"):
+        summarize_ort_profile(mixed, "CUDAExecutionProvider", require_pure_requested=True)
+
+    fallback = [{"cat": "Node", "args": {"provider": "CPUExecutionProvider"}}]
+    assert summarize_ort_profile(fallback, "CUDAExecutionProvider").classification == "fallback_only"
+    with pytest.raises(ValueError, match="zero executed Node"):
+        summarize_ort_profile([{"cat": "Session", "args": {}}], "CUDAExecutionProvider")
+
+
+def test_clustered_fpir_confidence_uses_cluster_level_bounds():
+    # 5 unknown clusters x 4 correlated frames each (20 probes total), 0 false accepts.
+    clusters = np.repeat(np.arange(5), 4)
+    scores = np.full(20, 0.20, dtype=np.float64)
+    res_zero = clustered_fpir_confidence(clusters, scores, threshold=0.5, iterations=200, seed=1)
+    assert res_zero.observed_fpir == 0.0
+    assert res_zero.clusters == 5
+    assert res_zero.total_probes == 20
+    # Must be 3/5 = 0.60, NOT 3/20 = 0.15!
+    assert res_zero.zero_event_cluster_upper_bound_95 == pytest.approx(0.6)
+    assert res_zero.cluster_count_warning is not None
+
+    scores_fa = scores.copy()
+    scores_fa[:4] = 0.85  # entire cluster 0 false-accepts
+    res_fa = clustered_fpir_confidence(clusters, scores_fa, threshold=0.5, iterations=300, seed=2)
+    assert res_fa.observed_fpir == pytest.approx(0.2)
+    assert res_fa.zero_event_cluster_upper_bound_95 is None
+    assert res_fa.ci_high > res_fa.ci_low
+
+    with pytest.raises(ValueError, match="threshold"):
+        clustered_fpir_confidence(clusters, scores, threshold=float("nan"))
+    with pytest.raises(ValueError, match="At least 2"):
+        clustered_fpir_confidence(np.zeros(4), np.zeros(4), threshold=0.5)
+
+
+def test_direct_protocol_sample_validation_roles_and_manifest():
+    with pytest.raises(ProtocolValidationError, match="Invalid SHA-256"):
+        ProtocolSample("s1", "id1", "ses1", "dev1", "bad-hash", "train", "train")
+    with pytest.raises(ProtocolValidationError, match="Invalid split"):
+        ProtocolSample("s1", "id1", "ses1", "dev1", _SHA_A, "unknown_split", "train")
+    with pytest.raises(ProtocolValidationError, match="Invalid role"):
+        ProtocolSample("s1", "id1", "ses1", "dev1", _SHA_A, "train", "bogus")
+
+    # Role mismatch against split
+    with pytest.raises(ProtocolValidationError, match="must have role 'train'"):
+        validate_disjoint_protocol(
+            [ProtocolSample("s1", "id1", "ses1", "dev1", _SHA_A, "train", "probe")],
+            require_all_four_splits=False,
+        )
+    with pytest.raises(ProtocolValidationError, match="must have role 'gallery' or 'probe'"):
+        validate_disjoint_protocol(
+            [ProtocolSample("s1", "id1", "ses1", "dev1", _SHA_A, "sealed_eval", "train")],
+            require_all_four_splits=False,
+        )
+
+    # Full manifest validation requires metadata + gallery and probe in every eval split
+    def _mk(sid: str, iid: str, ses: str, ch: str, split: str, role: str) -> dict:
+        return _sample(sid, iid, ses, ch * 64, split, role)
+
+    good_manifest = {
+        "protocol_id": "k2-test-proto",
+        "version": "1.0",
+        "hash_algorithm": "sha256",
+        "samples": [
+            _mk("t1", "i1", "s1", "1", "train", "train"),
+            _mk("d1", "i2", "s2", "2", "dev", "gallery"),
+            _mk("d2", "i2", "s2", "3", "dev", "probe"),
+            _mk("c1", "i3", "s3", "4", "calibration", "gallery"),
+            _mk("c2", "i3", "s3", "5", "calibration", "probe"),
+            _mk("e1", "i4", "s4", "6", "sealed_eval", "gallery"),
+            _mk("e2", "i4", "s4", "7", "sealed_eval", "probe"),
+        ],
+    }
+    assert validate_protocol_manifest(good_manifest) == {
+        "calibration": 2,
+        "dev": 2,
+        "sealed_eval": 2,
+        "train": 1,
+    }
+
+    with pytest.raises(ProtocolValidationError, match="missing required fields"):
+        validate_protocol_manifest({"protocol_id": "x"})
+    with pytest.raises(ProtocolValidationError, match="missing required roles"):
+        bad_manifest = {**good_manifest, "samples": good_manifest["samples"][:-1]}
+        validate_protocol_manifest(bad_manifest)
