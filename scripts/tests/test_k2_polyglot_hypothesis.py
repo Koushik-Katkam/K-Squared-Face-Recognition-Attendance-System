@@ -9,8 +9,12 @@ import json
 import math
 from pathlib import Path
 
-from hypothesis import given, settings, strategies as st
 import pytest
+
+hypothesis = pytest.importorskip("hypothesis")
+given = hypothesis.given
+settings = hypothesis.settings
+st = hypothesis.strategies
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VECTORS_DIR = REPO_ROOT / "packages" / "test_vectors"
@@ -73,7 +77,7 @@ def _py_find_conflicts(slots: list[tuple[str, int, int, int, str]]) -> list[tupl
 
 
 def test_golden_vectors_python_reference():
-    ev = json.loads((VECTORS_DIR / "embedding_validation_vectors.json").read_text(encoding="utf-8"))
+    ev = json.loads((VECTORS_DIR / "unit_vector_validation_vectors.json").read_text(encoding="utf-8"))
     for case in ev["cases"]:
         assert _py_validate_unit_embedding(case["vector"], case["expected_dim"], case["norm_tol"]) is case["expect_valid"]
 
@@ -159,7 +163,7 @@ def test_hypothesis_timetable_overlap_symmetric_and_half_open(s1: int, d1: int, 
 def test_differential_parity_python_vs_rust_k2_core_py():
     k2_core_py = pytest.importorskip("k2_core_py")
 
-    ev = json.loads((VECTORS_DIR / "embedding_validation_vectors.json").read_text(encoding="utf-8"))
+    ev = json.loads((VECTORS_DIR / "unit_vector_validation_vectors.json").read_text(encoding="utf-8"))
     for case in ev["cases"]:
         assert k2_core_py.py_validate_unit_embedding(case["vector"], case["expected_dim"], case["norm_tol"]) is case["expect_valid"]
 
