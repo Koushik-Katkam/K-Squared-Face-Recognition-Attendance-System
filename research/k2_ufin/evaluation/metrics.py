@@ -14,6 +14,7 @@ if _PARENT_DIR not in sys.path:
     sys.path.insert(0, _PARENT_DIR)
 
 from dataset_manifest import compute_roc_eer_tar
+from .statistics import ClusteredFPIRResult, clustered_fpir_confidence
 
 
 def zero_event_upper_bound_95(n_trials: int) -> float:
@@ -60,6 +61,7 @@ class OpenSetEvaluation:
     fnir: float
     wrong_identity_accept_rate: float
     zero_event_fpir_upper_bound_95: float | None
+    clustered_fpir: ClusteredFPIRResult | None = None
 
 
 def calibrate_open_set_threshold(
@@ -118,6 +120,9 @@ def evaluate_open_set_max_score(
     threshold: float | None = None,
     calibration: OpenSetCalibration | None = None,
     expected_roster_size: int | None = None,
+    unknown_cluster_ids: np.ndarray | None = None,
+    fpir_bootstrap_iterations: int = 1000,
+    fpir_bootstrap_seed: int = 42,
 ) -> OpenSetEvaluation:
     """
     Evaluate open-set identification given [N_known, R] and [N_unknown, R] similarity matrices
@@ -179,6 +184,18 @@ def evaluate_open_set_max_score(
     wrong_id_accept = float(np.mean(accepted_known & (k_top_idx != targets)))
     fnir = float(np.mean((~accepted_known) | (k_top_idx != targets)))
     zero_ub = zero_event_upper_bound_95(u_mat.shape[0]) if not np.any(false_accepts) else None
+    clustered_res: ClusteredFPIRResult | None = None
+    if unknown_cluster_ids is not None:
+        clustered_res = clustered_fpir_confidence(
+            unknown_cluster_ids,
+            u_top_sim,
+            threshold=thr,
+            iterations=fpir_bootstrap_iterations,
+            seed=fpir_bootstrap_seed,
+        )
+        # When clustered IDs are supplied, surface the conservative cluster-level bound.
+        if clustered_res.zero_event_cluster_upper_bound_95 is not None:
+            zero_ub = clustered_res.zero_event_cluster_upper_bound_95
     return OpenSetEvaluation(
         threshold=thr,
         roster_size=roster_w,
@@ -188,4 +205,5 @@ def evaluate_open_set_max_score(
         fnir=fnir,
         wrong_identity_accept_rate=wrong_id_accept,
         zero_event_fpir_upper_bound_95=zero_ub,
+        clustered_fpir=clustered_res,
     )

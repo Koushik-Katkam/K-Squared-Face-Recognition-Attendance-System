@@ -346,3 +346,23 @@ def test_direct_protocol_sample_validation_roles_and_manifest():
     with pytest.raises(ProtocolValidationError, match="missing required roles"):
         bad_manifest = {**good_manifest, "samples": good_manifest["samples"][:-1]}
         validate_protocol_manifest(bad_manifest)
+
+
+def test_open_set_evaluator_integrates_cluster_aware_fpir():
+    known_sim = np.array([[0.90, 0.10, 0.05], [0.12, 0.82, 0.15]])
+    targets = np.array([0, 1])
+    # 4 unknown clusters x 3 correlated frames = 12 unknown probes, 0 false accepts.
+    unknown_sim = np.full((12, 3), 0.15, dtype=np.float64)
+    u_clusters = np.repeat(np.arange(4), 3)
+    ev = evaluate_open_set_max_score(
+        known_sim,
+        targets,
+        unknown_sim,
+        threshold=0.5,
+        unknown_cluster_ids=u_clusters,
+        fpir_bootstrap_iterations=200,
+    )
+    assert ev.clustered_fpir is not None
+    assert ev.clustered_fpir.clusters == 4
+    # Conservative cluster-level upper bound: 3 / 4 = 0.75 (NOT 3 / 12 = 0.25).
+    assert ev.zero_event_fpir_upper_bound_95 == pytest.approx(0.75)
