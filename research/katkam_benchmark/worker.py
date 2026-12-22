@@ -105,7 +105,8 @@ def _load_runner(spec: dict[str, Any], device_str: str) -> tuple[Any, dict[str, 
                 ort.preload_dlls()
         except Exception:
             pass
-        ort.disable_telemetry_events()
+        if hasattr(ort, "disable_telemetry_events"):
+            ort.disable_telemetry_events()
         so = ort.SessionOptions()
         so.log_severity_level = 3
         want_cuda = device_str.startswith("cuda")

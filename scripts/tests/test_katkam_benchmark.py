@@ -358,3 +358,62 @@ def test_flat_container_folders_with_lfw_filenames_do_not_collapse_identities(tm
     assert plan["num_enrolled_ids"] == 12
     assert plan["num_cal_unknown_ids"] == 10
     assert plan["num_test_unknown_ids"] == 10
+
+
+def test_hyphenated_kaggle_ufin_dirs_and_ort_without_disable_telemetry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    work_dir = tmp_path / "work"
+    cache = work_dir / "models_cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "face_detection_yunet_2023mar.onnx").write_bytes(b"yunet")
+    (cache / "face_recognition_sface_2021dec.onnx").write_bytes(b"sface")
+
+    inp = tmp_path / "kaggle_input"
+    for rel in (
+        "k2-ufin-kaggle-bundle/stage_b/k2_ufin_stage_b_128d.onnx",
+        "k2-ufin-kaggle-second-bundle/stage_b/k2_ufin_stage_b_128d.onnx",
+    ):
+        f = inp / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"onnx")
+
+    monkeypatch.setattr(run_benchmark, "_download_pinned", lambda dest, url, sha256: dest)
+    monkeypatch.setattr(run_benchmark.urllib.request, "urlretrieve", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setitem(sys.modules, "insightface", None)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", None)
+    monkeypatch.setattr(run_benchmark.torch.hub, "load", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("offline")))
+
+    specs, _ = run_benchmark.build_model_registry(work_dir, [inp])
+    names = {s["name"] for s in specs}
+    assert {"K2UFIN_v2_VGG480", "K2UFIN_v2_LFW_Distilled"}.issubset(names)
+
+    # Simulate ORT 1.32.0 without disable_telemetry_events
+    class FakeTensorMeta:
+        def __init__(self, name: str, shape: list[int]) -> None:
+            self.name = name
+            self.shape = shape
+
+    class FakeSession:
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"]
+
+        def get_inputs(self) -> list[FakeTensorMeta]:
+            return [FakeTensorMeta("input", [1, 3, 112, 112])]
+
+        def run(self, _out, feed):
+            return [np.ones((feed["input"].shape[0], 128), dtype=np.float32)]
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=lambda: types.SimpleNamespace(log_severity_level=3),
+        get_available_providers=lambda: ["CPUExecutionProvider"],
+        InferenceSession=FakeSession,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    fn, meta = worker._load_runner({"kind": "onnx", "path": str(cache / "face_recognition_sface_2021dec.onnx"), "preprocess": "rgb255"}, "cpu")
+    out = fn(np.zeros((2, 3, 112, 112), dtype=np.float32))
+    assert out.shape == (2, 128)
+    assert meta["cpu_fallback"] is False

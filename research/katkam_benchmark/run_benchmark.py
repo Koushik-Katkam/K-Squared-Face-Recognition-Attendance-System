@@ -253,12 +253,12 @@ def build_model_registry(
     for label, zname, inner, direct_fallback, note, req_tokens, forbid_tokens in ufin_targets:
         found = direct_fallback if direct_fallback.is_file() else None
         if found is None or found.suffix == ".zip":
-            # First check already-extracted Kaggle dataset folders under search_roots
+            # First check already-extracted Kaggle dataset folders under search_roots (normalize '-' <-> '_')
             dir_hit = next(
                 (
                     p for p in all_ufin_onnx
-                    if any(tok in str(p).replace("\\", "/").lower() for tok in req_tokens)
-                    and not any(ft in str(p).replace("\\", "/").lower() for ft in forbid_tokens)
+                    if any(tok in str(p).replace("\\", "/").replace("-", "_").lower() for tok in req_tokens)
+                    and not any(ft in str(p).replace("\\", "/").replace("-", "_").lower() for ft in forbid_tokens)
                 ),
                 None,
             )
@@ -620,28 +620,30 @@ def main() -> None:
                 **m,
             })
 
-        # Add Deployed K2-FRS Dual Fusion (0.60 * MobileFaceNet + 0.40 * SFace)
-        if "MobileFaceNet_w600k_Deployed" in embs_cache and "SFace_FP32_OpenCVZoo" in embs_cache:
+        # Add Deployed K2-FRS Dual Fusion (0.60 * MobileFaceNet + 0.40 * SFace), with honest proxy fallback if local mobilefacenet_w600k.onnx is not attached
+        mbf_key = "MobileFaceNet_w600k_Deployed" if "MobileFaceNet_w600k_Deployed" in embs_cache else ("InsightFace_MobileFaceNet_sc" if "InsightFace_MobileFaceNet_sc" in embs_cache else None)
+        if mbf_key is not None and "SFace_FP32_OpenCVZoo" in embs_cache:
+            is_exact_deployed = (mbf_key == "MobileFaceNet_w600k_Deployed")
             fused_m = evaluate_dual_fusion(
-                embs_cache["MobileFaceNet_w600k_Deployed"],
+                embs_cache[mbf_key],
                 embs_cache["SFace_FP32_OpenCVZoo"],
                 plan,
                 w_primary=0.60,
                 w_secondary=0.40,
                 target_fpir=args.target_fpir,
             )
-            l_mbf = lat_by_name.get("MobileFaceNet_w600k_Deployed", {}).get("gpu", {})
+            l_mbf = lat_by_name.get(mbf_key, {}).get("gpu", {})
             l_sf = lat_by_name.get("SFace_FP32_OpenCVZoo", {}).get("gpu", {})
             rows.append({
-                "model": "K2FRS_Dual_Fusion_Deployed",
+                "model": "K2FRS_Dual_Fusion_Deployed" if is_exact_deployed else "K2FRS_Dual_Fusion_Proxy_MBFsc",
                 "cohort": "D_Deployed_K2FRS",
-                "family": "K2-FRS Deployed Fusion (0.60*MBF + 0.40*SFace)",
+                "family": "K2-FRS Deployed Fusion (0.60*MBF + 0.40*SFace)" if is_exact_deployed else "K2-FRS Proxy Fusion (0.60*MBF_sc + 0.40*SFace)",
                 "embedding_dim": 640,
                 "size_mb": round(12.99 + 36.90, 2),
                 "preprocess": "rgb_norm+rgb255",
                 "image_variant": "aligned",
-                "deployment_eligibility": "Production App Baseline (Fusion 0.60/0.40)",
-                "notes": "on_device_vision_service.dart fusion_dual weights",
+                "deployment_eligibility": "Production App Baseline (Fusion 0.60/0.40)" if is_exact_deployed else "Proxy Baseline (buffalo_sc MBF + SFace)",
+                "notes": "on_device_vision_service.dart fusion_dual weights" if is_exact_deployed else "Fallback using buffalo_sc w600k_mbf.onnx",
                 "active_providers": ["CUDAExecutionProvider"],
                 "cpu_fallback": False,
                 "gpu_p50_ms": round(float(l_mbf.get("p50_ms", 0.0) + l_sf.get("p50_ms", 0.0)), 4),
