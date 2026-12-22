@@ -84,3 +84,30 @@ class DynamicSparseMaskScheduler:
         total = sum(m.numel() for m in self.masks.values())
         active = sum(int(m.sum().item()) for m in self.masks.values())
         return float(active / total) if total > 0 else 0.0
+
+    def state_dict(self) -> dict[str, object]:
+        """Serialize masks and hyperparameters for deterministic checkpoint resume."""
+        return {
+            "sparsity": self.sparsity,
+            "drop_fraction": self.drop_fraction,
+            "masks": {name: mask.detach().cpu().clone() for name, mask in self.masks.items()},
+        }
+
+    def load_state_dict(self, state: dict[str, object]) -> None:
+        """Restore masks strictly (fail closed on missing keys or shape mismatch) and apply."""
+        saved_masks = state.get("masks")
+        if not isinstance(saved_masks, dict):
+            raise ValueError("Mask scheduler state_dict missing 'masks' dict.")
+        missing = sorted(set(self.masks.keys()) - set(saved_masks.keys()))
+        if missing:
+            raise ValueError(f"Mask scheduler checkpoint missing parameter masks: {missing}")
+        self.sparsity = float(state.get("sparsity", self.sparsity))
+        self.drop_fraction = float(state.get("drop_fraction", self.drop_fraction))
+        for name, param in self.params.items():
+            restored = saved_masks[name]
+            if tuple(restored.shape) != tuple(param.shape):
+                raise ValueError(
+                    f"Mask shape mismatch for '{name}': expected {tuple(param.shape)}, got {tuple(restored.shape)}."
+                )
+            self.masks[name] = restored.to(device=param.device, dtype=param.dtype)
+        self.apply_masks()

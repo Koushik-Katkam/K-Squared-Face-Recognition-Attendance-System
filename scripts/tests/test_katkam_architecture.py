@@ -7,8 +7,9 @@ import sys
 from pathlib import Path
 
 import pytest
-import torch
-import torch.nn.functional as F
+
+torch = pytest.importorskip("torch")
+F = torch.nn.functional
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESEARCH_DIR = REPO_ROOT / "research"
@@ -224,3 +225,129 @@ def test_katkam_prime_onnx_export_parity(tmp_path: Path):
     assert manifest["production_approved"] is False
     assert manifest["max_abs_error"] < 1e-4
     assert len(manifest["sha256"]) == 64
+
+
+def test_prime_per_image_vs_batch_routing_and_evolve_mask_persistence():
+    model = KatkamPrime(embedding_dim=128, top_k=1).eval()
+    x = torch.randn(4, 3, 112, 112)
+    out_b = model(x, sparse=True, routing_mode="batch", measure_expert_time=True)
+    out_p = model(x, sparse=True, routing_mode="per_image", measure_expert_time=True)
+    assert out_b["routing_stats"]["mode"] == "batch"
+    assert out_p["routing_stats"]["mode"] == "per_image"
+    assert isinstance(out_p["routing_stats"]["expert_exec_ms"], dict)
+    assert isinstance(out_p["routing_stats"]["expert_sample_counts"], dict)
+    with pytest.raises(ValueError, match="Unsupported routing_mode"):
+        model(x, sparse=True, routing_mode="invalid_mode")
+
+    sched_a = DynamicSparseMaskScheduler(model, sparsity=0.5)
+    saved = sched_a.state_dict()
+    sched_b = DynamicSparseMaskScheduler(model, sparsity=0.2)
+    sched_b.load_state_dict(saved)
+    assert abs(sched_b.active_fraction() - sched_a.active_fraction()) < 1e-6
+
+
+def test_genesis_isolated_worker_and_timeout_termination(tmp_path: Path):
+    from katkam.genesis.runner import run_candidate_isolated
+
+    rng = random.Random(7)
+    cfg = sample_random_candidate(rng, family="prime")
+
+    good_eval = tmp_path / "trusted_eval.py"
+    good_eval.write_text(
+        "def evaluate_candidate(cfg, model):\n"
+        "    return True, {'sanity': 1.0}\n",
+        encoding="utf-8",
+    )
+    eligible, metrics, param_count, wall_s, timed_out, exit_code = run_candidate_isolated(
+        cfg, evaluator_script=good_eval, repo_root=REPO_ROOT, max_params=30_000_000, timeout_seconds=30.0
+    )
+    assert eligible is True and timed_out is False and exit_code == 0
+    assert metrics == {"sanity": 1.0} and param_count > 500_000 and wall_s > 0.0
+
+    slow_eval = tmp_path / "slow_eval.py"
+    slow_eval.write_text(
+        "import time\n"
+        "def evaluate_candidate(cfg, model):\n"
+        "    time.sleep(10)\n"
+        "    return True, {'sanity': 1.0}\n",
+        encoding="utf-8",
+    )
+    eligible2, _, _, _, timed_out2, _ = run_candidate_isolated(
+        cfg, evaluator_script=slow_eval, repo_root=REPO_ROOT, max_params=30_000_000, timeout_seconds=0.8
+    )
+    assert eligible2 is False and timed_out2 is True
+
+
+def test_katkam_cpu_smoke_train_disjoint_masks_and_checkpoint_resume(tmp_path: Path, monkeypatch):
+    import argparse
+    import json
+    from PIL import Image
+    import numpy as np
+    from katkam.train import run_training
+
+    data_dir = tmp_path / "synth_data"
+    labels_path = tmp_path / "labels.jsonl"
+    label_lines = []
+    rng = np.random.default_rng(11)
+    for id_i in range(4):
+        d = data_dir / f"id_{id_i:02d}"
+        d.mkdir(parents=True)
+        for img_i in range(2):
+            p = d / f"img_{img_i}.png"
+            arr = rng.integers(0, 255, size=(112, 112, 3), dtype=np.uint8)
+            Image.fromarray(arr).save(p)
+            if img_i == 0:
+                label_lines.append(json.dumps({
+                    "rel_path": f"id_{id_i:02d}/img_{img_i}.png",
+                    "quality": 0.75,
+                    "pad_label": id_i % 2,
+                }))
+    labels_path.write_text("\n".join(label_lines), encoding="utf-8")
+
+    # resolve_safe_path checks K2_DATASET_BASE_DIR — scope cleanly to tmp_path.
+    monkeypatch.setenv("K2_DATASET_BASE_DIR", str(tmp_path))
+    out_dir = tmp_path / "train_out"
+
+    args1 = argparse.Namespace(
+        family="prime",
+        data_dir=data_dir,
+        output_dir=out_dir,
+        labels_jsonl=labels_path,
+        val_protocol="identity_disjoint",
+        embedding_dim=128,
+        epochs=1,
+        warmup_epochs=1,
+        batch_size=4,
+        lr=1e-3,
+        weight_decay=1e-4,
+        sparse_top_k=2,
+        sparse_prime=True,
+        routing_mode="per_image",
+        use_counterfactual_utility=True,
+        use_pcgrad=True,
+        rigl_sparsity=0.5,
+        rigl_every=1,
+        distill=False,
+        teacher_onnx=None,
+        teacher_sha256=None,
+        teacher_input_range="rgb255",
+        device="cpu",
+        num_workers=0,
+        seed=42,
+        resume=False,
+    )
+    rec1 = run_training(args1)
+    assert rec1["epoch"] == 1
+    assert rec1["split_meta"]["identity_overlap"] == 0
+    assert rec1["use_counterfactual_utility"] is True
+    assert rec1["use_pcgrad"] is True
+    ckpt_last = out_dir / "katkam_prime_last.pt"
+    assert ckpt_last.is_file()
+    saved = torch.load(ckpt_last, map_location="cpu", weights_only=True)
+    assert saved["production_approved"] is False
+    assert saved["evolve_masks"] is not None
+
+    args2 = argparse.Namespace(**{**vars(args1), "epochs": 2, "resume": True})
+    rec2 = run_training(args2)
+    assert rec2["epoch"] == 2
+    assert rec2["split_meta"]["identity_overlap"] == 0

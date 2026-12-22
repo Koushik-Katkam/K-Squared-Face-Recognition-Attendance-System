@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
 KATKAM — Full-Scale Multi-Task Training Pipeline (CUDA AMP / Kaggle T4 x2 Ready).
-Supports: recognition, hard_shared, mmoe, ple, prime (dense & sparse), optional RigL masks,
-optional relational distillation from a SHA-256-verified ONNX teacher, and full resume support.
-
-Refuses silent CPU fallback when --device cuda is requested.
-Refuses missing/unverified teacher weights when --distill is requested.
+Supports:
+- recognition, hard_shared, mmoe, ple, prime (dense, batch-sparse, and per-image-sparse)
+- Identity-disjoint validation protocol (default) rejecting train/val identity overlap
+- Genuine quality/PAD sidecar label loading (`--labels-jsonl`) and masked training losses
+- Counterfactual leave-one-expert-out utility supervision (`--use-counterfactual-utility`)
+- PCGrad gradient conflict surgery (`--use-pcgrad`)
+- EVOLVE dynamic sparse mask persistence across checkpoint save & resume
+- Strict fail-closed `--device cuda` and SHA-256-verified teacher distillation
 """
 
 from __future__ import annotations
@@ -19,11 +22,11 @@ import sys
 import time
 
 import numpy as np
+from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
-from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "research"))
@@ -33,17 +36,52 @@ from dataset_manifest import resolve_safe_path
 from katkam.baselines import KatkamHardShared, KatkamMMoE, KatkamPLE
 from katkam.blocks import count_trainable_parameters
 from katkam.evolve import DynamicSparseMaskScheduler
-from katkam.prime import KatkamPrime, KatkamPrimeLoss
+from katkam.prime import KatkamPrime, KatkamPrimeLoss, apply_pcgrad, compute_counterfactual_utility
 from katkam.specialists import ArcFaceHead, KatkamRecognitionSpecialist, RelationalDistillationLoss
 
-
 VALID_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def load_sidecar_labels(labels_jsonl: Path | None) -> dict[str, tuple[float | None, int | None]]:
+    """Load optional sidecar quality/PAD labels keyed by POSIX relative path under data_dir."""
+    if labels_jsonl is None:
+        return {}
+    safe_path = resolve_safe_path(labels_jsonl, label="sidecar labels manifest")
+    if not safe_path.is_file():
+        raise FileNotFoundError(f"Sidecar labels manifest not found: {safe_path}")
+    labels: dict[str, tuple[float | None, int | None]] = {}
+    for line_no, raw_line in enumerate(safe_path.read_text(encoding="utf-8").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        rec = json.loads(line)
+        rel = str(rec.get("rel_path", "")).replace("\\", "/").strip()
+        if not rel:
+            raise ValueError(f"Line {line_no} in {safe_path.name} missing 'rel_path'.")
+        qual = rec.get("quality")
+        if qual is not None:
+            qual_f = float(qual)
+            if not (0.0 <= qual_f <= 1.0):
+                raise ValueError(f"Line {line_no}: quality must be in [0, 1], got {qual_f}.")
+            qual = qual_f
+        pad_lbl = rec.get("pad_label")
+        if pad_lbl is not None:
+            if isinstance(pad_lbl, bool) or int(pad_lbl) not in {0, 1}:
+                raise ValueError(f"Line {line_no}: pad_label must be 0 or 1, got {pad_lbl!r}.")
+            pad_lbl = int(pad_lbl)
+        labels[rel] = (qual, pad_lbl)
+    return labels
 
 
 class ManifestFaceDataset(Dataset):
     """Loads <id>/<image> identity folders with optional sidecar quality/PAD label masks."""
 
-    def __init__(self, samples: list[tuple[Path, int, float | None, int | None]], img_size: int = 112, augment: bool = False) -> None:
+    def __init__(
+        self,
+        samples: list[tuple[Path, int, float | None, int | None]],
+        img_size: int = 112,
+        augment: bool = False,
+    ) -> None:
         self.samples = samples
         self.img_size = img_size
         self.augment = augment
@@ -71,26 +109,76 @@ class ManifestFaceDataset(Dataset):
         }
 
 
-def _scan_identity_folder(data_dir: Path, val_ratio: float = 0.2, seed: int = 42) -> tuple[list, list, int]:
+def scan_identity_splits(
+    data_dir: Path,
+    *,
+    val_ratio: float = 0.2,
+    val_protocol: str = "identity_disjoint",
+    sidecar_labels: dict[str, tuple[float | None, int | None]] | None = None,
+    seed: int = 42,
+) -> tuple[list, list, int, dict[str, int]]:
+    """
+    Scan `<identity>/<image>` folders.
+    - `identity_disjoint` (default): splits WHOLE identities into train vs val with zero overlap.
+    - `closed_set`: legacy within-identity image split (MUST NOT be cited as unseen-identity accuracy).
+    """
+    if val_protocol not in {"identity_disjoint", "closed_set"}:
+        raise ValueError(f"Unsupported val_protocol '{val_protocol}'.")
     id_dirs = sorted(p for p in data_dir.iterdir() if p.is_dir())
     if len(id_dirs) < 2:
         raise ValueError(f"Expected >= 2 identity folders under {data_dir}, found {len(id_dirs)}.")
+
+    sidecar = sidecar_labels or {}
     rng = random.Random(seed)
     train_items: list = []
     val_items: list = []
-    for cls_idx, d in enumerate(id_dirs):
-        imgs = sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS)
-        if len(imgs) < 2:
-            continue
-        rng.shuffle(imgs)
-        n_val = max(1, int(round(len(imgs) * val_ratio)))
-        for p in imgs[:n_val]:
-            val_items.append((p, cls_idx, None, None))
-        for p in imgs[n_val:]:
-            train_items.append((p, cls_idx, None, None))
+
+    def _pack(p: Path, cls_idx: int) -> tuple[Path, int, float | None, int | None]:
+        rel = p.relative_to(data_dir).as_posix()
+        q, pl = sidecar.get(rel, (None, None))
+        return (p, cls_idx, q, pl)
+
+    if val_protocol == "identity_disjoint":
+        if len(id_dirs) < 4:
+            raise ValueError("identity_disjoint validation requires >= 4 identity folders (train>=2, val>=2).")
+        shuffled = id_dirs[:]
+        rng.shuffle(shuffled)
+        n_val_ids = max(2, int(round(len(shuffled) * val_ratio)))
+        n_val_ids = min(n_val_ids, len(shuffled) - 2)
+        val_dirs = sorted(shuffled[:n_val_ids])
+        train_dirs = sorted(shuffled[n_val_ids:])
+        train_names = {d.name for d in train_dirs}
+        val_names = {d.name for d in val_dirs}
+        if train_names & val_names:
+            raise AssertionError("Identity leakage detected between train and val splits.")
+
+        for cls_idx, d in enumerate(train_dirs):
+            imgs = sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS)
+            for p in imgs:
+                train_items.append(_pack(p, cls_idx))
+        for val_idx, d in enumerate(val_dirs):
+            imgs = sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS)
+            for p in imgs:
+                val_items.append(_pack(p, val_idx))
+        num_classes = len(train_dirs)
+        meta = {"train_identities": len(train_dirs), "val_identities": len(val_dirs), "identity_overlap": 0}
+    else:
+        for cls_idx, d in enumerate(id_dirs):
+            imgs = sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in VALID_EXTS)
+            if len(imgs) < 2:
+                continue
+            rng.shuffle(imgs)
+            n_val = max(1, int(round(len(imgs) * val_ratio)))
+            for p in imgs[:n_val]:
+                val_items.append(_pack(p, cls_idx))
+            for p in imgs[n_val:]:
+                train_items.append(_pack(p, cls_idx))
+        num_classes = len(id_dirs)
+        meta = {"train_identities": len(id_dirs), "val_identities": len(id_dirs), "identity_overlap": len(id_dirs)}
+
     if not train_items or not val_items:
         raise ValueError("Dataset produced empty train or val partition.")
-    return train_items, val_items, len(id_dirs)
+    return train_items, val_items, num_classes, meta
 
 
 def _verify_sha256(path: Path, expected_sha256: str) -> str:
@@ -118,12 +206,74 @@ def _build_model(family: str, embedding_dim: int, sparse_top_k: int) -> nn.Modul
     raise ValueError(f"Unsupported model family '{family}'.")
 
 
-def _extract_outputs(family: str, model: nn.Module, x: torch.Tensor, *, sparse: bool) -> dict[str, object]:
+def _extract_outputs(
+    family: str,
+    model: nn.Module,
+    x: torch.Tensor,
+    *,
+    sparse: bool,
+    routing_mode: str = "batch",
+    exclude_expert: int | None = None,
+    measure_expert_time: bool = False,
+) -> dict[str, object]:
     if family == "recognition":
         return {"embedding": model(x)}
     if family == "prime":
-        return model(x, sparse=sparse)
+        return model(
+            x,
+            sparse=sparse,
+            routing_mode=routing_mode,
+            exclude_expert=exclude_expert,
+            measure_expert_time=measure_expert_time,
+        )
     return model(x)
+
+
+def compute_masked_aux_losses(
+    out: dict[str, object],
+    batch: dict[str, object],
+    device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Compute masked quality (Smooth L1) and PAD (cross-entropy) losses strictly over labeled items."""
+    quality_loss: torch.Tensor | None = None
+    pad_loss: torch.Tensor | None = None
+
+    has_q = batch.get("has_quality")
+    q_pred = out.get("quality_score")
+    if q_pred is not None and has_q is not None:
+        q_mask = has_q.to(device=device, dtype=torch.bool)
+        if bool(q_mask.any().item()):
+            q_tgt = batch["quality"].to(device=device, dtype=q_pred.dtype).view(-1, 1)
+            quality_loss = F.smooth_l1_loss(q_pred[q_mask], q_tgt[q_mask])
+
+    has_p = batch.get("has_pad")
+    p_pred = out.get("pad_logits")
+    if p_pred is not None and has_p is not None:
+        p_mask = has_p.to(device=device, dtype=torch.bool)
+        if bool(p_mask.any().item()):
+            p_tgt = batch["pad_label"].to(device=device, dtype=torch.long)
+            pad_loss = F.cross_entropy(p_pred[p_mask], p_tgt[p_mask])
+
+    return quality_loss, pad_loss
+
+
+def compute_identity_disjoint_val_score(embs: torch.Tensor, labels: torch.Tensor) -> dict[str, float]:
+    """Compute simple cosine verification separation on unseen validation identities."""
+    if embs.size(0) < 2:
+        return {"val_pair_count": 0.0, "val_genuine_mean": 0.0, "val_impostor_mean": 0.0, "val_sep": 0.0}
+    normed = F.normalize(embs.float(), dim=-1)
+    sims = normed @ normed.T
+    tri = torch.triu(torch.ones_like(sims, dtype=torch.bool), diagonal=1)
+    same = (labels.unsqueeze(0) == labels.unsqueeze(1)) & tri
+    diff = (labels.unsqueeze(0) != labels.unsqueeze(1)) & tri
+    gen_m = float(sims[same].mean().item()) if bool(same.any().item()) else 0.0
+    imp_m = float(sims[diff].mean().item()) if bool(diff.any().item()) else 0.0
+    return {
+        "val_pair_count": float(int(tri.sum().item())),
+        "val_genuine_mean": round(gen_m, 4),
+        "val_impostor_mean": round(imp_m, 4),
+        "val_sep": round(gen_m - imp_m, 4),
+    }
 
 
 def _select_device(requested: str) -> torch.device:
@@ -144,31 +294,7 @@ def _set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--family", choices=("recognition", "hard_shared", "mmoe", "ple", "prime"), default="prime")
-    parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--embedding-dim", type=int, default=256)
-    parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--warmup-epochs", type=int, default=10)
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--weight-decay", type=float, default=5e-4)
-    parser.add_argument("--sparse-top-k", type=int, default=2)
-    parser.add_argument("--sparse-prime", action="store_true")
-    parser.add_argument("--rigl-sparsity", type=float, default=0.0, help="0 disables RigL dynamic sparsity.")
-    parser.add_argument("--rigl-every", type=int, default=200)
-    parser.add_argument("--distill", action="store_true")
-    parser.add_argument("--teacher-onnx", type=Path, default=None)
-    parser.add_argument("--teacher-sha256", type=str, default=None)
-    parser.add_argument("--teacher-input-range", choices=("rgb255", "minus1_1"), default="rgb255")
-    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
-    parser.add_argument("--num-workers", type=int, default=2)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--resume", action="store_true")
-    args = parser.parse_args()
-
+def run_training(args: argparse.Namespace) -> dict[str, object]:
     safe_data = resolve_safe_path(args.data_dir, label="data directory")
     safe_out = resolve_safe_path(args.output_dir, label="output directory")
     safe_out.mkdir(parents=True, exist_ok=True)
@@ -183,6 +309,7 @@ def main() -> None:
         if args.teacher_onnx is None or not args.teacher_sha256:
             raise ValueError("--distill requires both --teacher-onnx and --teacher-sha256.")
         import onnxruntime as ort
+
         safe_teacher = resolve_safe_path(args.teacher_onnx, label="teacher ONNX model")
         if not safe_teacher.is_file():
             raise FileNotFoundError(f"Teacher model not found: {safe_teacher}")
@@ -191,18 +318,25 @@ def main() -> None:
         teacher_sess = ort.InferenceSession(str(safe_teacher), providers=providers)
         teacher_input_name = teacher_sess.get_inputs()[0].name
 
-    train_items, val_items, num_classes = _scan_identity_folder(safe_data, seed=args.seed)
+    sidecar = load_sidecar_labels(args.labels_jsonl)
+    train_items, val_items, num_classes, split_meta = scan_identity_splits(
+        safe_data,
+        val_protocol=args.val_protocol,
+        sidecar_labels=sidecar,
+        seed=args.seed,
+    )
+    eff_bs = min(args.batch_size, len(train_items))
     train_loader = DataLoader(
         ManifestFaceDataset(train_items, augment=True),
-        batch_size=args.batch_size,
+        batch_size=eff_bs,
         shuffle=True,
         num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
-        drop_last=True,
+        drop_last=False,
     )
     val_loader = DataLoader(
         ManifestFaceDataset(val_items, augment=False),
-        batch_size=args.batch_size,
+        batch_size=max(1, min(args.batch_size, len(val_items))),
         shuffle=False,
         num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
@@ -225,7 +359,7 @@ def main() -> None:
     history_path = safe_out / "training_history.jsonl"
 
     start_epoch = 1
-    best_val_acc = -1.0
+    best_val_metric = -1e9
     global_step = 0
     if args.resume and ckpt_last.is_file():
         state = torch.load(ckpt_last, map_location=device, weights_only=True)
@@ -234,10 +368,15 @@ def main() -> None:
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         scaler.load_state_dict(state["scaler"])
+        if mask_sched is not None:
+            if "evolve_masks" not in state or state["evolve_masks"] is None:
+                raise RuntimeError("--resume with RigL enabled requires 'evolve_masks' in checkpoint.")
+            mask_sched.load_state_dict(state["evolve_masks"])
         start_epoch = int(state["epoch"]) + 1
-        best_val_acc = float(state["best_val_acc"])
+        best_val_metric = float(state["best_val_metric"])
         global_step = int(state["global_step"])
 
+    last_rec: dict[str, object] = {}
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.perf_counter()
         if epoch <= args.warmup_epochs:
@@ -251,11 +390,14 @@ def main() -> None:
         loss_sum = 0.0
         correct = 0
         total = 0
+        last_routing_stats: dict[str, object] | None = None
 
         for batch in train_loader:
             global_step += 1
             imgs = batch["image"].to(device, non_blocking=True)
             labels = batch["label"].to(device, non_blocking=True)
+            if imgs.size(0) < 2:
+                continue
             optimizer.zero_grad(set_to_none=True)
 
             teacher_embs = None
@@ -267,25 +409,60 @@ def main() -> None:
                 teacher_embs = torch.from_numpy(t_out).to(device)
 
             with torch.amp.autocast("cuda", enabled=use_amp):
-                out = _extract_outputs(args.family, model, imgs, sparse=args.sparse_prime)
+                out = _extract_outputs(
+                    args.family,
+                    model,
+                    imgs,
+                    sparse=args.sparse_prime,
+                    routing_mode=args.routing_mode,
+                    measure_expert_time=True,
+                )
+                last_routing_stats = out.get("routing_stats")
                 embs = out["embedding"]
                 logits = arcface(embs, labels)
                 id_loss = F.cross_entropy(logits, labels)
+                qual_loss, pad_loss = compute_masked_aux_losses(out, batch, device)
                 rel_loss = rel_loss_fn(embs, teacher_embs) if teacher_embs is not None else None
+
+                utility_loss = None
+                if args.use_counterfactual_utility and args.family == "prime" and isinstance(model, KatkamPrime):
+                    deltas = compute_counterfactual_utility(
+                        id_loss,
+                        lambda j: F.cross_entropy(
+                            arcface(model(imgs, sparse=False, exclude_expert=j)["embedding"], labels),
+                            labels,
+                        ),
+                        num_experts=len(model.shared_experts),
+                    )
+                    target_dist = torch.softmax(deltas.unsqueeze(0), dim=-1).expand_as(out["gate_weights"]["recognition"])
+                    utility_loss = F.mse_loss(out["gate_weights"]["recognition"], target_dist.detach())
+
+                active_tasks = [t for t in (id_loss, qual_loss, pad_loss, rel_loss, utility_loss) if t is not None]
                 loss = prime_loss_fn(
                     id_loss=id_loss,
                     rel_distill_loss=rel_loss,
+                    pad_loss=pad_loss,
+                    quality_loss=qual_loss,
                     expected_cost=out.get("expected_cost"),
                     gate_weights=out.get("gate_weights"),
+                    stability_loss=utility_loss,
                 )
 
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(params, max_norm=5.0)
-            if mask_sched is not None and global_step % args.rigl_every == 0:
-                mask_sched.step_rewire()
-            scaler.step(optimizer)
-            scaler.update()
+            if args.use_pcgrad and len(active_tasks) >= 2 and not use_amp:
+                apply_pcgrad(active_tasks, params)
+                torch.nn.utils.clip_grad_norm_(params, max_norm=5.0)
+                if mask_sched is not None and global_step % args.rigl_every == 0:
+                    mask_sched.step_rewire()
+                optimizer.step()
+            else:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(params, max_norm=5.0)
+                if mask_sched is not None and global_step % args.rigl_every == 0:
+                    mask_sched.step_rewire()
+                scaler.step(optimizer)
+                scaler.update()
+
             if mask_sched is not None:
                 mask_sched.apply_masks()
 
@@ -297,51 +474,113 @@ def main() -> None:
         scheduler.step()
         model.eval()
         arcface.eval()
-        val_correct = 0
-        val_total = 0
-        with torch.no_grad():
-            for batch in val_loader:
-                imgs = batch["image"].to(device, non_blocking=True)
-                labels = batch["label"].to(device, non_blocking=True)
-                out = _extract_outputs(args.family, model, imgs, sparse=args.sparse_prime)
-                logits = F.linear(F.normalize(out["embedding"]), F.normalize(arcface.weight))
-                val_correct += int((logits.argmax(dim=1) == labels).sum().item())
-                val_total += int(imgs.size(0))
+
+        if args.val_protocol == "identity_disjoint":
+            all_embs = []
+            all_lbls = []
+            with torch.no_grad():
+                for batch in val_loader:
+                    imgs = batch["image"].to(device, non_blocking=True)
+                    lbls = batch["label"].to(device, non_blocking=True)
+                    out = _extract_outputs(args.family, model, imgs, sparse=args.sparse_prime, routing_mode=args.routing_mode)
+                    all_embs.append(out["embedding"].detach().cpu())
+                    all_lbls.append(lbls.detach().cpu())
+            val_stats = compute_identity_disjoint_val_score(torch.cat(all_embs, dim=0), torch.cat(all_lbls, dim=0))
+            val_metric = float(val_stats["val_sep"])
+        else:
+            val_correct = 0
+            val_total = 0
+            with torch.no_grad():
+                for batch in val_loader:
+                    imgs = batch["image"].to(device, non_blocking=True)
+                    labels = batch["label"].to(device, non_blocking=True)
+                    out = _extract_outputs(args.family, model, imgs, sparse=args.sparse_prime, routing_mode=args.routing_mode)
+                    logits = F.linear(F.normalize(out["embedding"]), F.normalize(arcface.weight))
+                    val_correct += int((logits.argmax(dim=1) == labels).sum().item())
+                    val_total += int(imgs.size(0))
+            val_acc = 100.0 * val_correct / max(1, val_total)
+            val_stats = {"closed_set_val_acc": round(val_acc, 3)}
+            val_metric = val_acc
 
         train_acc = 100.0 * correct / max(1, total)
-        val_acc = 100.0 * val_correct / max(1, val_total)
         rec = {
             "epoch": epoch,
+            "val_protocol": args.val_protocol,
+            "split_meta": split_meta,
+            "routing_mode": args.routing_mode,
+            "use_counterfactual_utility": bool(args.use_counterfactual_utility),
+            "use_pcgrad": bool(args.use_pcgrad),
             "margin": round(margin, 4),
             "loss": round(loss_sum / max(1, total), 5),
             "train_acc": round(train_acc, 3),
-            "val_acc": round(val_acc, 3),
+            **val_stats,
+            "routing_stats": last_routing_stats,
             "seconds": round(time.perf_counter() - t0, 2),
         }
         with history_path.open("a", encoding="utf-8") as hf:
             hf.write(json.dumps(rec) + "\n")
         print(json.dumps(rec), flush=True)
+        last_rec = rec
+
+        is_best = val_metric > best_val_metric
+        if is_best:
+            best_val_metric = val_metric
 
         payload = {
             "model_family": "katkam",
             "architecture": args.family,
             "embedding_dim": args.embedding_dim,
+            "val_protocol": args.val_protocol,
             "epoch": epoch,
             "global_step": global_step,
-            "best_val_acc": max(best_val_acc, val_acc),
+            "best_val_metric": best_val_metric,
             "model": model.state_dict(),
             "arcface": arcface.state_dict(),
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
             "scaler": scaler.state_dict(),
+            "evolve_masks": mask_sched.state_dict() if mask_sched is not None else None,
             "teacher_sha256": teacher_sha_verified,
             "param_count": count_trainable_parameters(model),
             "production_approved": False,
         }
         torch.save(payload, ckpt_last)
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
+        if is_best:
             torch.save(payload, ckpt_best)
+
+    return last_rec
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--family", choices=("recognition", "hard_shared", "mmoe", "ple", "prime"), default="prime")
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--labels-jsonl", type=Path, default=None)
+    parser.add_argument("--val-protocol", choices=("identity_disjoint", "closed_set"), default="identity_disjoint")
+    parser.add_argument("--embedding-dim", type=int, default=256)
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--warmup-epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=5e-4)
+    parser.add_argument("--sparse-top-k", type=int, default=2)
+    parser.add_argument("--sparse-prime", action="store_true")
+    parser.add_argument("--routing-mode", choices=("batch", "per_image"), default="batch")
+    parser.add_argument("--use-counterfactual-utility", action="store_true")
+    parser.add_argument("--use-pcgrad", action="store_true")
+    parser.add_argument("--rigl-sparsity", type=float, default=0.0, help="0 disables RigL dynamic sparsity.")
+    parser.add_argument("--rigl-every", type=int, default=200)
+    parser.add_argument("--distill", action="store_true")
+    parser.add_argument("--teacher-onnx", type=Path, default=None)
+    parser.add_argument("--teacher-sha256", type=str, default=None)
+    parser.add_argument("--teacher-input-range", choices=("rgb255", "minus1_1"), default="rgb255")
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+    run_training(args)
 
 
 if __name__ == "__main__":

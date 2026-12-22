@@ -44,32 +44,64 @@ class UtilityBudgetRouter(nn.Module):
         shared_feat: torch.Tensor,
         *,
         sparse: bool = False,
+        routing_mode: str = "batch",
         temperature: float = 1.0,
         mandatory_pad_expert: int = 0,
     ) -> tuple[dict[str, torch.Tensor], set[int], torch.Tensor]:
+        if routing_mode not in {"batch", "per_image"}:
+            raise ValueError(f"Unsupported routing_mode '{routing_mode}'. Expected 'batch' or 'per_image'.")
+        batch_size = int(shared_feat.shape[0])
         ctx = self.pool(shared_feat)
         weights: dict[str, torch.Tensor] = {}
         active_indices: set[int] = set()
         expected_cost = torch.tensor(0.0, device=shared_feat.device, dtype=shared_feat.dtype)
+        sample_counts = [0 for _ in range(self.num_experts)]
 
         for t in self.tasks:
             logits = self.heads[t](ctx) / max(0.05, float(temperature))
             probs = torch.softmax(logits, dim=-1)  # [B, E]
             if sparse and self.top_k < self.num_experts:
-                # Batch-level mean utility determines which experts actually run on hardware.
-                mean_scores = probs.mean(dim=0)
-                topk_idx = torch.topk(mean_scores, k=self.top_k).indices.tolist()
-                if t == "pad" and mandatory_pad_expert not in topk_idx:
-                    topk_idx[-1] = mandatory_pad_expert
-                mask = torch.zeros(self.num_experts, device=probs.device, dtype=probs.dtype)
-                mask[topk_idx] = 1.0
-                active_indices.update(int(i) for i in topk_idx)
-                masked = probs * mask.unsqueeze(0)
-                w = masked / masked.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                if routing_mode == "batch":
+                    # Batch-level mean utility selects a shared expert subset across the batch.
+                    mean_scores = probs.mean(dim=0)
+                    topk_idx = torch.topk(mean_scores, k=self.top_k).indices.tolist()
+                    if t == "pad" and mandatory_pad_expert not in topk_idx:
+                        topk_idx[-1] = mandatory_pad_expert
+                    mask = torch.zeros(self.num_experts, device=probs.device, dtype=probs.dtype)
+                    mask[topk_idx] = 1.0
+                    for idx in topk_idx:
+                        active_indices.add(int(idx))
+                        sample_counts[int(idx)] += batch_size
+                    masked = probs * mask.unsqueeze(0)
+                    w = masked / masked.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                else:
+                    # Per-image routing selects top-k independently for every sample in the batch.
+                    topk_vals = torch.topk(probs, k=self.top_k, dim=-1).indices  # [B, k]
+                    mask = torch.zeros_like(probs)
+                    mask.scatter_(1, topk_vals, 1.0)
+                    if t == "pad":
+                        mask[:, mandatory_pad_expert] = 1.0
+                    for idx in range(self.num_experts):
+                        cnt = int((mask[:, idx] > 0).sum().item())
+                        if cnt > 0:
+                            active_indices.add(idx)
+                            sample_counts[idx] += cnt
+                    masked = probs * mask
+                    w = masked / masked.sum(dim=-1, keepdim=True).clamp_min(1e-8)
             else:
                 w = probs
                 active_indices.update(range(self.num_experts))
+                for idx in range(self.num_experts):
+                    sample_counts[idx] += batch_size
             weights[t] = w
             expected_cost = expected_cost + (w * self.expert_costs.to(w.dtype)).sum(dim=-1).mean()
 
+        self.last_routing_stats = {
+            "mode": routing_mode,
+            "sparse": bool(sparse),
+            "batch_size": batch_size,
+            "executed_experts": sorted(active_indices),
+            "expert_sample_task_activations": sample_counts,
+            "expert_activation_fraction": round(len(active_indices) / float(self.num_experts), 4),
+        }
         return weights, active_indices, expected_cost / float(len(self.tasks))

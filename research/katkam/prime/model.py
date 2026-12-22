@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import torch
 import torch.nn as nn
 
@@ -57,18 +59,47 @@ class KatkamPrime(nn.Module):
         x: torch.Tensor,
         *,
         sparse: bool = False,
+        routing_mode: str = "batch",
         temperature: float = 1.0,
         exclude_expert: int | None = None,
+        measure_expert_time: bool = False,
     ) -> dict[str, object]:
         shared_feat = self.shared_stem(x)
         weights, active_indices, expected_cost = self.router(
-            shared_feat, sparse=sparse, temperature=temperature
+            shared_feat, sparse=sparse, routing_mode=routing_mode, temperature=temperature
         )
         if exclude_expert is not None:
             active_indices.discard(int(exclude_expert))
 
         # True sparse execution: only experts inside active_indices are invoked.
-        expert_outs = self.shared_experts.forward_selected(shared_feat, active_indices)
+        # In per_image sparse mode, only samples routed to an expert run through it.
+        expert_outs: dict[int, torch.Tensor] = {}
+        expert_exec_ms: dict[int, float] = {}
+        batch_size = int(shared_feat.shape[0])
+        expert_sample_counts: dict[int, int] = {}
+
+        for idx in sorted(active_indices):
+            if sparse and routing_mode == "per_image":
+                active_mask = torch.zeros(batch_size, dtype=torch.bool, device=shared_feat.device)
+                for t in self.TASKS:
+                    active_mask = active_mask | (weights[t][:, idx] > 0)
+                sel_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+                expert_sample_counts[idx] = int(sel_idx.numel())
+                if sel_idx.numel() == 0:
+                    continue
+                t0 = time.perf_counter() if measure_expert_time else 0.0
+                sub_out = self.shared_experts.run_expert(idx, shared_feat.index_select(0, sel_idx))
+                if measure_expert_time:
+                    expert_exec_ms[idx] = round((time.perf_counter() - t0) * 1000.0, 4)
+                full_out = torch.zeros(batch_size, self.feature_dim, device=sub_out.device, dtype=sub_out.dtype)
+                full_out.index_copy_(0, sel_idx, sub_out)
+                expert_outs[idx] = full_out
+            else:
+                expert_sample_counts[idx] = batch_size
+                t0 = time.perf_counter() if measure_expert_time else 0.0
+                expert_outs[idx] = self.shared_experts.run_expert(idx, shared_feat)
+                if measure_expert_time:
+                    expert_exec_ms[idx] = round((time.perf_counter() - t0) * 1000.0, 4)
 
         fused: dict[str, torch.Tensor] = {}
         for t in self.TASKS:
@@ -79,11 +110,19 @@ class KatkamPrime(nn.Module):
                 mix = mix + w[:, idx : idx + 1] * e_out
             fused[t] = self.fusions[t](priv, mix)
 
+        routing_stats = {
+            "mode": routing_mode,
+            "sparse": bool(sparse),
+            "executed_experts": sorted(expert_outs.keys()),
+            "expert_sample_counts": expert_sample_counts,
+            "expert_exec_ms": expert_exec_ms,
+        }
         return {
             "embedding": l2_normalize(self.rec_head(fused["recognition"])),
             "quality_score": torch.sigmoid(self.qual_head(fused["quality"])),
             "pad_logits": self.pad_head(fused["pad"]),
             "gate_weights": weights,
-            "active_experts": sorted(active_indices),
+            "active_experts": sorted(expert_outs.keys()),
             "expected_cost": expected_cost,
+            "routing_stats": routing_stats,
         }
