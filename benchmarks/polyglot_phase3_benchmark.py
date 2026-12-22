@@ -55,6 +55,18 @@ def _get_process_rss_bytes() -> int | None:
                 return int(pmc.WorkingSetSize)
         except Exception:
             return None
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/self/statm", encoding="utf-8") as fh:
+                resident_pages = int(fh.read().split()[1])
+            return resident_pages * int(os.sysconf("SC_PAGE_SIZE"))
+        except Exception:
+            return None
+    return None
+
+
+def _get_peak_rss_bytes() -> int | None:
+    """Return OS lifetime peak RSS separately from current RSS."""
     try:
         import resource
 
@@ -137,11 +149,11 @@ def main() -> None:
         res = _bench_variants(
             {
                 "numpy_blas": lambda: _numpy_search_batch(q_ro, g_ro),
-                "rust_zerocopy_readonly_gil_free": lambda: k2_core_py.py_search_exact_roster_batch_numpy(
-                    q_ro, g_ro, strict_readonly=True
+                "rust_snapshot_gil_free": lambda: k2_core_py.py_search_exact_roster_batch_numpy(
+                    q_ro, g_ro, strict_readonly=True, copy_if_writable=True
                 ),
-                "rust_zerocopy_writable_gil_held": lambda: k2_core_py.py_search_exact_roster_batch_numpy(
-                    q_rw, g_rw, strict_readonly=False
+                "rust_zerocopy_gil_held": lambda: k2_core_py.py_search_exact_roster_batch_numpy(
+                    q_rw, g_rw, strict_readonly=False, copy_if_writable=False
                 ),
             },
             warmup=5,
@@ -158,7 +170,12 @@ def main() -> None:
             "parity_max_score_err": round(float(np.max(np.abs(np_s - rs_s))), 8),
         })
 
-    print(json.dumps({"thread_env": thread_env, "rss_baseline_bytes": _get_process_rss_bytes(), "results": rows}, indent=2))
+    print(json.dumps({
+        "thread_env": thread_env,
+        "rss_baseline_bytes": _get_process_rss_bytes(),
+        "peak_rss_bytes": _get_peak_rss_bytes(),
+        "results": rows,
+    }, indent=2))
 
 
 if __name__ == "__main__":

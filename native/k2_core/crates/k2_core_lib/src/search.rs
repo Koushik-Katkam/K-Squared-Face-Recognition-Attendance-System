@@ -68,6 +68,10 @@ pub fn search_exact_roster_batch(
     if n == 0 || dim == 0 {
         return Err("gallery must be non-empty");
     }
+    let expected_g = n.checked_mul(dim).ok_or("gallery size overflow")?;
+    if gallery.len() != expected_g {
+        return Err("shape mismatch");
+    }
     if q_count == 0 {
         if !queries.is_empty() {
             return Err("shape mismatch");
@@ -75,8 +79,7 @@ pub fn search_exact_roster_batch(
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let expected_q = q_count.checked_mul(dim).ok_or("query size overflow")?;
-    let expected_g = n.checked_mul(dim).ok_or("gallery size overflow")?;
-    if queries.len() != expected_q || gallery.len() != expected_g {
+    if queries.len() != expected_q {
         return Err("shape mismatch");
     }
 
@@ -128,5 +131,49 @@ mod tests {
         assert!(search_exact_roster(&[1.0, 0.0], &[], 0, 2).is_err());
         assert!(search_exact_roster(&[f32::NAN, 0.0], &[1.0, 0.0], 1, 2).is_err());
         assert!(search_exact_roster_batch(&[1.0], 1, &[1.0, 0.0], 1, 2).is_err());
+        assert!(search_exact_roster_batch(&[], 0, &[], 1, 2).is_err());
+        assert!(search_exact_roster_batch(&[], 0, &[1.0], 1, 2).is_err());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_batch_rejects_malformed_gallery_when_empty_queries() {
+        let n: usize = kani::any();
+        let dim: usize = kani::any();
+        let res = search_exact_roster_batch(&[], 0, &[1.0, 0.0], n, dim);
+        if n == 0 || dim == 0 || n.checked_mul(dim) != Some(2) {
+            assert!(res.is_err());
+        } else {
+            assert!(res.is_ok());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn proof_search_top1_index_in_bounds_and_margin_non_negative() {
+        // Constrain to finite bounded floats so CBMC's strict NaN-on-arithmetic check
+        // does not fire inside dot_f32 before search_exact_roster's post-dot is_finite()
+        // check (NaN/Inf rejection is covered by unit, proptest, and Hypothesis tests).
+        let bound = |v: f32| v.is_finite() && v >= -1e6 && v <= 1e6;
+        let q0: f32 = kani::any();
+        let q1: f32 = kani::any();
+        kani::assume(bound(q0) && bound(q1));
+        let g = [
+            kani::any::<f32>(), kani::any::<f32>(),
+            kani::any::<f32>(), kani::any::<f32>(),
+            kani::any::<f32>(), kani::any::<f32>(),
+        ];
+        for v in g {
+            kani::assume(bound(v));
+        }
+        let (idx, score, margin) = search_exact_roster(&[q0, q1], &g, 3, 2)
+            .expect("bounded finite 3x2 dot products cannot be non-finite");
+        assert!(idx < 3);
+        assert!(score.is_finite());
+        assert!(margin.is_finite() && margin >= 0.0);
     }
 }

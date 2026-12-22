@@ -66,8 +66,8 @@ No Go or custom C++ migration was performed in Phase 2 because measured CPU bott
 
 ## Verification
 
-- **Rust unit + `proptest` (WSL2 Ubuntu):** `8/8` unit tests (`0.00s`) + `5/5` `proptest` suites (`250` cases each, `0.44s`), covering empty inputs, duplicates, `NaN`/`±Inf`, malformed IDs/intervals, and exact parity across `[0, 1, 2, 62, 63, 64, 65, 66, 128]`.
-  - *Toolchain note:* On Windows `x86_64-pc-windows-gnu`, `proptest 1.12` pulls in `getrandom 0.4` which requires `dlltool.exe`. Run `cargo test -p k2_core_lib` on Linux/WSL2 or MSVC.
-- **Hypothesis + Python-vs-Rust differential parity:** `6 passed in 2.04s` (including C-contiguous guard rejecting F-order arrays and 62–66 boundary parity).
-- **Kani bounded model checking (`kani-verifier 0.68.0` / `CBMC 6.11.0`, Phase 1):** `6/6` harnesses verified (`0` failures; `proof_no_duplicate_student_or_face_for_three_candidates` checked `2,761` properties in `21.57s`).
+- **Rust unit + `proptest` (WSL2 Ubuntu):** `8/8` unit tests (`0.00s`) + `7/7` `proptest` suites (`250` cases each, `0.43s`), covering empty inputs, malformed gallery shape when `q_count == 0`, duplicates, `NaN`/`±Inf`, malformed IDs/intervals, batched-vs-single exact bitwise parity, and exact parity across `[0, 1, 2, 62, 63, 64, 65, 66, 128]`.
+  - *Toolchain note:* On Windows `x86_64-pc-windows-gnu`, `proptest 1.12` pulls in `getrandom 0.4` which requires `dlltool.exe`. Run `cargo test --manifest-path native/k2_core/Cargo.toml -p k2_core_lib` on Linux/WSL2 or MSVC.
+- **Hypothesis + Python-vs-Rust differential parity:** `9 passed in 1.42s` (including C-contiguous & alignment guards, read-only views over writable `base` arrays, empty-query gallery validation, 62–66 boundary parity, and Linux/Win32 RSS helper checks).
+- **Kani bounded model checking (`kani-verifier 0.68.0` / `CBMC 6.11.0`):** `8/8` harnesses verified (`0` failures), including empty-query malformed-gallery rejection (`0/503`) and bounded-finite `3×2` top-1 bounds & non-negative margin (`0/229`).
 - **Experimental Rattle specs:** Isolated under `research/experimental_rattle_verification/` (not in runtime or CI; upstream `anthropics/rattle` needs ~32 GB RAM / 4–6 hr bootstrap on Linux x86-64 AVX2 vs `7.6 GiB` WSL2 RAM).

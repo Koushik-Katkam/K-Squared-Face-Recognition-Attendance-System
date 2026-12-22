@@ -288,3 +288,62 @@ def test_readonly_gil_guard_near_ties_thresholds_and_adversarial_numerics():
     s_idx, s_score, _ = k2_core_py.py_search_exact_roster_batch_numpy(sub, sub)
     assert int(s_idx[0]) == 0 and math.isfinite(float(s_score[0]))
 
+
+def test_unaligned_buffer_writable_base_alias_and_empty_query_gallery_validation():
+    import numpy as np
+
+    k2_core_py = pytest.importorskip("k2_core_py")
+    q = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    g = np.array([[0.8, 0.0, 0.0, 0.0], [0.2, 0.0, 0.0, 0.0]], dtype=np.float32)
+
+    # Unaligned C-contiguous float32 buffer must be rejected BEFORE calling rust-numpy as_slice().
+    buf = bytearray(17)
+    unaligned_q = np.ndarray((1, 4), dtype=np.float32, buffer=buf, offset=1)
+    assert unaligned_q.flags.c_contiguous
+    assert not unaligned_q.flags.aligned
+    with pytest.raises(ValueError, match="aligned"):
+        k2_core_py.py_search_exact_roster_batch_numpy(unaligned_q, g)
+    with pytest.raises(ValueError, match="aligned"):
+        k2_core_py.py_search_exact_roster_batch_numpy(q, unaligned_q)
+
+    # Read-only view over a writable base array: both snapshot (GIL-free) and GIL-held borrow must agree.
+    base_g = g.copy()
+    ro_view = base_g.view()
+    ro_view.setflags(write=False)
+    assert base_g.flags.writeable and not ro_view.flags.writeable
+    snap_out = k2_core_py.py_search_exact_roster_batch_numpy(q, ro_view, strict_readonly=False, copy_if_writable=True)
+    held_out = k2_core_py.py_search_exact_roster_batch_numpy(q, ro_view, strict_readonly=False, copy_if_writable=False)
+    assert np.array_equal(snap_out[0], held_out[0])
+    assert np.allclose(snap_out[1], held_out[1])
+    assert np.allclose(snap_out[2], held_out[2])
+
+    # Empty query batch with malformed/mismatched gallery width must fail closed.
+    empty_q = np.empty((0, 4), dtype=np.float32)
+    bad_g = np.empty((1, 2), dtype=np.float32)
+    with pytest.raises(ValueError, match="dimensions must match"):
+        k2_core_py.py_search_exact_roster_batch_numpy(empty_q, bad_g)
+    zero_g = np.empty((0, 4), dtype=np.float32)
+    with pytest.raises(ValueError, match="gallery must be non-empty"):
+        k2_core_py.py_search_exact_roster_batch_numpy(empty_q, zero_g)
+
+
+def test_phase3_benchmark_rss_helpers_distinguish_current_vs_peak():
+    import importlib.util
+    import sys
+
+    bench_path = REPO_ROOT / "benchmarks" / "polyglot_phase3_benchmark.py"
+    spec = importlib.util.spec_from_file_location("polyglot_phase3_benchmark", bench_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    cur_rss = mod._get_process_rss_bytes()
+    peak_rss = mod._get_peak_rss_bytes()
+    if sys.platform.startswith("linux"):
+        assert isinstance(cur_rss, int) and cur_rss > 0
+        assert isinstance(peak_rss, int) and peak_rss >= cur_rss
+    elif sys.platform == "win32":
+        assert cur_rss is None or (isinstance(cur_rss, int) and cur_rss > 0)
+        assert peak_rss is None
+
+
