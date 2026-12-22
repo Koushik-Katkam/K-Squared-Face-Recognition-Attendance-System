@@ -122,7 +122,7 @@ def main() -> None:
         raise FileNotFoundError(f"Checkpoint not found: {safe_ckpt}")
 
     ckpt_sha = _sha256_file(safe_ckpt)
-    state = torch.load(safe_ckpt, map_location="cpu", weights_only=False)
+    state = torch.load(safe_ckpt, map_location="cpu", weights_only=True)
     if args.family == "detector":
         det = KatkamDetector(variant="base").eval()
         det.load_state_dict(state["model"] if "model" in state else state)

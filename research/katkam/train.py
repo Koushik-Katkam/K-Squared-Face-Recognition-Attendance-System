@@ -228,7 +228,7 @@ def main() -> None:
     best_val_acc = -1.0
     global_step = 0
     if args.resume and ckpt_last.is_file():
-        state = torch.load(ckpt_last, map_location=device, weights_only=False)
+        state = torch.load(ckpt_last, map_location=device, weights_only=True)
         model.load_state_dict(state["model"])
         arcface.load_state_dict(state["arcface"])
         optimizer.load_state_dict(state["optimizer"])

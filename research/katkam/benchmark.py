@@ -11,14 +11,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import time
 
+import numpy as np
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "research"))
-sys.path.insert(0, str(REPO_ROOT / "research" / "k2_ufin"))
 
-from evaluation import measure_callable_latency
 from katkam.baselines import KatkamHardShared, KatkamMMoE, KatkamPLE
 from katkam.blocks import count_trainable_parameters
 from katkam.prime import KatkamPrime
@@ -30,6 +30,18 @@ from katkam.specialists import (
     KatkamRecognitionSpecialist,
     KatkamTemporalSpecialist,
 )
+
+
+def _measure_latency_ms(runner, *, warmup_runs: int = 2, timed_runs: int = 10) -> tuple[float, float]:
+    for _ in range(warmup_runs):
+        runner()
+    samples = []
+    for _ in range(timed_runs):
+        t0 = time.perf_counter()
+        runner()
+        samples.append((time.perf_counter() - t0) * 1000.0)
+    arr = np.asarray(samples, dtype=np.float64)
+    return float(np.percentile(arr, 50)), float(np.percentile(arr, 95))
 
 
 def main() -> None:
@@ -56,13 +68,13 @@ def main() -> None:
     with torch.no_grad():
         for name, model, runner in specs:
             params = count_trainable_parameters(model)
-            lat = measure_callable_latency(name, lambda m=model, r=runner: r(m), warmup_runs=2, timed_runs=10)
+            p50_ms, p95_ms = _measure_latency_ms(lambda m=model, r=runner: r(m), warmup_runs=2, timed_runs=10)
             rows.append({
                 "model": name,
                 "trainable_params": params,
                 "params_m": round(params / 1e6, 3),
-                "cpu_p50_ms": round(lat.p50_ms, 2),
-                "cpu_p95_ms": round(lat.p95_ms, 2),
+                "cpu_p50_ms": round(p50_ms, 2),
+                "cpu_p95_ms": round(p95_ms, 2),
             })
 
     print(json.dumps(rows, indent=2))
